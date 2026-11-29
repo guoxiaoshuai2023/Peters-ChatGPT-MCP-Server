@@ -9,11 +9,19 @@ Antigravity Desktop 2.36 queued/artifact-comment `USER_INPUT` verification:
 1. **Outermost project directory authorized once (`mode="directory"`)**:
    Authorizing a project's outermost directory once under one `project_id`
    automatically covers the project root, ordinary subdirectories, contained
-   primary Git repositories (real `.git` directories at the root or up to depth
-   4 inside non-excluded or explicitly carved-out subdirectories), dynamically
-   added linked Git worktrees on any branch, and verifiable same-project forked
-   or subagent child threads across all four history sources — without manually
-   configuring per-thread, per-branch, or per-worktree entries.
+   primary Git repositories at arbitrary depth (including hidden/`build`/`dist`
+   folders and nested primary repos inside an outer `.git` repository), owned
+   Git submodules (including submodules initialized inside linked worktrees),
+   bare repositories owned strictly inside the workspace with linked worktrees,
+   dynamically added external linked Git worktrees on any branch, and
+   verifiable same-project forked or subagent child threads across all four
+   history sources — without manually configuring per-thread, per-branch, or
+   per-worktree entries. File/worktree tools use an upfront bounded no-symlink
+   BFS (`MAX_CONTAINED_REPO_DEPTH = 32`, `MAX_CONTAINED_SCAN_DIRS = 4096`,
+   `MAX_CONTAINED_REPOS = 128`, stopping at an outer primary `.git`), while
+   history attribution adds candidate-driven bottom-up reverse verification
+   across Codex, Antigravity, Codeg, and DeepSeek Harness so history discovery
+   is not capped by upfront BFS depth, sibling-directory count, or repo count.
 2. **Default-deny private sibling carve-outs & strict isolation**: Supports
    validated non-wildcard `!relative/path` allowlist carve-outs in
    `project.exclude` (for example `["private", "!private/repo-main"]`) enforced
@@ -22,11 +30,14 @@ Antigravity Desktop 2.36 queued/artifact-comment `USER_INPUT` verification:
    exclusion for any self-hosted `v2` store nested under an outer project root,
    and keeps foreign `.git` pointer files, symlinks, overlapping cross-project
    worktrees, and hot revocations strictly fail-closed.
-3. **Antigravity Desktop 2.36 `USER_INPUT` invariants**: Accepts queued
+3. **Antigravity Desktop 2.36 `USER_INPUT` invariants & long-session SQLite budget**: Accepts queued
    next-execution `USER_INPUT` steps backed by explicit monotonic
-   `started_at`/`completed_at` (`>= max(last_created, last_commit)`) and
+   `started_at`/`completed_at` (`>= max(last_created, last_commit)`),
    strictly validates `CortexStepUserInput.7` (`ArtifactComment`) approvals and
-   comments without leaking local `file:///` URIs in public message text.
+   comments without leaking local `file:///` URIs in public message text, and
+   raises the streaming on-disk SQLite snapshot budget (`_MAX_SQLITE`) to
+   256 MiB (512 MiB child aggregate cap) so active long-running `.db` + `-wal`
+   trajectories above 96 MiB remain readable within the 256 MiB worker RSS limit.
 
 Production activation remains subject to independent L4 technical acceptance
 and Owner approval.

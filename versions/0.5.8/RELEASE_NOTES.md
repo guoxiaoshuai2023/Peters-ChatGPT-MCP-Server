@@ -8,19 +8,36 @@ created linked Git worktrees on other branches, and verifiable same-project
 child/subagent threads, while keeping every cross-project and private-content
 boundary strictly fail-closed:
 
-- **Outermost directory scope with contained primary Git repository & dynamic
+- **Outermost directory scope with contained Git repository, submodule, bare-repo & dynamic
   worktree discovery (`workspaces.py`, `catalog.py`, `file_targets.py`,
   `file_discovery.py`, `file_jobs.py`, `agent_history_admin.py`,
-  `agent_history_generation.py`, `history.py`)**:
-  - `RepositoryRegistry._discover` for `mode="directory"` projects performs a
-    bounded, no-symlink scan (`MAX_CONTAINED_REPO_DEPTH = 4`,
-    `MAX_CONTAINED_SCAN_DIRS = 512`, `MAX_CONTAINED_REPOS = 16`) for owned
-    primary `.git` **directories** (`stat.S_ISDIR`), automatically discovering
-    and verifying both nested primary repositories and external linked Git
-    worktrees on any branch without requiring per-worktree or per-branch
-    configuration. Linked `.git` pointer files and symlinks are strictly
-    ignored during discovery and fail closed as `foreign_repository_boundary`
-    on association, preventing foreign-repository hijacking.
+  `agent_history_generation.py`, `history.py`, `agent_history.py`,
+  `agent_history_antigravity.py`, `agent_history_codeg.py`,
+  `agent_history_deepseek.py`)**:
+  - Combines two complementary discovery mechanisms for `mode="directory"`
+    projects:
+    1. **Upfront bounded no-symlink BFS** (`MAX_CONTAINED_REPO_DEPTH = 32`,
+       `MAX_CONTAINED_SCAN_DIRS = 4096`, `MAX_CONTAINED_REPOS = 128`, skipping
+       only heavy dependency/cache/OS directories rather than `build`/`dist` or
+       ordinary hidden folders like `.repos`/`.worktrees`/`.local`) populates
+       `list_worktrees` and file tools with owned primary `.git` **directories**
+       (`stat.S_ISDIR`) and their registered linked Git worktrees without
+       recursing past an outer primary `.git` boundary.
+    2. **Candidate-driven bottom-up reverse verification** in
+       `RepositoryRegistry.associate()` and
+       `RepositoryRegistry.linked_worktree_roots_for_paths()` (integrated into
+       all four history sources: Codex, Antigravity, Codeg, and DeepSeek
+       Harness including large-store slug-partition mode) removes arbitrary
+       depth, sibling-directory-count, and repository-count caps for history
+       attribution and also verifies nested independent primary repositories
+       inside an outer `.git` repository, owned Git submodules (both inside
+       contained repos and inside their external linked worktrees), and
+       bare-repository linked worktrees owned strictly inside `project.root` —
+       using a zero-subprocess `.git` pointer prefilter (`MAX_LINKED_PARENT_HOPS = 32`,
+       `MAX_REVERSE_CANDIDATE_PATHS = 4096`) followed by full strict `associate()`
+       proof. Foreign `.git` pointer files, forged external submodule pointers,
+       symlinks, excluded paths, and overlapping cross-project worktrees remain
+       strictly fail-closed (`foreign_repository_boundary` / `outside` / `conflict`).
   - Preserves `main` (`repository_id=None`) identity and directory birth-time
     continuity on `mode="directory"` projects (including directories that run
     `git init` after initial sessions exist), while enforcing strict worktree,
@@ -64,6 +81,12 @@ boundary strictly fail-closed:
     `Comments on artifact URI:` prompt envelopes, and `invocations` prompt
     hashes while emitting clean public text (`[User approved artifact]` or user
     comment text) with zero local `file:///` URI leakage.
+  - Raises the streaming on-disk SQLite snapshot budget in
+    `agent_history_source.py` (`_MAX_SQLITE`) from 96 MiB to 256 MiB (with the
+    related-child aggregate budget capped at 512 MiB in
+    `agent_history_antigravity_relations.py`) so long-running active Antigravity
+    conversations whose `.db` + `-wal` pair exceeds 96 MiB remain readable under
+    strict streaming byte and 256 MiB worker RSS limits.
 - **Verification status**: Synthetic unit, adversarial security, dynamic
   worktree, forked/subagent child, Antigravity 2.36 queued/artifact-input, and
   full bare-metal regression suites pass; candidate bundle remains unpromoted

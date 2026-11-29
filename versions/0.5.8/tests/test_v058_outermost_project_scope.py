@@ -34,6 +34,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 from peters_mcp.agent_history import AgentHistoryCore
@@ -644,6 +645,293 @@ class OutermostProjectScopeTests(unittest.TestCase):
             {r["title"] for r in after["threads"]},
             {"Pre-Git-Init Thread", "Post-Git-Init Worktree Thread"},
         )
+
+    def test_deep_depth5_hidden_build_nested_submodule_bare_and_beyond_bfs_layouts(self):
+        """Regression for L4 R1 B1 plus general normal-project layout coverage:
+        - Depth 5+ repo (workspace/teams/design/products/desktop/editor) + external worktree
+        - Repo inside hidden dir (.repos/hidden-app) and build/ dir (build/tool-repo)
+        - Beyond upfront BFS depth/dir caps (reverse bottom-up discovery across Codex/Codeg/DeepSeek)
+        - Nested primary repo inside an outer Git repo + external worktree
+        - Owned Git submodule (.git/modules/...) vs forged foreign submodule pointer
+        - Bare repository inside project + external linked worktree vs excluded bare repo
+        """
+        ws = self.base / "deep-workspace"
+        ws.mkdir()
+
+        # 1. Exact depth-5 layout (B1) + external worktree.
+        editor = ws / "teams" / "design" / "products" / "desktop" / "editor"
+        _init_git_repo(editor)
+        editor_wt = self.base / "wt-editor-branch"
+        _git_cmd(editor, "worktree", "add", "-b", "feat/editor", str(editor_wt))
+        editor_wt_sub = editor_wt / "src" / "nested-sub"
+        editor_wt_sub.mkdir(parents=True)
+
+        # 2. Hidden directory repo & build/ directory repo + external worktree.
+        hidden_repo = ws / ".repos" / "hidden-app"
+        _init_git_repo(hidden_repo)
+        build_repo = ws / "build" / "tool-repo"
+        _init_git_repo(build_repo)
+        build_wt = self.base / "wt-build-tool"
+        _git_cmd(build_repo, "worktree", "add", "-b", "feat/build-tool", str(build_wt))
+
+        # 3. Excluded secret repo + external worktree (MUST STAY BLOCKED even under reverse discovery!).
+        excluded_repo = ws / "private" / "secret-repo"
+        _init_git_repo(excluded_repo)
+        excluded_wt = self.base / "wt-from-excluded-secret"
+        _git_cmd(excluded_repo, "worktree", "add", "-b", "feat/secret", str(excluded_wt))
+
+        # 4. Bare repository inside workspace + external linked worktree (plus excluded bare repo).
+        bare_repo = ws / "repos" / "core.git"
+        bare_repo.parent.mkdir(parents=True, exist_ok=True)
+        _git_cmd(ws, "init", "--bare", str(bare_repo))
+        bare_wt = self.base / "wt-from-bare"
+        _git_cmd(bare_repo, "worktree", "add", "--orphan", "-b", "main", str(bare_wt))
+        (bare_wt / "bare.txt").write_text("bare wt\n", encoding="utf-8")
+        _git_cmd(bare_wt, "add", ".")
+        _git_cmd(bare_wt, "commit", "-m", "init bare")
+
+        excluded_bare = ws / "private" / "secret-bare.git"
+        _git_cmd(ws, "init", "--bare", str(excluded_bare))
+        excluded_bare_wt = self.base / "wt-from-excluded-bare"
+        _git_cmd(excluded_bare, "worktree", "add", "--orphan", "-b", "main", str(excluded_bare_wt))
+        (excluded_bare_wt / "s.txt").write_text("secret\n", encoding="utf-8")
+        _git_cmd(excluded_bare_wt, "add", ".")
+        _git_cmd(excluded_bare_wt, "commit", "-m", "init secret bare")
+
+        # 5. Forged external '.git' pointer claiming to be a worktree of editor (NO backlink in editor/.git/worktrees!).
+        forged_wt = self.base / "wt-forged-no-backlink"
+        forged_wt.mkdir()
+        (forged_wt / ".git").write_text(f"gitdir: {editor / '.git' / 'worktrees' / 'fake'}\n", encoding="utf-8")
+
+        # 6. Overlapping Project B (external worktree placed inside Project B AFTER activation MUST fail closed).
+        proj_b = self.base / "other-project-b"
+        proj_b.mkdir()
+
+        doc = self._base_document()
+        doc["projects"] = [
+            {"id": "deep-ws", "name": "Deep Workspace", "root": str(ws), "exclude": ["private"]},
+            {"id": "proj-b", "name": "Project B", "root": str(proj_b)},
+        ]
+        # Store lives outside ws for this test.
+        self.store_dir = self.base / "deep-store" / "generations-state"
+        self.descriptor = self.base / "deep-store" / "policy.json"
+        self.control_dir = self.base / "deep-store"
+        self.control_dir.mkdir(mode=0o700)
+        os.chmod(self.control_dir, 0o700)
+        self._activate_v2(doc)
+        _, catalog, _, core = self._open_core()
+
+        # Post-activation overlapping worktree inside Project B MUST be marked conflict and blocked!
+        overlap_wt = proj_b / "wt-editor-overlap"
+        _git_cmd(editor, "worktree", "add", "-b", "feat/overlap", str(overlap_wt))
+
+        # Upfront list_worktrees MUST discover depth-5 editor, its external worktree, hidden repo, and build/ repo!
+        wt_roots = {row["root"] for row in catalog.list_worktrees("deep-ws")["worktrees"] if row["state"] == "valid"}
+        self.assertIn(str(editor), wt_roots)
+        self.assertIn(str(editor_wt), wt_roots)
+        self.assertIn(str(hidden_repo), wt_roots)
+        self.assertIn(str(build_repo), wt_roots)
+        self.assertIn(str(build_wt), wt_roots)
+        self.assertNotIn(str(excluded_repo), wt_roots)
+        self.assertNotIn(str(excluded_wt), wt_roots)
+        self.assertNotIn(str(overlap_wt), wt_roots)
+        self.assertIn("VALUE = 42", catalog.read_file("deep-ws", "teams/design/products/desktop/editor/src/app.py")["text"])
+
+        _wait_next_second()
+        # Add real Codex, Codeg, and DeepSeek threads across ALL these layouts (plus blocked cases!).
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), editor, "Depth5 Editor Repo Thread", answer_text="editor ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), editor_wt_sub, "Depth5 Editor Worktree Thread", answer_text="editor wt ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), hidden_repo, "Hidden Repo Thread", answer_text="hidden ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), build_wt, "Build Dir Worktree Thread", answer_text="build wt ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), bare_wt, "Bare Repo Worktree Thread", answer_text="bare wt ok")
+        # Blocked adversarial sessions:
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), excluded_wt, "Excluded Repo Worktree Leak")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), excluded_bare_wt, "Excluded Bare Worktree Leak")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), forged_wt, "Forged Pointer Worktree Leak")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), overlap_wt, "Cross Project Overlap Leak")
+
+        _add_codeg_thread(self.codeg_home, 101, 101, editor_wt_sub, "Codeg Depth5 Worktree Thread")
+        _add_codeg_thread(self.codeg_home, 102, 102, bare_wt, "Codeg Bare Worktree Thread")
+        _add_codeg_thread(self.codeg_home, 103, 103, excluded_wt, "Codeg Excluded Worktree Leak")
+
+        _add_deepseek_thread(self.ds_home, "ds-d5-wt", editor_wt_sub, "DeepSeek Depth5 Worktree Thread")
+        _add_deepseek_thread(self.ds_home, "ds-bare-wt", bare_wt, "DeepSeek Bare Worktree Thread")
+        _add_deepseek_thread(self.ds_home, "ds-excl-wt", excluded_wt, "DeepSeek Excluded Worktree Leak")
+
+        expected_titles = {
+            "Depth5 Editor Repo Thread",
+            "Depth5 Editor Worktree Thread",
+            "Hidden Repo Thread",
+            "Build Dir Worktree Thread",
+            "Bare Repo Worktree Thread",
+            "Codeg Depth5 Worktree Thread",
+            "Codeg Bare Worktree Thread",
+            "DeepSeek Depth5 Worktree Thread",
+            "DeepSeek Bare Worktree Thread",
+        }
+
+        # Verify normally (with upfront BFS covering depth 5).
+        found = self._find(core, "deep-ws")
+        self.assertEqual({r["title"] for r in found["threads"]}, expected_titles)
+        for report in found["coverage"]:
+            self.assertTrue(report["coverage_complete"], report)
+
+        # NOW simulate an extreme layout BEYOND upfront BFS caps (depth > cap & dir count > cap):
+        # reverse discovery in associate() + all adapters MUST still find EVERY owned repo & external worktree,
+        # and STILL reject every excluded, forged, and cross-project overlap session!
+        with patch("peters_mcp.workspaces.MAX_CONTAINED_REPO_DEPTH", 1), \
+             patch("peters_mcp.workspaces.MAX_CONTAINED_SCAN_DIRS", 2):
+            found_beyond = self._find(core, "deep-ws")
+            self.assertEqual({r["title"] for r in found_beyond["threads"]}, expected_titles)
+            by_title = {r["title"]: r["thread_ref"] for r in found_beyond["threads"]}
+            self.assertEqual(self._read(core, by_title["Depth5 Editor Repo Thread"])["entries"][-1]["text"], "editor ok")
+            self.assertEqual(self._read(core, by_title["Depth5 Editor Worktree Thread"])["entries"][-1]["text"], "editor wt ok")
+            self.assertEqual(self._read(core, by_title["Bare Repo Worktree Thread"])["entries"][-1]["text"], "bare wt ok")
+            for report in found_beyond["coverage"]:
+                self.assertTrue(report["coverage_complete"], report)
+
+        # Also verify Antigravity discover_project resolves external linked worktrees beyond BFS caps!
+        fx = native.AntigravityNativeTests(methodName="runTest")
+        fx.setUp()
+        self.addCleanup(fx.doCleanups)
+        fx.index.execute(
+            "UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id=?",
+            (json.dumps([editor_wt_sub.as_uri()]), native.SESSION),
+        )
+        fx.index.commit()
+        with patch("peters_mcp.workspaces.MAX_CONTAINED_REPO_DEPTH", 1), \
+             patch("peters_mcp.workspaces.MAX_CONTAINED_SCAN_DIRS", 2):
+            snaps = catalog.repositories.discover_all()
+            ag_threads = list(fx.reader.discover_project(
+                (str(ws),),
+                extra_roots_for_paths=lambda paths: catalog.repositories.linked_worktree_roots_for_paths(
+                    "deep-ws", paths, snaps
+                ),
+            ))
+            self.assertEqual([t.native_id for t in ag_threads], [native.SESSION])
+
+        # Also verify DeepSeek's large-store slug-partition fallback (> _MAX_FULL_PARTITION_ENTRIES)
+        # still resolves external worktrees beyond BFS caps!
+        with patch("peters_mcp.workspaces.MAX_CONTAINED_REPO_DEPTH", 1), \
+             patch("peters_mcp.agent_history_deepseek._MAX_FULL_PARTITION_ENTRIES", 1):
+            found_ds_large = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "deep-ws", "query": "", "agent": "", "source_id": "deepseek",
+                    "cursor": "", "limit": 20, "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertEqual(
+                {r["title"] for r in found_ds_large["threads"]},
+                {"DeepSeek Depth5 Worktree Thread", "DeepSeek Bare Worktree Thread"},
+            )
+
+    def test_nested_repo_inside_outer_repo_and_owned_submodule_vs_foreign_submodule(self):
+        """A directory project that itself has '.git' at root still covers nested primary repos
+        (plus their external worktrees) and owned Git submodules, while rejecting foreign pointers."""
+        ws = self.base / "monorepo-outer"
+        _init_git_repo(ws)
+
+        # Nested independent primary repo inside outer repo + its own submodule + external linked worktree (with initialized submodule).
+        sub_source = self.base / "sub-upstream"
+        _init_git_repo(sub_source)
+        inner_repo = ws / "packages" / "inner-service"
+        _init_git_repo(inner_repo)
+        _git_cmd(inner_repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_source), "libs/innersub")
+        _git_cmd(inner_repo, "commit", "-m", "add inner submodule")
+        inner_sub = inner_repo / "libs" / "innersub"
+        inner_wt = self.base / "wt-inner-service"
+        _git_cmd(inner_repo, "worktree", "add", "-b", "feat/inner", str(inner_wt))
+        _git_cmd(inner_wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+        inner_wt_sub = inner_wt / "libs" / "innersub"
+
+        # Owned Git submodule directly under outer repo (points into ws/.git/modules/vendor/sublib).
+        _git_cmd(ws, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_source), "vendor/sublib")
+        _git_cmd(ws, "commit", "-m", "add submodule")
+        sub_dir = ws / "vendor" / "sublib"
+
+        # Forged external directory pointing at owned ws/.git/modules/vendor/sublib MUST fail closed!
+        forged_ext_sub = self.base / "forged-external-submodule"
+        forged_ext_sub.mkdir(parents=True)
+        (forged_ext_sub / ".git").write_text(f"gitdir: {ws / '.git' / 'modules' / 'vendor' / 'sublib'}\n", encoding="utf-8")
+
+        # Forged '.git' pointer inside ws pointing to a foreign repo's '.git/modules/evil'.
+        foreign_mod = self.foreign_repo / ".git" / "modules" / "evil"
+        foreign_mod.mkdir(parents=True, exist_ok=True)
+        (foreign_mod / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        forged_sub = ws / "vendor" / "forged-sub"
+        forged_sub.mkdir(parents=True)
+        (forged_sub / ".git").write_text(f"gitdir: {foreign_mod}\n", encoding="utf-8")
+
+        # Separate non-git workspace with a BFS-discovered contained repo + submodule + external worktree submodule.
+        ws_bfs = self.base / "ws-bfs-sub"
+        app_repo = ws_bfs / "apps" / "web"
+        _init_git_repo(app_repo)
+        _git_cmd(app_repo, "-c", "protocol.file.allow=always", "submodule", "add", str(sub_source), "deps/ui")
+        _git_cmd(app_repo, "commit", "-m", "add web submodule")
+        app_sub = app_repo / "deps" / "ui"
+        app_wt = self.base / "wt-web-sub"
+        _git_cmd(app_repo, "worktree", "add", "-b", "feat/ui", str(app_wt))
+        _git_cmd(app_wt, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+        app_wt_sub = app_wt / "deps" / "ui"
+
+        doc = self._base_document()
+        doc["projects"] = [
+            {"id": "mono", "name": "Mono", "root": str(ws)},
+            {"id": "bfs-sub", "name": "BFS Sub", "root": str(ws_bfs)},
+        ]
+        self.store_dir = self.base / "mono-store" / "generations-state"
+        self.descriptor = self.base / "mono-store" / "policy.json"
+        self.control_dir = self.base / "mono-store"
+        self.control_dir.mkdir(mode=0o700)
+        os.chmod(self.control_dir, 0o700)
+        self._activate_v2(doc)
+        _, catalog, _, core = self._open_core()
+
+        # Forged foreign submodule pointer MUST fail closed as foreign_repository_boundary.
+        forged_assoc = catalog.repositories.associate(str(forged_sub))
+        self.assertEqual(forged_assoc["state"], "outside")
+        self.assertEqual(forged_assoc["reason"], "foreign_repository_boundary")
+
+        # Forged external pointer pointing into owned .git/modules MUST NOT match!
+        forged_ext_assoc = catalog.repositories.associate(str(forged_ext_sub))
+        self.assertNotEqual(forged_ext_assoc["state"], "matched")
+
+        _wait_next_second()
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), ws, "Outer Repo Thread", answer_text="outer ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), inner_repo, "Nested Inner Repo Thread", answer_text="inner ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), inner_sub, "Nested Inner Submodule Thread", answer_text="innersub ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), inner_wt, "Nested Inner Worktree Thread", answer_text="inner wt ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), inner_wt_sub, "Nested Inner Worktree Submodule Thread", answer_text="inner wt sub ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), sub_dir, "Owned Submodule Thread", answer_text="sub ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), forged_sub, "Forged Foreign Submodule Leak")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), forged_ext_sub, "Forged External Submodule Leak")
+
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), app_sub, "BFS Contained Repo Submodule Thread", answer_text="appsub ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), app_wt_sub, "BFS External Worktree Submodule Thread", answer_text="appwtsub ok")
+
+        found = self._find(core, "mono")
+        self.assertEqual(
+            {r["title"] for r in found["threads"]},
+            {
+                "Outer Repo Thread",
+                "Nested Inner Repo Thread",
+                "Nested Inner Submodule Thread",
+                "Nested Inner Worktree Thread",
+                "Nested Inner Worktree Submodule Thread",
+                "Owned Submodule Thread",
+            },
+        )
+        for report in found["coverage"]:
+            self.assertTrue(report["coverage_complete"], report)
+
+        found_bfs = self._find(core, "bfs-sub")
+        self.assertEqual(
+            {r["title"] for r in found_bfs["threads"]},
+            {"BFS Contained Repo Submodule Thread", "BFS External Worktree Submodule Thread"},
+        )
+        for report in found_bfs["coverage"]:
+            self.assertTrue(report["coverage_complete"], report)
 
 
 class Antigravity236QueuedAndArtifactInputTests(unittest.TestCase):

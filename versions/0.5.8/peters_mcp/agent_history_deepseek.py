@@ -588,7 +588,7 @@ class Adapter:
         return actual[0] if actual else None
 
     @staticmethod
-    def _header_selected(result, project_roots, explicit_ids, excluded_roots):
+    def _header_selected(result, project_roots, explicit_ids, excluded_roots, *, extra_roots_for_paths=None):
         if project_roots is None and not excluded_roots:
             return True
         if result.native_id in explicit_ids:
@@ -598,12 +598,36 @@ class Adapter:
                 return False
             cwd_path = Path(result.cwd)
             if not any(cwd_path.is_relative_to(root) for root in project_roots):
-                return False
+                if extra_roots_for_paths is not None:
+                    extra_roots_for_paths(result.cwd)
+                if not any(cwd_path.is_relative_to(root) for root in project_roots):
+                    return False
         if excluded_roots and result.cwd:
             cwd_path = Path(result.cwd)
             if any(cwd_path.is_relative_to(excluded) for excluded in excluded_roots):
                 return False
         return True
+
+    def _read_header_cwd(self, location):
+        path, compressed = location
+        try:
+            with self.root.open(path) as stream:
+                cut = _FileCut(stream)
+                if compressed:
+                    with closing(_frames(cut, _MAX_FRAME, first_cap=_MAX_HEADER)) as frames:
+                        first = next(frames, None)
+                        if first is not None and (not first.endswith(b'\n') or first.count(b'\n') != 1):
+                            return None
+                        result = _header(first, path, _iso(cut.stamp[2] // 1_000_000))
+                else:
+                    first = stream.readline(_MAX_HEADER + 1)
+                    if len(first) > _MAX_HEADER or not first.endswith(b'\n'):
+                        return None
+                    result = _header(first, path, _iso(cut.stamp[2] // 1_000_000))
+                cut.verify()
+                return result.cwd
+        except AccessError:
+            return None
 
     @staticmethod
     def _extract_title(path, cut, compressed, lines, initial_consumed):
@@ -622,7 +646,8 @@ class Adapter:
         _title_cache_put(cache_key, title)
         return title
 
-    def _describe_at(self, location, *, project_roots=None, explicit_ids=(), excluded_roots=()):
+    def _describe_at(self, location, *, project_roots=None, explicit_ids=(), excluded_roots=(),
+                     extra_roots_for_paths=None):
         path, compressed = location
         with self.root.open(path) as stream:
             cut = _FileCut(stream)
@@ -632,7 +657,9 @@ class Adapter:
                     if first is not None and (not first.endswith(b'\n') or first.count(b'\n') != 1):
                         raise _unsupported()
                     result = _header(first, path, _iso(cut.stamp[2] // 1_000_000))
-                    if result.subagent or not self._header_selected(result, project_roots, explicit_ids, excluded_roots):
+                    if result.subagent or not self._header_selected(
+                            result, project_roots, explicit_ids, excluded_roots,
+                            extra_roots_for_paths=extra_roots_for_paths):
                         cut.verify()
                         return None
                     title = self._extract_title(path, cut, True, _frame_event_lines(frames), len(first))
@@ -643,7 +670,9 @@ class Adapter:
                 if not first.endswith(b'\n'):
                     first = None
                 result = _header(first, path, _iso(cut.stamp[2] // 1_000_000))
-                if result.subagent or not self._header_selected(result, project_roots, explicit_ids, excluded_roots):
+                if result.subagent or not self._header_selected(
+                        result, project_roots, explicit_ids, excluded_roots,
+                        extra_roots_for_paths=extra_roots_for_paths):
                     cut.verify()
                     return None
                 cut.remaining = max(0, cut.stamp[1] - len(first))
@@ -668,7 +697,8 @@ class Adapter:
                 warnings.add(error.code)
         self.warnings = tuple(sorted(warnings))
 
-    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=()):
+    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=(),
+                         extra_roots_for_paths=None):
         # Directory slugs are lossy. When the local store fits within the small
         # full-partition header budget, verify every session header directly so
         # clean projects can report exact partition completeness; otherwise fall
@@ -677,7 +707,19 @@ class Adapter:
         self.warnings = ('association_unverified',)
         explicit = frozenset(_encode_id(native) for native in explicit_ids)
         denied = frozenset(_encode_id(native) for native in denied_ids)
-        root_paths = tuple(Path(str(root)) for root in project_roots)
+        root_paths = [Path(str(root)) for root in project_roots]
+        seen_root_strs = {str(r) for r in root_paths}
+        checked_external_cwds = set()
+
+        def resolve_single_cwd(cwd):
+            if extra_roots_for_paths is None or cwd in checked_external_cwds:
+                return
+            checked_external_cwds.add(cwd)
+            for extra in extra_roots_for_paths((cwd,)):
+                if extra not in seen_root_strs:
+                    seen_root_strs.add(extra)
+                    root_paths.append(Path(extra))
+
         excluded_paths = tuple(Path(str(root)) for root in excluded_roots)
         full_cap = min(_MAX_FULL_PARTITION_ENTRIES, _MAX_ENTRIES)
         locations = defaultdict(list)
@@ -708,7 +750,8 @@ class Adapter:
                     location = self._unique_location(paths)
                     thread = (self._describe_at(location, project_roots=root_paths,
                                                 explicit_ids=explicit_ids,
-                                                excluded_roots=excluded_paths)
+                                                excluded_roots=excluded_paths,
+                                                extra_roots_for_paths=resolve_single_cwd if extra_roots_for_paths is not None else None)
                               if location is not None else None)
                 except AccessError:
                     unverifiable = True
@@ -721,7 +764,39 @@ class Adapter:
                 self.warnings = ()
             return
 
-        keys = tuple(_project_key(str(root)) for root in project_roots)
+        keys = list(_project_key(str(root)) for root in root_paths)
+        if extra_roots_for_paths is not None:
+            def _key_matches(name):
+                return any(name == key or name.startswith(key[:-2] + '-') for key in keys)
+
+            sample_cwds = []
+            sampled_dirs = 0
+            for directory, kind in self.root.iter_entries():
+                if sampled_dirs >= 256:
+                    break
+                if kind != 'dir' or not (directory.startswith('--') and directory.endswith('--')) or _key_matches(directory):
+                    continue
+                sampled_dirs += 1
+                for native, child_kind in self.root.iter_entries(directory):
+                    if child_kind != 'dir' or not _ENCODED_ID.fullmatch(native):
+                        continue
+                    try:
+                        loc = self._unique_location((f'{directory}/{native}',))
+                    except AccessError:
+                        continue
+                    if loc is None:
+                        continue
+                    cwd_val = self._read_header_cwd(loc)
+                    if cwd_val:
+                        sample_cwds.append(cwd_val)
+                        break
+            for extra in extra_roots_for_paths(sample_cwds):
+                if extra not in seen_root_strs:
+                    seen_root_strs.add(extra)
+                    root_paths.append(Path(extra))
+                    keys.append(_project_key(extra))
+
+        keys = tuple(keys)
 
         def selected(name):
             return any(name == key or name.startswith(key[:-2] + '-') for key in keys)

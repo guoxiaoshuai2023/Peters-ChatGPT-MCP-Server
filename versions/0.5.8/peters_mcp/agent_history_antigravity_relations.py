@@ -192,7 +192,7 @@ def verify_senders_iter(root, thread, contexts, child_items, birth, last, *, exc
     if len(groups) > 128 or sum(len(v) for v in groups.values()) > 128:
         raise AccessError('The native child conversation set exceeds the reader limit.', code='resource_exhausted')
     digest = sha256()
-    remaining_bytes, remaining_steps = _MAX_SQLITE * 4, MAX_STEPS * 4
+    remaining_bytes, remaining_steps = min(_MAX_SQLITE * 4, 512 * 1024 * 1024), MAX_STEPS * 4
     yield {'phase': 'scanning'}
     with root.sqlite(INDEX) as index:
         require(index.execute('PRAGMA user_version').fetchone() == (INDEX_VERSION,), RELATION)

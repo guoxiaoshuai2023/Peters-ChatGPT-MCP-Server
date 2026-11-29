@@ -421,15 +421,16 @@ class Adapter:
         except sqlite3.Error:
             raise _unsupported('Antigravity conversation index schema is not supported.') from None
 
-    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=()):
+    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=(),
+                         extra_roots_for_paths=None):
         """Select metadata candidates without claiming historical attribution.
 
         Current index workspace membership can narrow the search. It cannot
         prove the workspaces attached during an entire previous conversation.
         Explicit snapshot exceptions are verified independently by the core.
         """
-        roots = tuple(PurePosixPath(path) for path in project_roots
-                      if isinstance(path, str) and path.startswith('/') and '..' not in PurePosixPath(path).parts)
+        roots = [PurePosixPath(path) for path in project_roots
+                 if isinstance(path, str) and path.startswith('/') and '..' not in PurePosixPath(path).parts]
         excluded = tuple(PurePosixPath(path) for path in excluded_roots
                          if isinstance(path, str) and path.startswith('/') and '..' not in PurePosixPath(path).parts)
         explicit = tuple(dict.fromkeys(native for native in explicit_ids if _native_id(native)))
@@ -463,7 +464,8 @@ class Adapter:
         try:
             with self.root.sqlite(INDEX) as connection:
                 self._index(connection)
-                if native_capable:
+                observed_paths = set()
+                if native_capable or extra_roots_for_paths is not None:
                     # Only mark partition complete when every non-denied top-level row
                     # has parseable local workspace_uris so no candidate could be hidden.
                     unparseable = False
@@ -474,10 +476,24 @@ class Adapter:
                     ):
                         if cid not in denied and not _valid_workspace_list(raw_ws):
                             unparseable = True
-                            break
-                    if not unparseable:
+                            if extra_roots_for_paths is None:
+                                break
+                            continue
+                        if extra_roots_for_paths is not None and cid not in denied:
+                            try:
+                                observed_paths.update(_workspace_paths(raw_ws))
+                            except AccessError:
+                                pass
+                    if native_capable and not unparseable:
                         self.project_partition_complete = True
                         self.warnings = ()
+                if extra_roots_for_paths is not None and observed_paths:
+                    seen_roots = {str(r) for r in roots}
+                    for extra in extra_roots_for_paths(observed_paths):
+                        if (isinstance(extra, str) and extra.startswith('/')
+                                and '..' not in PurePosixPath(extra).parts and extra not in seen_roots):
+                            seen_roots.add(extra)
+                            roots.append(PurePosixPath(extra))
                 connection.create_function('mcp_workspace_candidate', 1, candidate, deterministic=True)
                 selected = 'mcp_workspace_candidate(substr(s.workspace_uris, 1, ?))'
                 arguments = [MAX_INDEX_FIELD_CHARS + 1, MAX_INDEX_FIELD_CHARS + 1]

@@ -27,9 +27,18 @@ from .history_location import LocationEvidence, git_metadata_locations, merge_wi
 GIT = "/usr/bin/git"
 MAX_GIT_OUTPUT = 2 * 1024 * 1024
 MAX_WORKTREE_REGISTRATIONS = 4096
-MAX_CONTAINED_REPO_DEPTH = 4
-MAX_CONTAINED_SCAN_DIRS = 512
-MAX_CONTAINED_REPOS = 16
+MAX_CONTAINED_REPO_DEPTH = 32
+MAX_CONTAINED_SCAN_DIRS = 4096
+MAX_CONTAINED_REPOS = 128
+MAX_LINKED_PARENT_HOPS = 32
+MAX_REVERSE_CANDIDATE_PATHS = 4096
+CONTAINED_SCAN_SKIP_NAMES = frozenset({
+    "node_modules", "__pycache__", ".venv", "venv", ".next", ".nuxt",
+    ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".nox", ".gradle", ".cargo", "pods",
+    "deriveddata", ".npm", ".yarn", ".pnpm-store", ".trash",
+    ".spotlight-v100", ".fseventsd",
+})
 _discovery_deadline = ContextVar("peters_discovery_deadline", default=None)
 _validation_observer = ContextVar("peters_history_topology", default=None)
 
@@ -134,6 +143,37 @@ def _runtime_identity(info):
 
 def _metadata_identity(info):
     return (*_runtime_identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _linked_gitdir_target(path):
+    """If path/.git is a small regular Git pointer file (no symlinks), return its lexical gitdir Path."""
+    try:
+        dotgit = path / ".git"
+        info = dotgit.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        return None
+    try:
+        fd, _ = _open_path(dotgit, directory=False)
+    except (OSError, AccessError):
+        return None
+    try:
+        raw = os.read(fd, 4097)
+    except OSError:
+        return None
+    finally:
+        _close_source_fd(fd)
+    if len(raw) > 4096 or b"\0" in raw:
+        return None
+    text = os.fsdecode(raw).rstrip("\n")
+    if not text.startswith("gitdir: ") or "\n" in text:
+        return None
+    target = Path(text[len("gitdir: "):])
+    try:
+        return _clean_path(target if target.is_absolute() else path / target)
+    except AccessError:
+        return None
 
 
 def _open_path(path, *, directory):
@@ -699,7 +739,6 @@ class RepositoryRegistry:
             other.root for other_id, other in self.projects.items() if other_id != project.id
         )
         exclude = getattr(project, "exclude", ())
-        allow_hidden = getattr(project, "allow_hidden", ())
         queue = [(root, ())]
         repos = []
         visited = 0
@@ -730,7 +769,8 @@ class RepositoryRegistry:
                     if dotgit is not None:
                         if stat.S_ISDIR(dotgit.st_mode):
                             repos.append(cur_path)
-                        # Stop at any Git boundary (primary dir, pointer file, or symlink).
+                        # Stop upfront BFS at any Git boundary; deep/nested repos
+                        # inside existing repos are also verified bottom-up on demand.
                         continue
                 if len(rel_parts) >= MAX_CONTAINED_REPO_DEPTH:
                     continue
@@ -738,7 +778,6 @@ class RepositoryRegistry:
                     for child_name in carveouts:
                         children.append((cur_path / child_name, (*rel_parts, child_name)))
                 else:
-                    carveout_names = {c.casefold() for c in exclude_carveout_children(rel_parts, exclude)}
                     names = []
                     try:
                         with os.scandir(fd) as scan:
@@ -753,11 +792,7 @@ class RepositoryRegistry:
                         continue
                     for name in sorted(names):
                         lower = name.casefold()
-                        if lower in BLOCKED_NAMES or lower in SEARCH_SKIP_NAMES:
-                            continue
-                        if (name.startswith(".")
-                                and name not in allow_hidden
-                                and lower not in carveout_names):
+                        if lower in BLOCKED_NAMES or lower in CONTAINED_SCAN_SKIP_NAMES:
                             continue
                         child_parts = (*rel_parts, name)
                         if (path_excluded(child_parts, exclude)
@@ -964,6 +999,305 @@ class RepositoryRegistry:
             raise AccessError(f"Worktree {entry['state']}: {entry['reason']}.")
         return entry
 
+    def _other_project_extents(self, snapshots):
+        extents = {}
+        for project_id, discovery in snapshots.items():
+            paths = {str(self.projects[project_id].root)}
+            for row in discovery["worktrees"]:
+                if row["state"] in {"valid", "unavailable"}:
+                    paths.add(row["root"])
+            extents[project_id] = paths
+        return extents
+
+    def _is_owned_submodule(self, project, git_node, snapshots):
+        """Return True iff git_node/.git is a verified submodule whose admin dir lives inside project.root."""
+        from .agent_history_policy import _overlap
+
+        target = _linked_gitdir_target(git_node)
+        if target is None:
+            return False
+        try:
+            target = _directory(target)
+        except (OSError, AccessError):
+            return False
+        if not target.is_relative_to(project.root):
+            return False
+        rel = target.relative_to(project.root).parts
+        git_idx = None
+        for idx in range(len(rel) - 2):
+            if rel[idx] == ".git" and rel[idx + 1] == "modules":
+                git_idx = idx
+                break
+        if git_idx is None:
+            return False
+        parent_repo = project.root.joinpath(*rel[:git_idx]) if git_idx > 0 else project.root
+        if git_node == parent_repo or not git_node.is_relative_to(parent_repo):
+            return False
+        proj_exclude = getattr(project, "exclude", ())
+        if (parent_repo != project.root
+                and path_excluded(parent_repo.relative_to(project.root).parts, proj_exclude)):
+            return False
+        if self.scope_policy is not None and (
+                self.scope_policy.excludes(target) or self.scope_policy.excludes(parent_repo / ".git")):
+            return False
+        extents = self._other_project_extents(snapshots)
+        for other_id, other_paths in extents.items():
+            if other_id == project.id:
+                continue
+            if any(_overlap(parent_repo, p) or _overlap(git_node, p) for p in other_paths):
+                return False
+        try:
+            parent_probe = _probe(parent_repo)
+            if parent_probe["root"] != parent_repo or parent_probe["common"] != parent_repo / ".git":
+                return False
+            fd, _ = _open_path(target, directory=True)
+            try:
+                head_info = os.stat("HEAD", dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(head_info.st_mode):
+                    return False
+            finally:
+                _close_source_fd(fd)
+        except (OSError, AccessError) as error:
+            if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
+                raise
+            return False
+        return True
+
+    def _probe_submodule_superproject(self, path):
+        """If path lies inside a real Git submodule, return its verified enclosing superproject probe."""
+        git_node = None
+        node = path
+        for _ in range(MAX_LINKED_PARENT_HOPS):
+            try:
+                info = (node / ".git").lstat()
+            except FileNotFoundError:
+                parent = node.parent
+                if parent == node:
+                    break
+                node = parent
+                continue
+            except OSError:
+                return None
+            if stat.S_ISREG(info.st_mode):
+                git_node = node
+            break
+        if git_node is None:
+            return None
+        target = _linked_gitdir_target(git_node)
+        if target is None or "modules" not in target.parts:
+            return None
+        try:
+            target = _directory(target)
+        except (OSError, AccessError):
+            return None
+        if self.scope_policy is not None and self.scope_policy.excludes(target):
+            return None
+        try:
+            fd, _ = _open_path(target, directory=True)
+            try:
+                head_info = os.stat("HEAD", dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(head_info.st_mode):
+                    return None
+            finally:
+                _close_source_fd(fd)
+        except (OSError, AccessError) as error:
+            if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
+                raise
+            return None
+        super_node = git_node.parent
+        for _ in range(MAX_LINKED_PARENT_HOPS):
+            if super_node == git_node:
+                break
+            try:
+                (super_node / ".git").lstat()
+            except FileNotFoundError:
+                parent = super_node.parent
+                if parent == super_node:
+                    break
+                super_node = parent
+                continue
+            except OSError:
+                return None
+            try:
+                super_probe = _probe(super_node)
+            except (OSError, AccessError) as error:
+                if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
+                    raise
+                parent = super_node.parent
+                if parent == super_node:
+                    break
+                super_node = parent
+                continue
+            if (git_node != super_probe["root"]
+                    and git_node.is_relative_to(super_probe["root"])
+                    and target.is_relative_to(super_probe["gitdir"] / "modules")):
+                return super_probe
+            return None
+        return None
+
+    def _verify_owned_directory_git(self, project, snapshot, probe, path, snapshots):
+        """Bottom-up strict verification that a probed Git checkout is owned by directory project.
+
+        Covers contained primary repositories at any depth, repos behind arbitrarily
+        many sibling directories, nested repos inside outer repos, bare-repo
+        worktrees owned inside project.root, and external linked worktrees on any
+        branch — while keeping foreign pointers, excluded paths, and cross-project
+        overlaps strictly fail-closed.
+        """
+        from .agent_history_policy import _overlap
+
+        default = next((item for item in snapshot["worktrees"] if item["is_default"]), None)
+        if default is None or default["state"] != "valid":
+            return None
+        common = probe["common"]
+        if not common.is_relative_to(project.root):
+            return None
+        if self.scope_policy is not None and self.scope_policy.excludes(common):
+            return None
+        proj_exclude = getattr(project, "exclude", ())
+        extents = self._other_project_extents(snapshots)
+        if common.name == ".git":
+            anchor_root = common.parent
+            if (anchor_root != project.root
+                    and path_excluded(anchor_root.relative_to(project.root).parts, proj_exclude)):
+                return None
+            if any(_overlap(anchor_root, p)
+                   for oid, paths in extents.items() if oid != project.id for p in paths):
+                return None
+        else:
+            # Bare repository owned strictly inside project.root with a linked worktree.
+            if probe["gitdir"] == common or common == project.root:
+                return None
+            if path_excluded(common.relative_to(project.root).parts, proj_exclude):
+                return None
+            if any(_overlap(common, p)
+                   for oid, paths in extents.items() if oid != project.id for p in paths):
+                return None
+            anchor_root = None
+        try:
+            _directory(project.root)
+            expected_dir_id = getattr(project, "directory_identity", None)
+            if expected_dir_id is not None:
+                fd, _ = _open_path(project.root, directory=True)
+                try:
+                    if persistent_identity_fd(fd) != expected_dir_id:
+                        return None
+                finally:
+                    _close_source_fd(fd)
+            if anchor_root is not None:
+                configured = _probe(anchor_root)
+                if (configured["root"] != anchor_root
+                        or configured["common"] != common
+                        or configured["common_identity"] != probe["common_identity"]):
+                    return None
+            else:
+                fd, info = _open_path(common, directory=True)
+                try:
+                    if [info.st_dev, info.st_ino] != probe["common_runtime_identity"]:
+                        return None
+                finally:
+                    _close_source_fd(fd)
+        except (OSError, AccessError) as error:
+            if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
+                raise
+            return None
+        existing = next((item for item in snapshot["worktrees"] if item["root"] == str(probe["root"])), None)
+        if existing is not None:
+            if existing["state"] != "valid":
+                return "invalid_existing"
+            if existing["repository_id"] is not None and not _pin_matches(existing["repository_id"], probe):
+                return None
+            entry = existing
+        else:
+            if any(_overlap(probe["root"], p)
+                   for oid, paths in extents.items() if oid != project.id for p in paths):
+                return "invalid_existing"
+            entry = {
+                "id": "wt-" + sha256(os.fsencode(probe["root"])).hexdigest()[:20],
+                "root": str(probe["root"]),
+                "branch": None,
+                "head": None,
+                "state": "valid",
+                "reason": "registered_worktree",
+                "is_default": False,
+                "repository_id": probe["repository_id"],
+                "root_identity": probe["root_runtime_identity"],
+            }
+        try:
+            path.relative_to(entry["root"])
+        except ValueError:
+            return None
+        if path != project.root and path.is_relative_to(project.root):
+            if path_excluded(path.relative_to(project.root).parts, proj_exclude):
+                return "excluded"
+        elif path != Path(entry["root"]):
+            if path_excluded(path.relative_to(entry["root"]).parts, proj_exclude, positive_only=True):
+                return "excluded"
+        return entry
+
+    def linked_worktree_roots_for_paths(self, project_id, candidate_paths, snapshots=None):
+        """Discover additional verified external linked worktree roots for a directory project from candidate paths.
+
+        Uses a bounded, zero-subprocess '.git' pointer prefilter before calling full
+        strict associate() verification, so external worktrees of arbitrarily deep
+        or deeply nested owned repos are never missed by upfront BFS caps.
+        """
+        project = self._project(project_id)
+        snapshots = self.discover_all() if snapshots is None else snapshots
+        snap = snapshots.get(project_id)
+        if snap is None or snap["mode"] != "directory":
+            return ()
+        default = next((item for item in snap["worktrees"] if item["is_default"]), None)
+        if default is None or default["state"] != "valid":
+            return ()
+        known_roots = {Path(item["root"]) for item in snap["worktrees"] if item["state"] == "valid"}
+        extra_roots = set()
+        checked_nodes = {}
+        seen_paths = 0
+        for raw in candidate_paths:
+            if seen_paths >= MAX_REVERSE_CANDIDATE_PATHS:
+                break
+            if not isinstance(raw, (str, Path)) or not str(raw):
+                continue
+            try:
+                clean = _clean_path(raw)
+            except AccessError:
+                continue
+            seen_paths += 1
+            if any(clean.is_relative_to(root) for root in known_roots):
+                continue
+            node = clean
+            for _ in range(MAX_LINKED_PARENT_HOPS):
+                if node in checked_nodes:
+                    break
+                try:
+                    info = (node / ".git").lstat()
+                except FileNotFoundError:
+                    checked_nodes[node] = None
+                    parent = node.parent
+                    if parent == node:
+                        break
+                    node = parent
+                    continue
+                except OSError:
+                    checked_nodes[node] = None
+                    break
+                if stat.S_ISREG(info.st_mode):
+                    target = _linked_gitdir_target(node)
+                    if target is not None and target.is_relative_to(project.root):
+                        assoc = self.associate(str(node), snapshots)
+                        if (assoc["state"] == "matched"
+                                and assoc["project_id"] == project_id
+                                and assoc["root"]):
+                            matched_root = Path(assoc["root"])
+                            extra_roots.add(str(matched_root))
+                            known_roots.add(matched_root)
+                            checked_nodes[node] = matched_root
+                            break
+                checked_nodes[node] = None
+                break
+        return tuple(sorted(extra_roots))
+
     def associate(self, cwd, snapshots=None):
         def result(state, reason, project_id=None, entry=None, history_birth=None, identity=None, git=None):
             value = {"state": state, "project_id": project_id,
@@ -1022,13 +1356,14 @@ class RepositoryRegistry:
         if self.scope_policy is not None and self.scope_policy.excludes(path):
             return result("outside", "protected_path")
         # Directory projects authorize their physical subtree and any owned
-        # primary Git repositories + verified linked worktrees discovered inside
-        # it. The most specific member owns a nested path; an unavailable child
-        # grant cannot fall back to its parent. Equal roots remain ambiguous.
+        # Git repositories + verified linked worktrees discovered inside or
+        # pointing back into it. The most specific member owns a nested path;
+        # an unavailable child grant cannot fall back to its parent.
         claims = [(project_id, snapshot, entry)
                   for project_id, snapshot in snapshots.items()
                   for entry in snapshot["worktrees"]
                   if path.is_relative_to(entry["root"])]
+        nested_git_inside_directory = False
         if claims:
             depth = max(len(Path(entry["root"]).parts) for _, _, entry in claims)
             nearest = [(pid, snap, entry) for pid, snap, entry in claims
@@ -1041,10 +1376,10 @@ class RepositoryRegistry:
                     return result("pending", "configured_directory_unavailable")
                 project = self._project(project_id)
                 proj_exclude = getattr(project, "exclude", ())
+                git_node = None
                 if path != project.root and path.is_relative_to(project.root):
                     if path_excluded(path.relative_to(project.root).parts, proj_exclude):
                         return result("outside", "path_excluded_by_project_policy")
-                    # Never silently inherit an unverified or foreign nested Git boundary.
                     node = path
                     while node != project.root and node.is_relative_to(project.root):
                         try:
@@ -1054,33 +1389,48 @@ class RepositoryRegistry:
                             continue
                         except OSError:
                             return result("pending", "working_directory_unavailable_or_changed")
-                        return result("outside", "foreign_repository_boundary")
-                try:
-                    with ExitStack() as stack:
-                        handles = _ProbeHandles(stack)
-                        _, anchor = handles.open(entry["root"])
-                        if [anchor.st_dev, anchor.st_ino] != entry.get("root_identity"):
-                            return result("pending", "configured_directory_identity_changed")
-                        handles.open(path)
-                        handles.verify()
-                except (OSError, AccessError) as error:
-                    if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
-                        raise
-                    return result("pending", "working_directory_unavailable_or_changed")
-                registration = getattr(project, "registration_identity", None)
-                return result("matched", "verified_configured_directory_subtree", project_id, entry,
-                              registration["birthtime_ns"] if registration else None, registration)
+                        git_node = node
+                        break
+                if git_node is not None and not self._is_owned_submodule(project, git_node, snapshots):
+                    # Verify bottom-up via strict Git probe below: owned primary
+                    # repos / linked worktrees inside project.root pass; foreign
+                    # pointers fail closed as foreign_repository_boundary.
+                    nested_git_inside_directory = True
+                else:
+                    try:
+                        with ExitStack() as stack:
+                            handles = _ProbeHandles(stack)
+                            _, anchor = handles.open(entry["root"])
+                            if [anchor.st_dev, anchor.st_ino] != entry.get("root_identity"):
+                                return result("pending", "configured_directory_identity_changed")
+                            handles.open(path)
+                            handles.verify()
+                    except (OSError, AccessError) as error:
+                        if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
+                            raise
+                        return result("pending", "working_directory_unavailable_or_changed")
+                    registration = getattr(project, "registration_identity", None)
+                    return result("matched", "verified_configured_directory_subtree", project_id, entry,
+                                  registration["birthtime_ns"] if registration else None, registration)
+        from_submodule = False
         try:
             probe = _probe(path)
         except (OSError, AccessError) as error:
             if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
                 raise
-            return result("pending", "working_directory_missing_or_repository_unverifiable")
+            probe = self._probe_submodule_superproject(path)
+            if probe is None:
+                if nested_git_inside_directory:
+                    return result("outside", "foreign_repository_boundary")
+                return result("pending", "working_directory_missing_or_repository_unverifiable")
+            from_submodule = True
         matches = []
         authorized_repository = False
         for project_id, snapshot in snapshots.items():
             project = self._project(project_id)
             if snapshot["mode"] == "repository":
+                if from_submodule:
+                    continue
                 if not _pin_matches(snapshot["repository_id"], probe):
                     continue
                 # Pins of different versions can authorize the same common object.
@@ -1105,55 +1455,15 @@ class RepositoryRegistry:
                             continue
                         matches.append((project_id, entry))
             elif snapshot["mode"] == "directory":
-                candidate_entries = [
-                    entry for entry in snapshot["worktrees"]
-                    if entry["repository_id"] is not None and _pin_matches(entry["repository_id"], probe)
-                ]
-                if not candidate_entries:
+                verified = self._verify_owned_directory_git(project, snapshot, probe, path, snapshots)
+                if verified == "excluded":
+                    return result("outside", "path_excluded_by_project_policy")
+                if verified == "invalid_existing":
+                    authorized_repository = True
                     continue
-                common = probe["common"]
-                if common.name != ".git" or not common.is_relative_to(project.root):
-                    continue
-                anchor_root = common.parent
-                proj_exclude = getattr(project, "exclude", ())
-                if (anchor_root != project.root
-                        and path_excluded(anchor_root.relative_to(project.root).parts, proj_exclude)):
-                    continue
-                if self.scope_policy is not None and self.scope_policy.excludes(common):
-                    continue
-                try:
-                    _directory(project.root)
-                    expected_dir_id = getattr(project, "directory_identity", None)
-                    if expected_dir_id is not None:
-                        fd, _ = _open_path(project.root, directory=True)
-                        try:
-                            if persistent_identity_fd(fd) != expected_dir_id:
-                                continue
-                        finally:
-                            _close_source_fd(fd)
-                    configured = _probe(anchor_root)
-                except (OSError, AccessError) as error:
-                    if isinstance(error, AccessError) and error.code == "source_cleanup_pending":
-                        raise
-                    continue
-                if (configured["root"] != anchor_root
-                        or configured["common"] != probe["common"]
-                        or configured["common_identity"] != probe["common_identity"]):
-                    continue
-                authorized_repository = True
-                for entry in candidate_entries:
-                    if entry["state"] == "valid" and str(probe["root"]) == entry["root"]:
-                        try:
-                            path.relative_to(entry["root"])
-                        except ValueError:
-                            continue
-                        if path != project.root and path.is_relative_to(project.root):
-                            if path_excluded(path.relative_to(project.root).parts, proj_exclude):
-                                return result("outside", "path_excluded_by_project_policy")
-                        elif path != Path(entry["root"]):
-                            if path_excluded(path.relative_to(entry["root"]).parts, proj_exclude, positive_only=True):
-                                return result("outside", "path_excluded_by_project_policy")
-                        matches.append((project_id, entry))
+                if verified is not None:
+                    authorized_repository = True
+                    matches.append((project_id, verified))
         if len(matches) > 1:
             return result("ambiguous", "repository_is_configured_as_multiple_projects")
         if matches:
@@ -1162,4 +1472,6 @@ class RepositoryRegistry:
                           probe["history_birth_ns"], probe["history_root_identity"], probe)
         if authorized_repository:
             return result("pending", "working_directory_not_in_valid_authorized_registration")
+        if nested_git_inside_directory:
+            return result("outside", "foreign_repository_boundary")
         return result("outside", "repository_is_not_authorized")

@@ -695,8 +695,16 @@ class AgentHistoryCore:
                 aliases = tuple(alias["old_root"] for alias in getattr(source, "path_aliases", ())
                                 if alias["project_id"] == scope.project)
                 explicit = tuple(native for native, project in source.threads.items() if project == scope.project)
-                return adapter, adapter.discover_project((*roots, *aliases), explicit_ids=explicit, excluded_roots=excluded,
-                                                        denied_ids=source.denied)
+                kwargs = {"explicit_ids": explicit, "excluded_roots": excluded, "denied_ids": source.denied}
+                if scope.worktrees[scope.project]["mode"] == "directory":
+                    import inspect
+                    if "extra_roots_for_paths" in inspect.signature(adapter.discover_project).parameters:
+                        kwargs["extra_roots_for_paths"] = (
+                            lambda paths: self.catalog.repositories.linked_worktree_roots_for_paths(
+                                scope.project, paths, scope.worktrees
+                            )
+                        )
+                return adapter, adapter.discover_project((*roots, *aliases), **kwargs)
             adapter.project_partition_complete = False
             return adapter, ()
         return adapter, adapter.discover()

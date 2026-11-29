@@ -686,9 +686,25 @@ class HistoryAccess:
                     ids = list(config['threads'])
                     where.append('id IN (' + ','.join('?' for _ in ids) + ')'); params.extend(ids)
                 elif project_id or config.get('unified'):
-                    requested = (config['snapshots'].get(project_id, {}),) if project_id else config['snapshots'].values()
-                    roots = [w['root'] for item in requested for w in item.get('worktrees', [])
+                    requested_items = ([(project_id, config['snapshots'].get(project_id, {}))]
+                                       if project_id else list(config['snapshots'].items()))
+                    roots = [w['root'] for _, item in requested_items for w in item.get('worktrees', [])
                              if not config.get('unified') or w['state'] == 'valid']
+                    dir_pids = [pid for pid, item in requested_items if item.get('mode') == 'directory']
+                    if dir_pids and self.catalog is not None:
+                        distinct_cwds = [
+                            row[0] for row in connection.execute(
+                                "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND cwd != '' LIMIT 4096"
+                            )
+                        ]
+                        seen_roots = set(roots)
+                        for pid in dir_pids:
+                            for extra in self.catalog.repositories.linked_worktree_roots_for_paths(
+                                pid, distinct_cwds, config['snapshots']
+                            ):
+                                if extra not in seen_roots:
+                                    seen_roots.add(extra)
+                                    roots.append(extra)
                     terms = []
                     for root in roots:
                         prefix = str(root).rstrip('/') + '/'

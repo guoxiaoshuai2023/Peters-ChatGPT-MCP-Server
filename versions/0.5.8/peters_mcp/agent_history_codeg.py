@@ -396,35 +396,48 @@ class Adapter:
                 if thread is not None:
                     yield thread
 
-    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=()):
+    def discover_project(self, project_roots, *, explicit_ids=(), excluded_roots=(), denied_ids=(),
+                         extra_roots_for_paths=None):
         """Select project-indexed candidates before charging the body-read budget."""
         self.warnings = ()
         self.unsupported_agent_types = ()
-        terms, values = [], []
-        for root in project_roots:
-            root = str(root).rstrip("/")
-            prefix = root + "/"
-            terms.append("(f.path = ? OR substr(f.path, 1, ?) = ?)")
-            values.extend((root, len(prefix), prefix))
-        predicate = "(" + " OR ".join(terms) + ")" if terms else "0"
-        for root in excluded_roots:
-            root = str(root).rstrip("/")
-            prefix = root + "/"
-            predicate += " AND NOT (f.path = ? OR substr(f.path, 1, ?) = ?)"
-            values.extend((root, len(prefix), prefix))
-        ids = tuple(value for native in explicit_ids if (value := _index_id(native)) is not None)
-        if ids:
-            predicate = "(" + predicate + ") OR c.id IN (" + ",".join("?" for _ in ids) + ")"
-            values.extend(ids)
-        if not terms and not ids:
-            return
-        denied = tuple(value for native in denied_ids if (value := _index_id(native)) is not None)
-        if denied:
-            predicate = "(" + predicate + ") AND c.id NOT IN (" + ",".join("?" for _ in denied) + ")"
-            values.extend(denied)
+        effective_roots = list(project_roots)
         warnings = set()
         unsupported = set()
         with self.root.sqlite(_DATABASE) as db:
+            if extra_roots_for_paths is not None:
+                folder_paths = [
+                    row[0] for row in db.execute(
+                        "SELECT DISTINCT path FROM folder WHERE deleted_at IS NULL AND path IS NOT NULL AND path != '' LIMIT 4096"
+                    )
+                ]
+                seen_roots = {str(r) for r in effective_roots}
+                for extra in extra_roots_for_paths(folder_paths):
+                    if extra not in seen_roots:
+                        seen_roots.add(extra)
+                        effective_roots.append(extra)
+            terms, values = [], []
+            for root in effective_roots:
+                root = str(root).rstrip("/")
+                prefix = root + "/"
+                terms.append("(f.path = ? OR substr(f.path, 1, ?) = ?)")
+                values.extend((root, len(prefix), prefix))
+            predicate = "(" + " OR ".join(terms) + ")" if terms else "0"
+            for root in excluded_roots:
+                root = str(root).rstrip("/")
+                prefix = root + "/"
+                predicate += " AND NOT (f.path = ? OR substr(f.path, 1, ?) = ?)"
+                values.extend((root, len(prefix), prefix))
+            ids = tuple(value for native in explicit_ids if (value := _index_id(native)) is not None)
+            if ids:
+                predicate = "(" + predicate + ") OR c.id IN (" + ",".join("?" for _ in ids) + ")"
+                values.extend(ids)
+            if not terms and not ids:
+                return
+            denied = tuple(value for native in denied_ids if (value := _index_id(native)) is not None)
+            if denied:
+                predicate = "(" + predicate + ") AND c.id NOT IN (" + ",".join("?" for _ in denied) + ")"
+                values.extend(denied)
             for (agent_type,) in db.execute(_UNSUPPORTED_TYPES_QUERY + " AND (" + predicate + ")", values):
                 if isinstance(agent_type, str) and _SAFE_AGENT_TYPE.fullmatch(agent_type):
                     unsupported.add(agent_type)

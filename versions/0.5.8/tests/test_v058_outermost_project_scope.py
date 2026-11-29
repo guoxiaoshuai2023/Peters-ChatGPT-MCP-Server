@@ -933,6 +933,209 @@ class OutermostProjectScopeTests(unittest.TestCase):
         for report in found_bfs["coverage"]:
             self.assertTrue(report["coverage_complete"], report)
 
+    def test_r3_reverse_order_independence_honest_truncation_and_live_stamp_cache_invalidation(self):
+        """Regression for L4 R2 findings #1, #2, and #3:
+        1. A deep path hitting a parent-hop cap NEVER poisons checked_nodes for shallower
+           sibling paths in the same external worktree, and default MAX_LINKED_PARENT_HOPS=512
+           covers depth-32+ sessions directly regardless of enumeration order.
+        2. Any reverse-discovery budget truncation (hop cap, candidate-path cap, or DeepSeek
+           large-store slug cap) reports coverage_complete=False + resource_exhausted honestly.
+        3. Per-project live-stamp discovery cache avoids redundant git spawns on unchanged
+           repos while instantly invalidating on new worktrees, new nested repos, or commits,
+           and discover_all_iter yields cooperative authorization_check checkpoints.
+        """
+        from peters_mcp import workspaces as ws_mod
+
+        outer = self.base / "r3-outer-git"
+        _init_git_repo(outer)
+        nested = outer / ".repos" / "nested"
+        _init_git_repo(nested)
+        wt_deep_first = self.base / "r3-wt-deep-first"
+        _git_cmd(nested, "worktree", "add", "-b", "feat/deep-first", str(wt_deep_first))
+        wt_other = self.base / "r3-wt-other"
+        _git_cmd(nested, "worktree", "add", "-b", "feat/other", str(wt_other))
+
+        # Construct depth-32 and depth-2 directories sharing the exact same first-level ancestors!
+        deep32 = wt_deep_first.joinpath(*(["a"] * 32))
+        deep32.mkdir(parents=True)
+        shallow2 = wt_deep_first / "a" / "a"
+        other_sub = wt_other / "src"
+        other_sub.mkdir(parents=True, exist_ok=True)
+
+        doc = self._base_document()
+        doc["projects"] = [
+            {"id": "r3-proj", "name": "R3 Project", "root": str(outer)},
+            {"id": "r3-plain", "name": "R3 Plain", "root": str(self.base / "r3-plain")},
+        ]
+        (self.base / "r3-plain").mkdir(parents=True)
+        self.store_dir = self.base / "r3-store" / "generations-state"
+        self.descriptor = self.base / "r3-store" / "policy.json"
+        self.control_dir = self.base / "r3-store"
+        self.control_dir.mkdir(mode=0o700)
+        os.chmod(self.control_dir, 0o700)
+        self._activate_v2(doc)
+        _, catalog, legacy, core = self._open_core()
+
+        _wait_next_second()
+        # Insert deep-32 FIRST in SQLite so DISTINCT cwd enumerates deep-32 BEFORE shallow-2!
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), deep32, "Deep32 Worktree Session", answer_text="deep32 ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), shallow2, "Shallow2 Worktree Session", answer_text="shallow2 ok")
+        _add_codex_thread(self.codex_home, str(uuid.uuid4()), other_sub, "Other Worktree Session", answer_text="other ok")
+
+        _add_codeg_thread(self.codeg_home, 201, 201, deep32, "Codeg Deep32 Session")
+        _add_codeg_thread(self.codeg_home, 202, 202, shallow2, "Codeg Shallow2 Session")
+
+        _add_deepseek_thread(self.ds_home, "ds-r3-deep", deep32, "DeepSeek Deep32 Session")
+        _add_deepseek_thread(self.ds_home, "ds-r3-shallow", shallow2, "DeepSeek Shallow2 Session")
+
+        # 1a. Under default MAX_LINKED_PARENT_HOPS (512), ALL sessions (including depth-32!) pass with coverage_complete=True.
+        found_default = self._find(core, "r3-proj")
+        self.assertEqual(
+            {r["title"] for r in found_default["threads"]},
+            {
+                "Deep32 Worktree Session", "Shallow2 Worktree Session", "Other Worktree Session",
+                "Codeg Deep32 Session", "Codeg Shallow2 Session",
+                "DeepSeek Deep32 Session", "DeepSeek Shallow2 Session",
+            },
+        )
+        self.assertTrue(found_default["coverage_complete"], found_default["coverage"])
+
+        # 1b & 2a. Force a tight hop cap (MAX_LINKED_PARENT_HOPS=5) so deep-32 truncates BEFORE reaching .git:
+        #   - Shallow-2 MUST STILL be discovered & read (zero checked_nodes poisoning across deep-first order!)
+        #   - Coverage MUST honestly report coverage_complete=False + resource_exhausted!
+        with patch("peters_mcp.workspaces.MAX_LINKED_PARENT_HOPS", 5):
+            snaps = catalog.repositories.discover_all()
+            roots_df, trunc_df = catalog.repositories.linked_worktree_roots_for_paths_detailed(
+                "r3-proj", [str(deep32), str(shallow2)], snaps,
+            )
+            self.assertEqual(roots_df, (str(wt_deep_first),))
+            self.assertTrue(trunc_df)
+
+            found_hop = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "r3-proj", "query": "Shallow2 Worktree Session", "agent": "",
+                    "source_id": "codex", "cursor": "", "limit": 10,
+                    "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertEqual([r["title"] for r in found_hop["threads"]], ["Shallow2 Worktree Session"])
+            self.assertFalse(found_hop["coverage_complete"])
+            self.assertIn("resource_exhausted", found_hop["coverage"][0]["warnings"])
+
+            # Legacy find_codex_threads MUST also surface reverse_worktree_discovery_truncated!
+            legacy_hop = _finish(legacy._find_codex_threads_iter(
+                query="Shallow2 Worktree Session", project_id="r3-proj",
+                caller={"actor": self.actor, "policy_actor": self.actor},
+            ))
+            self.assertEqual([r["title"] for r in legacy_hop["threads"]], ["Shallow2 Worktree Session"])
+            self.assertFalse(legacy_hop["coverage_complete"])
+            self.assertTrue(any(w["reason"] == "reverse_worktree_discovery_truncated" for w in legacy_hop["warnings"]))
+
+            # Codeg MUST also mark resource_exhausted when hop-truncated!
+            codeg_hop = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "r3-proj", "query": "Codeg Shallow2 Session", "agent": "",
+                    "source_id": "codeg", "cursor": "", "limit": 10,
+                    "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertEqual([r["title"] for r in codeg_hop["threads"]], ["Codeg Shallow2 Session"])
+            self.assertFalse(codeg_hop["coverage_complete"])
+            self.assertIn("resource_exhausted", codeg_hop["coverage"][0]["warnings"])
+
+        # 2b. Force tight candidate-path cap (MAX_REVERSE_CANDIDATE_PATHS=1) across Codex & Codeg:
+        #     MUST honestly report coverage_complete=False + resource_exhausted!
+        with patch("peters_mcp.workspaces.MAX_REVERSE_CANDIDATE_PATHS", 1):
+            codex_cap = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "r3-proj", "query": "", "agent": "",
+                    "source_id": "codex", "cursor": "", "limit": 10,
+                    "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertFalse(codex_cap["coverage_complete"])
+            self.assertIn("resource_exhausted", codex_cap["coverage"][0]["warnings"])
+
+            codeg_cap = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "r3-proj", "query": "", "agent": "",
+                    "source_id": "codeg", "cursor": "", "limit": 10,
+                    "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertFalse(codeg_cap["coverage_complete"])
+            self.assertIn("resource_exhausted", codeg_cap["coverage"][0]["warnings"])
+
+        # 2c. DeepSeek large-store slug-partition fallback MUST report coverage_complete=False when exceeded!
+        with patch("peters_mcp.agent_history_deepseek._MAX_FULL_PARTITION_ENTRIES", 1):
+            ds_large = _finish(core.operation_iter(
+                "find_agent_threads",
+                {
+                    "project_id": "r3-proj", "query": "", "agent": "",
+                    "source_id": "deepseek", "cursor": "", "limit": 10,
+                    "actor": self.actor, "policy_actor": self.actor,
+                },
+            ))
+            self.assertFalse(ds_large["coverage_complete"])
+            self.assertEqual(
+                {r["title"] for r in ds_large["threads"]},
+                {"DeepSeek Deep32 Session", "DeepSeek Shallow2 Session"},
+            )
+
+        # 3. Verify cooperative discover_all_iter yielding + live-stamp cache zero-git reuse & instant invalidation!
+        checkpoints = []
+        gen = catalog.repositories.discover_all_iter()
+        while True:
+            try:
+                checkpoints.append(next(gen))
+            except StopIteration:
+                break
+        self.assertGreaterEqual(len(checkpoints), 1)
+        self.assertTrue(all(ck == {"phase": "authorization_check"} for ck in checkpoints))
+
+        # Warm call on unchanged filesystem MUST execute ZERO git subprocesses!
+        orig_git = ws_mod._git
+        git_calls = []
+
+        def counting_git(*args, **kwargs):
+            git_calls.append(args)
+            return orig_git(*args, **kwargs)
+
+        # Prime cache with counting_git active so id(_git) stays constant across both calls.
+        with patch.object(ws_mod, "_git", side_effect=counting_git):
+            first_snap = catalog.repositories.discover_all()
+            self.assertGreater(len(git_calls), 0)
+            git_calls.clear()
+            second_snap = catalog.repositories.discover_all()
+            self.assertEqual(len(git_calls), 0, f"Expected 0 git spawns on unchanged warm call, got {git_calls}")
+            self.assertEqual(first_snap["r3-proj"]["fingerprint"], second_snap["r3-proj"]["fingerprint"])
+
+            # Normal commit MUST invalidate head_refs and update head immediately!
+            old_head = next(w["head"] for w in second_snap["r3-proj"]["worktrees"] if w["is_default"])
+            (outer / "commit-note.txt").write_text("v2\n", encoding="utf-8")
+            _git_cmd(outer, "add", "commit-note.txt")
+            _git_cmd(outer, "commit", "-m", "advance head")
+            after_commit = catalog.repositories.discover_all()
+            new_head = next(w["head"] for w in after_commit["r3-proj"]["worktrees"] if w["is_default"])
+            self.assertNotEqual(old_head, new_head)
+
+            # New nested primary repo inside r3-plain (mode="directory") MUST invalidate immediately!
+            git_calls.clear()
+            new_nested = self.base / "r3-plain" / "apps" / "fresh-repo"
+            _init_git_repo(new_nested)
+            after_nested = catalog.repositories.discover_all()
+            self.assertIn(str(new_nested), [w["root"] for w in after_nested["r3-plain"]["worktrees"]])
+
+            # New external worktree of fresh-repo MUST invalidate immediately!
+            new_wt = self.base / "r3-fresh-wt"
+            _git_cmd(new_nested, "worktree", "add", "-b", "feat/fresh", str(new_wt))
+            after_wt = catalog.repositories.discover_all()
+            self.assertIn(str(new_wt), [w["root"] for w in after_wt["r3-plain"]["worktrees"]])
+
 
 class Antigravity236QueuedAndArtifactInputTests(unittest.TestCase):
     def _fixture(self):

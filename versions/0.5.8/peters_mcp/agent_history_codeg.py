@@ -406,9 +406,11 @@ class Adapter:
         unsupported = set()
         with self.root.sqlite(_DATABASE) as db:
             if extra_roots_for_paths is not None:
+                from .workspaces import MAX_REVERSE_CANDIDATE_PATHS
                 folder_paths = [
                     row[0] for row in db.execute(
-                        "SELECT DISTINCT path FROM folder WHERE deleted_at IS NULL AND path IS NOT NULL AND path != '' LIMIT 4096"
+                        "SELECT DISTINCT path FROM folder WHERE deleted_at IS NULL AND path IS NOT NULL AND path != '' LIMIT ?",
+                        (MAX_REVERSE_CANDIDATE_PATHS + 1,),
                     )
                 ]
                 seen_roots = {str(r) for r in effective_roots}

@@ -25,19 +25,36 @@ boundary strictly fail-closed:
        recursing past an outer primary `.git` boundary.
     2. **Candidate-driven bottom-up reverse verification** in
        `RepositoryRegistry.associate()` and
-       `RepositoryRegistry.linked_worktree_roots_for_paths()` (integrated into
-       all four history sources: Codex, Antigravity, Codeg, and DeepSeek
+       `RepositoryRegistry.linked_worktree_roots_for_paths_detailed()` (integrated
+       into all four history sources: Codex, Antigravity, Codeg, and DeepSeek
        Harness including large-store slug-partition mode) removes arbitrary
        depth, sibling-directory-count, and repository-count caps for history
        attribution and also verifies nested independent primary repositories
        inside an outer `.git` repository, owned Git submodules (both inside
        contained repos and inside their external linked worktrees), and
        bare-repository linked worktrees owned strictly inside `project.root` —
-       using a zero-subprocess `.git` pointer prefilter (`MAX_LINKED_PARENT_HOPS = 32`,
+       using a zero-subprocess `.git` pointer prefilter (`MAX_LINKED_PARENT_HOPS = 512`,
        `MAX_REVERSE_CANDIDATE_PATHS = 4096`) followed by full strict `associate()`
-       proof. Foreign `.git` pointer files, forged external submodule pointers,
+       proof. Memoization commits visited parent nodes ONLY on definite terminal
+       outcomes so truncated walks can never poison or suppress shallower sibling
+       paths, and any budget truncation (hop cap, `4,096` distinct candidate
+       paths, or DeepSeek's `256`-entry full-partition / `256`-slug fallback cap)
+       honestly reports `coverage_complete=false` with `resource_exhausted`.
+       Foreign `.git` pointer files, forged external submodule pointers,
        symlinks, excluded paths, and overlapping cross-project worktrees remain
        strictly fail-closed (`foreign_repository_boundary` / `outside` / `conflict`).
+  - **Cooperative multi-project discovery & live-stamp-verified reuse under
+    background QoS (`workspaces.py`, `history.py`, `agent_history.py`)**:
+    `RepositoryRegistry.discover_all_iter()` yields cooperative
+    `authorization_check` checkpoints between projects, eliminates redundant
+    per-repository primary `_probe` calls and duplicate `discover_all()` passes
+    across `AgentHistoryCore._codex_config` and `revalidate_result_iter`, and
+    reuses verified per-project Git discovery only when every live filesystem
+    stamp (`locations`, `controls`, `registrations`, `head_refs`, and
+    `_contained_primary_repos`) matches on disk (zero TTL; instant invalidation
+    on commits, worktree add/move/remove, nested repo creation, config edits, or
+    policy generation changes), eliminating `taskpolicy -b` step timeouts and
+    validation-poll livelocks across 10+ project workspaces.
   - Preserves `main` (`repository_id=None`) identity and directory birth-time
     continuity on `mode="directory"` projects (including directories that run
     `git init` after initial sessions exist), while enforcing strict worktree,

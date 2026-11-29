@@ -112,7 +112,12 @@ class HistoryAccess:
             return Path(document["codex_home"]) if document is not None else None
         return self._configuration(guard_codex=False).get("home")
 
-    def _configuration(self, caller=None, project_id="", *, guard_codex=True):
+    def _configuration(self, caller=None, project_id="", *, guard_codex=True, snapshots=None):
+        return self._drain(self._configuration_iter(
+            caller=caller, project_id=project_id, guard_codex=guard_codex, snapshots=snapshots,
+        ))
+
+    def _configuration_iter(self, caller=None, project_id="", *, guard_codex=True, snapshots=None):
         policy = self.unified_policy
         epoch = policy.snapshot() if policy is not None else None
         anchored_root = None
@@ -194,7 +199,8 @@ class HistoryAccess:
             threads = {tid: {**grant, "_association": {"source": "explicit_configuration",
                        "state": "explicit", "project_id": grant.get("project_id")}}
                        for tid, grant in threads.items() if tid not in denied}
-            snapshots = self.catalog.repositories.discover_all() if inherit and self.catalog else {}
+            if snapshots is None:
+                snapshots = (yield from self.catalog.repositories.discover_all_iter()) if inherit and self.catalog else {}
             fingerprints = {pid: snap["fingerprint"] for pid, snap in snapshots.items()}
             gate = (epoch[1], caller, project_id) if epoch is not None else None
             scope_material = raw + json.dumps(fingerprints, sort_keys=True).encode()
@@ -692,16 +698,21 @@ class HistoryAccess:
                              if not config.get('unified') or w['state'] == 'valid']
                     dir_pids = [pid for pid, item in requested_items if item.get('mode') == 'directory']
                     if dir_pids and self.catalog is not None:
+                        from .workspaces import MAX_REVERSE_CANDIDATE_PATHS
                         distinct_cwds = [
                             row[0] for row in connection.execute(
-                                "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND cwd != '' LIMIT 4096"
+                                "SELECT DISTINCT cwd FROM threads WHERE cwd IS NOT NULL AND cwd != '' LIMIT ?",
+                                (MAX_REVERSE_CANDIDATE_PATHS + 1,),
                             )
                         ]
                         seen_roots = set(roots)
                         for pid in dir_pids:
-                            for extra in self.catalog.repositories.linked_worktree_roots_for_paths(
+                            extra_roots, truncated = self.catalog.repositories.linked_worktree_roots_for_paths_detailed(
                                 pid, distinct_cwds, config['snapshots']
-                            ):
+                            )
+                            if truncated:
+                                config['reverse_discovery_truncated'] = True
+                            for extra in extra_roots:
                                 if extra not in seen_roots:
                                     seen_roots.add(extra)
                                     roots.append(extra)
@@ -1327,7 +1338,7 @@ class HistoryAccess:
 
     def _revalidate_iter(self, config, rows, snapshots=None):
         options = ({"caller": config["caller"], "project_id": config["project_id"]} if config.get("unified") else {})
-        fresh = self._configuration(**options)
+        fresh = yield from self._configuration_iter(**options)
         if fresh['scope'] != config['scope']:
             raise AccessError('History authorization or project topology changed; start a fresh read.',code='authorization_changed')
         for tid,row in rows.items():
@@ -1347,7 +1358,7 @@ class HistoryAccess:
             fresh['threads'][tid]=grant
             yield {'phase':'authorization_check'}
         # Check config again after any suspended source verification.
-        if self._configuration(**options)['scope'] != config['scope']:
+        if (yield from self._configuration_iter(**options))['scope'] != config['scope']:
             raise AccessError('History authorization changed before return.',code='authorization_changed')
         for tid, row in rows.items():
             latest = self._metadata(fresh,tid).get(tid)
@@ -1371,7 +1382,7 @@ class HistoryAccess:
 
     def _read_codex_thread_iter(self, thread_id, cursor='', limit=20, max_chars=16000, include_tool_refs=False,
                                view='all', turn_id='', *, caller=None):
-        config = self._configuration(caller=caller) if self.unified_policy is not None else self._configuration()
+        config = (yield from self._configuration_iter(caller=caller)) if self.unified_policy is not None else (yield from self._configuration_iter())
         integer(limit,'limit',1,50);integer(max_chars,'max_chars',100,40000)
         if not isinstance(thread_id,str) or not ID_PATTERN.fullmatch(thread_id):
             raise AccessError('Thread is not authorized.',code='unauthorized')
@@ -1455,7 +1466,7 @@ class HistoryAccess:
         return self._drain(self._read_codex_thread_item_iter(thread_id,item_id,cursor,max_chars))
 
     def _read_codex_thread_item_iter(self,thread_id,item_id,cursor='',max_chars=12000,*,caller=None):
-        config=self._configuration(caller=caller) if self.unified_policy is not None else self._configuration()
+        config=(yield from self._configuration_iter(caller=caller)) if self.unified_policy is not None else (yield from self._configuration_iter())
         integer(max_chars,'max_chars',100,40000)
         if not isinstance(thread_id,str) or not ID_PATTERN.fullmatch(thread_id):raise AccessError('Thread is not authorized.')
         rows=self._metadata(config,thread_id);row=rows.get(thread_id)
@@ -1500,8 +1511,8 @@ class HistoryAccess:
                               code='invalid_arguments')
         if not isinstance(query, str) or len(query) > 200 or not isinstance(project_id, str):
             raise AccessError('Invalid search parameters.', code='invalid_arguments')
-        config = (self._configuration(caller=caller, project_id=project_id)
-                  if self.unified_policy is not None else self._configuration())
+        config = ((yield from self._configuration_iter(caller=caller, project_id=project_id))
+                  if self.unified_policy is not None else (yield from self._configuration_iter()))
         if project_id and project_id not in self.project_ids:
             raise AccessError('Unknown project filter. Use an ID from list_projects.', code='invalid_arguments')
         parameters={'query':query,'project_id':project_id,'limit':limit}
@@ -1523,6 +1534,8 @@ class HistoryAccess:
             unverified = False
             if config.get('metadata_only_candidates'):
                 warnings.append({'reason':'candidate_budget_metadata_only_search'})
+            if config.get('reverse_discovery_truncated'):
+                warnings.append({'reason':'reverse_worktree_discovery_truncated'})
             content_bytes=0;content_seconds=0
             for row in candidates:
                 if not self._eligible(config,row):continue

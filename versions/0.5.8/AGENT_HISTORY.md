@@ -19,9 +19,16 @@ Antigravity Desktop 2.36 queued/artifact-comment `USER_INPUT` verification:
    per-worktree entries. File/worktree tools use an upfront bounded no-symlink
    BFS (`MAX_CONTAINED_REPO_DEPTH = 32`, `MAX_CONTAINED_SCAN_DIRS = 4096`,
    `MAX_CONTAINED_REPOS = 128`, stopping at an outer primary `.git`), while
-   history attribution adds candidate-driven bottom-up reverse verification
-   across Codex, Antigravity, Codeg, and DeepSeek Harness so history discovery
-   is not capped by upfront BFS depth, sibling-directory count, or repo count.
+   history attribution adds order-independent, candidate-driven bottom-up
+   reverse verification (`MAX_LINKED_PARENT_HOPS = 512`, `MAX_REVERSE_CANDIDATE_PATHS = 4096`,
+   DeepSeek large-store slug fallback at `_MAX_FULL_PARTITION_ENTRIES = 256`
+   child entries / `256` unmatched slug probes) across Codex, Antigravity,
+   Codeg, and DeepSeek Harness with honest `coverage_complete=false` /
+   `resource_exhausted` reporting whenever any reverse-discovery budget is hit.
+   Cooperative per-project `discover_all_iter()` checkpoints, deduplicated
+   Codex scope discovery, and live-stamp-verified per-project Git reuse keep
+   multi-project `taskpolicy -b` background queries fast and free of step
+   timeouts while invalidating immediately on any disk or policy change.
 2. **Default-deny private sibling carve-outs & strict isolation**: Supports
    validated non-wildcard `!relative/path` allowlist carve-outs in
    `project.exclude` (for example `["private", "!private/repo-main"]`) enforced

@@ -771,11 +771,13 @@ class Adapter:
 
             sample_cwds = []
             sampled_dirs = 0
+            slug_probe_truncated = False
             for directory, kind in self.root.iter_entries():
-                if sampled_dirs >= 256:
-                    break
                 if kind != 'dir' or not (directory.startswith('--') and directory.endswith('--')) or _key_matches(directory):
                     continue
+                if sampled_dirs >= 256:
+                    slug_probe_truncated = True
+                    break
                 sampled_dirs += 1
                 for native, child_kind in self.root.iter_entries(directory):
                     if child_kind != 'dir' or not _ENCODED_ID.fullmatch(native):
@@ -790,6 +792,8 @@ class Adapter:
                     if cwd_val:
                         sample_cwds.append(cwd_val)
                         break
+            if slug_probe_truncated:
+                self.warnings = ('association_unverified', 'resource_exhausted')
             for extra in extra_roots_for_paths(sample_cwds):
                 if extra not in seen_root_strs:
                     seen_root_strs.add(extra)

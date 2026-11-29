@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import threading
 import time
 
 from .catalog import (AccessError, BLOCKED_NAMES, DIRECTORY_FLAGS, SEARCH_SKIP_NAMES,
@@ -30,7 +31,7 @@ MAX_WORKTREE_REGISTRATIONS = 4096
 MAX_CONTAINED_REPO_DEPTH = 32
 MAX_CONTAINED_SCAN_DIRS = 4096
 MAX_CONTAINED_REPOS = 128
-MAX_LINKED_PARENT_HOPS = 32
+MAX_LINKED_PARENT_HOPS = 512
 MAX_REVERSE_CANDIDATE_PATHS = 4096
 CONTAINED_SCAN_SKIP_NAMES = frozenset({
     "node_modules", "__pycache__", ".venv", "venv", ".next", ".nuxt",
@@ -651,6 +652,8 @@ class RepositoryRegistry:
         self.generation = None
         self.history_windows = None
         self.history_store = None
+        self._cache_lock = threading.RLock()
+        self._project_discovery_cache = {}
 
     @staticmethod
     def identity(root):
@@ -666,7 +669,7 @@ class RepositoryRegistry:
         return self.projects[project_id]
 
     @staticmethod
-    def _entry(root, default, pin, record=None, forced_state=None, reason=None, *, facts=None):
+    def _entry(root, default, pin, record=None, forced_state=None, reason=None, *, facts=None, preprobed=None):
         record = record or {}
         root = _clean_path(root)
         branch = record.get("branch")
@@ -683,7 +686,7 @@ class RepositoryRegistry:
             elif root.is_symlink() or root.resolve(strict=True) != root:
                 entry.update(state="identity_mismatch", reason="symbolic_link_directory")
             else:
-                probe = _probe(root)
+                probe = preprobed if preprobed is not None else _probe(root)
                 if not _pin_matches(pin, probe) or probe["root"] != root or record.get("bare"):
                     entry.update(state="identity_mismatch", reason="repository_or_registration_changed")
                 else:
@@ -804,12 +807,23 @@ class RepositoryRegistry:
             queue.extend(children)
         return repos
 
-    def _discover(self, project_id, facts=None):
+    def _discover(self, project_id, facts=None, *, contained_out=None, head_refs_out=None):
         project = self._project(project_id)
         root = _clean_path(project.root)
         pin = getattr(project, "repository_id", None)
         if facts is not None:
             facts.watch_root(root, git=True)
+
+        def _watch_head_ref(common, record):
+            if head_refs_out is None:
+                return
+            head_refs_out.add(common / "packed-refs")
+            head_refs_out.add(common / "reftable" / "tables.list")
+            branch = record.get("branch")
+            if (isinstance(branch, str) and branch.startswith("refs/heads/")
+                    and ".." not in Path(branch).parts and not any(ord(c) < 32 for c in branch)):
+                head_refs_out.add(common / branch)
+
         if pin is None:
             main_entry = self._entry(root, True, None, forced_state="valid", reason="configured_directory")
             try:
@@ -832,7 +846,10 @@ class RepositoryRegistry:
                 return self._snapshot(project, None, "directory", [main_entry])
             entries = [main_entry]
             seen_roots = {root}
-            for repo_root in self._contained_primary_repos(project, root):
+            contained_repos = self._contained_primary_repos(project, root)
+            if contained_out is not None:
+                contained_out.extend(contained_repos)
+            for repo_root in contained_repos:
                 try:
                     origin = _probe(repo_root)
                     if (origin["root"] != repo_root
@@ -859,6 +876,7 @@ class RepositoryRegistry:
                             continue
                         if record.get("bare"):
                             continue
+                        _watch_head_ref(repo_common, record)
                         if wt_path == root:
                             branch = record.get("branch")
                             main_entry["branch"] = branch.removeprefix("refs/heads/") if branch else None
@@ -874,7 +892,10 @@ class RepositoryRegistry:
                         seen_roots.add(wt_path)
                         if facts is not None:
                             facts.watch_root(wt_path, git=True)
-                        entries.append(self._entry(wt_path, False, repo_pin, record, facts=facts))
+                        entries.append(self._entry(
+                            wt_path, False, repo_pin, record, facts=facts,
+                            preprobed=origin if wt_path == repo_root else None,
+                        ))
                     if facts is not None:
                         facts.observe_registration(repo_common)
                 except (OSError, AccessError) as error:
@@ -930,9 +951,13 @@ class RepositoryRegistry:
             if path in roots:
                 continue
             roots.add(path)
+            _watch_head_ref(common, record)
             if facts is not None:
                 facts.watch_root(path, git=True)
-            entries.append(self._entry(path, path == root, pin, record, facts=facts))
+            entries.append(self._entry(
+                path, path == root, pin, record, facts=facts,
+                preprobed=origin if path == root else None,
+            ))
         if root not in roots:
             entries.append(self._entry(root, True, pin, forced_state="identity_mismatch",
                                        reason="configured_directory_not_registered"))
@@ -943,6 +968,114 @@ class RepositoryRegistry:
             facts.observe_registration(common)
         return self._snapshot(project, pin, "repository", entries)
 
+    @staticmethod
+    def _merge_facts(target, locations, controls, registrations, complete=True):
+        for path, stamp in locations:
+            if target.locations.setdefault(path, stamp) != stamp:
+                raise AccessError("Workspace changed during discovery.", code="scope_changed")
+        for path, stamp in controls:
+            if target.controls.setdefault(path, stamp) != stamp:
+                raise AccessError("Git control metadata changed during discovery.", code="restart_required")
+        for common, stamp in registrations:
+            if target.registrations.setdefault(common, stamp) != stamp:
+                raise AccessError("Git registration changed during discovery.", code="scope_changed")
+        if not complete:
+            target.complete = False
+
+    def _project_cache_key(self, project_id):
+        project = self._project(project_id)
+        dir_id = getattr(project, "directory_identity", None)
+        reg_id = getattr(project, "registration_identity", None)
+        return (
+            self.generation,
+            project_id,
+            str(project.root),
+            getattr(project, "repository_id", None),
+            tuple(getattr(project, "exclude", ())),
+            json.dumps(dir_id, sort_keys=True) if dir_id is not None else None,
+            json.dumps(reg_id, sort_keys=True) if reg_id is not None else None,
+            id(_probe),
+            id(_git),
+        )
+
+    def _discover_project_verified(self, project_id, facts):
+        """Return project discovery, reusing prior Git proofs only when every live stamp matches."""
+        if self.scope_policy is None or self.generation is None or facts is None:
+            return self._discover(project_id, facts)
+        project = self._project(project_id)
+        key = self._project_cache_key(project_id)
+        with self._cache_lock:
+            cached = self._project_discovery_cache.get(key)
+        if cached is not None:
+            still_current = True
+            try:
+                if cached["mode"] == "directory":
+                    if self._contained_primary_repos(project, _clean_path(project.root)) != cached["contained_repos"]:
+                        still_current = False
+                if still_current:
+                    for path, before in cached["locations"]:
+                        _time_left(5)
+                        if _path_stamp(path) != before:
+                            still_current = False
+                            break
+                if still_current:
+                    for path, before in cached["controls"]:
+                        _time_left(5)
+                        if _control_stamp(path) != before:
+                            still_current = False
+                            break
+                if still_current:
+                    for common, before in cached["registrations"]:
+                        _time_left(5)
+                        if registration_stamp(common) != before:
+                            still_current = False
+                            break
+                if still_current:
+                    for path, before in cached["head_refs"]:
+                        _time_left(5)
+                        if _control_stamp(path) != before:
+                            still_current = False
+                            break
+            except (OSError, AccessError) as error:
+                if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                    raise
+                still_current = False
+            if still_current:
+                self._merge_facts(facts, cached["locations"], cached["controls"], cached["registrations"], True)
+                snap = cached["snapshot"]
+                return {**snap, "worktrees": [dict(row) for row in snap["worktrees"]]}
+        pfacts = _TopologyFacts()
+        contained_out = []
+        head_ref_paths = set()
+        snap = self._discover(project_id, pfacts, contained_out=contained_out, head_refs_out=head_ref_paths)
+        locs = tuple(pfacts.locations.items())
+        ctrls = tuple(pfacts.controls.items())
+        regs = tuple(pfacts.registrations.items())
+        self._merge_facts(facts, locs, ctrls, regs, pfacts.complete)
+        if pfacts.complete and all(row["state"] != "unavailable" for row in snap["worktrees"]):
+            try:
+                head_refs = tuple((path, _control_stamp(path)) for path in sorted(head_ref_paths))
+                # Confirm controls stayed stable across discovery before caching.
+                if all(_control_stamp(path) == before for path, before in ctrls):
+                    record = {
+                        "mode": snap["mode"],
+                        "contained_repos": list(contained_out),
+                        "locations": locs,
+                        "controls": ctrls,
+                        "registrations": regs,
+                        "head_refs": head_refs,
+                        "snapshot": {**snap, "worktrees": [dict(row) for row in snap["worktrees"]]},
+                    }
+                    with self._cache_lock:
+                        if any(existing_key[0] != self.generation for existing_key in self._project_discovery_cache):
+                            self._project_discovery_cache = {
+                                k: v for k, v in self._project_discovery_cache.items() if k[0] == self.generation
+                            }
+                        self._project_discovery_cache[key] = record
+            except (OSError, AccessError):
+                pass
+        return snap
+
     def discover(self, project_id):
         self._project(project_id)
         if self.scope_policy is None:
@@ -951,12 +1084,21 @@ class RepositoryRegistry:
         snapshots.topology.require_complete()
         return snapshots[project_id]
 
-    def discover_all(self, *, observe=True):
+    def discover_all_iter(self, *, observe=True):
         if self.scope_policy is None:
-            return {project_id: self._discover(project_id) for project_id in self.projects}
+            snapshots = {}
+            for idx, project_id in enumerate(self.projects):
+                if idx:
+                    yield {"phase": "authorization_check"}
+                snapshots[project_id] = self._discover(project_id)
+            return snapshots
         from .agent_history_policy import _overlap
         facts = _TopologyFacts()
-        snapshots = {project_id: self._discover(project_id, facts) for project_id in self.projects}
+        snapshots = {}
+        for idx, project_id in enumerate(self.projects):
+            if idx:
+                yield {"phase": "authorization_check"}
+            snapshots[project_id] = self._discover_project_verified(project_id, facts)
         # An existing registered path whose Git probe failed is still a
         # possible overlap. A transient subprocess failure has no filesystem
         # marker that could safely witness its continued unavailability.
@@ -986,6 +1128,14 @@ class RepositoryRegistry:
                 observer(receipt)
         return DiscoveredWorkspaces(
             {pid: DiscoveredWorkspaces(info, receipt) for pid, info in snapshots.items()}, receipt)
+
+    def discover_all(self, *, observe=True):
+        gen = self.discover_all_iter(observe=observe)
+        while True:
+            try:
+                next(gen)
+            except StopIteration as finished:
+                return finished.value
 
     def resolve(self, project_id, worktree_id=""):
         if not isinstance(worktree_id, str):
@@ -1235,53 +1385,72 @@ class RepositoryRegistry:
                 return "excluded"
         return entry
 
-    def linked_worktree_roots_for_paths(self, project_id, candidate_paths, snapshots=None):
-        """Discover additional verified external linked worktree roots for a directory project from candidate paths.
+    def linked_worktree_roots_for_paths_detailed(self, project_id, candidate_paths, snapshots=None):
+        """Discover additional verified external linked worktree roots for a directory project.
 
-        Uses a bounded, zero-subprocess '.git' pointer prefilter before calling full
-        strict associate() verification, so external worktrees of arbitrarily deep
-        or deeply nested owned repos are never missed by upfront BFS caps.
+        Returns `(roots, incomplete)` where `incomplete` is True whenever candidate
+        enumeration or upward parent walking hit a safety budget cap so callers can
+        honestly report `coverage_complete=False` / `resource_exhausted`.
+
+        Memoization (`checked_nodes`) is committed ONLY after a walk reaches a
+        definite terminal (`.git` entry, filesystem root `/`, `OSError`, or an
+        already-resolved ancestor), so a hop-truncated deep walk can NEVER poison
+        or suppress shallower sibling paths sharing the same parent directories.
         """
         project = self._project(project_id)
         snapshots = self.discover_all() if snapshots is None else snapshots
         snap = snapshots.get(project_id)
         if snap is None or snap["mode"] != "directory":
-            return ()
+            return (), False
         default = next((item for item in snap["worktrees"] if item["is_default"]), None)
         if default is None or default["state"] != "valid":
-            return ()
+            return (), False
         known_roots = {Path(item["root"]) for item in snap["worktrees"] if item["state"] == "valid"}
         extra_roots = set()
         checked_nodes = {}
         seen_paths = 0
+        incomplete = False
         for raw in candidate_paths:
-            if seen_paths >= MAX_REVERSE_CANDIDATE_PATHS:
-                break
             if not isinstance(raw, (str, Path)) or not str(raw):
                 continue
             try:
                 clean = _clean_path(raw)
             except AccessError:
                 continue
+            if seen_paths >= MAX_REVERSE_CANDIDATE_PATHS:
+                incomplete = True
+                break
             seen_paths += 1
             if any(clean.is_relative_to(root) for root in known_roots):
                 continue
             node = clean
+            visited = []
+            resolved = False
+            terminal_root = None
             for _ in range(MAX_LINKED_PARENT_HOPS):
                 if node in checked_nodes:
+                    resolved = True
+                    terminal_root = checked_nodes[node]
+                    if terminal_root is not None:
+                        extra_roots.add(str(terminal_root))
+                        known_roots.add(terminal_root)
                     break
                 try:
                     info = (node / ".git").lstat()
                 except FileNotFoundError:
-                    checked_nodes[node] = None
+                    visited.append(node)
                     parent = node.parent
                     if parent == node:
+                        resolved = True
                         break
                     node = parent
                     continue
                 except OSError:
-                    checked_nodes[node] = None
+                    visited.append(node)
+                    resolved = True
                     break
+                visited.append(node)
+                resolved = True
                 if stat.S_ISREG(info.st_mode):
                     target = _linked_gitdir_target(node)
                     if target is not None and target.is_relative_to(project.root):
@@ -1289,14 +1458,21 @@ class RepositoryRegistry:
                         if (assoc["state"] == "matched"
                                 and assoc["project_id"] == project_id
                                 and assoc["root"]):
-                            matched_root = Path(assoc["root"])
-                            extra_roots.add(str(matched_root))
-                            known_roots.add(matched_root)
-                            checked_nodes[node] = matched_root
-                            break
-                checked_nodes[node] = None
+                            terminal_root = Path(assoc["root"])
+                            extra_roots.add(str(terminal_root))
+                            known_roots.add(terminal_root)
                 break
-        return tuple(sorted(extra_roots))
+            if resolved:
+                for seen_node in visited:
+                    checked_nodes[seen_node] = terminal_root
+            else:
+                incomplete = True
+        return tuple(sorted(extra_roots)), incomplete
+
+    def linked_worktree_roots_for_paths(self, project_id, candidate_paths, snapshots=None):
+        """Backwards-compatible wrapper returning only the verified external worktree root tuple."""
+        roots, _ = self.linked_worktree_roots_for_paths_detailed(project_id, candidate_paths, snapshots)
+        return roots
 
     def associate(self, cwd, snapshots=None):
         def result(state, reason, project_id=None, entry=None, history_birth=None, identity=None, git=None):

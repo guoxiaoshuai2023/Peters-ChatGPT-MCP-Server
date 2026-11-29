@@ -254,6 +254,9 @@ class AgentHistoryCore:
         self.read_cache = {}
 
     def _configuration(self, project, actor, policy_actor):
+        return self._drain_iter(self._configuration_iter(project, actor, policy_actor))
+
+    def _configuration_iter(self, project, actor, policy_actor):
         if not isinstance(actor, str) or not HEX.fullmatch(actor):
             raise _deny()
         if policy_actor != "local" and policy_actor != actor:
@@ -264,7 +267,7 @@ class AgentHistoryCore:
         sources, version = self.policy.config()
         if unified(self.policy) and not self.policy.allows_actor(policy_actor):
             raise _deny()
-        worktrees = self.catalog.repositories.discover_all()
+        worktrees = yield from self.catalog.repositories.discover_all_iter()
         if not any(entry["state"] == "valid" for entry in worktrees[project]["worktrees"] if entry["is_default"]):
             raise _deny()
         if unified(self.policy):
@@ -406,10 +409,10 @@ class AgentHistoryCore:
                 raise _deny()
             self._source(scope, "codex")
             return self.legacy._configuration(caller={"actor": scope.actor, "policy_actor": scope.policy_actor},
-                                              project_id=scope.project)
+                                              project_id=scope.project, snapshots=scope.worktrees)
         if self.legacy.config_path is None:
             raise _deny()
-        return self.legacy._configuration()
+        return self.legacy._configuration(snapshots=scope.worktrees if scope is not None else None)
 
     def _codex_project_eligible(self, scope, config, row):
         if not row or not self.legacy._eligible(config, row):
@@ -679,7 +682,7 @@ class AgentHistoryCore:
         info = self._match_info(record, needle)
         return {**summary, "match": info} if info is not None else None
 
-    def _discover(self, scope, source_id):
+    def _discover(self, scope, source_id, *, reverse_state=None):
         if source_id == "codex":
             config = self._codex_config(scope)
             return None, (Thread(value["id"]) for value in self.legacy._metadata(config, project_id=scope.project).values())
@@ -699,11 +702,14 @@ class AgentHistoryCore:
                 if scope.worktrees[scope.project]["mode"] == "directory":
                     import inspect
                     if "extra_roots_for_paths" in inspect.signature(adapter.discover_project).parameters:
-                        kwargs["extra_roots_for_paths"] = (
-                            lambda paths: self.catalog.repositories.linked_worktree_roots_for_paths(
+                        def _resolve_extra(paths):
+                            extra_roots, truncated = self.catalog.repositories.linked_worktree_roots_for_paths_detailed(
                                 scope.project, paths, scope.worktrees
                             )
-                        )
+                            if truncated and reverse_state is not None:
+                                reverse_state["truncated"] = True
+                            return extra_roots
+                        kwargs["extra_roots_for_paths"] = _resolve_extra
                 return adapter, adapter.discover_project((*roots, *aliases), **kwargs)
             adapter.project_partition_complete = False
             return adapter, ()
@@ -747,7 +753,7 @@ class AgentHistoryCore:
                     codex_config = self._codex_config(scope)
                     codex_config["_scan_only"] = True
                     codex_rows = self.legacy._metadata(codex_config, project_id=scope.project, query=query)
-                    if codex_config.get("metadata_only_candidates"):
+                    if codex_config.get("metadata_only_candidates") or codex_config.get("reverse_discovery_truncated"):
                         warnings.add("resource_exhausted")
                     for tid, row in codex_rows.items():
                         if not isinstance(tid, str) or not IDENTIFIER.fullmatch(tid):
@@ -761,7 +767,8 @@ class AgentHistoryCore:
                     ordered_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
                     ordered_candidates = [(item[0], item[3]) for item in ordered_candidates]
                 else:
-                    adapter, raw_candidates = self._discover(scope, name)
+                    reverse_state = {"truncated": False}
+                    adapter, raw_candidates = self._discover(scope, name, reverse_state=reverse_state)
                     source = self._source(scope, name)
                     eligible = []
                     for disc_idx, thread in enumerate(raw_candidates):
@@ -780,6 +787,8 @@ class AgentHistoryCore:
                                     continue
                         priority = _candidate_title_priority(thread.title, needle, tokens)
                         eligible.append((priority, thread))
+                    if reverse_state["truncated"]:
+                        warnings.add("resource_exhausted")
                     eligible.sort(key=lambda item: (item[1].updated_at or "", item[1].native_id), reverse=True)
                     eligible.sort(key=lambda item: item[0])
                     ordered_candidates = eligible
@@ -892,7 +901,7 @@ class AgentHistoryCore:
         integer(limit, "limit", 1, 20)
         if not isinstance(query, str) or len(query) > 200 or (agent and not AGENT.fullmatch(agent)) or (source_id and not SOURCE.fullmatch(source_id)):
             raise _error("Invalid history search parameters.", "invalid_arguments")
-        scope = self._configuration(project_id, actor, policy_actor)
+        scope = yield from self._configuration_iter(project_id, actor, policy_actor)
         params = [query, agent, source_id, limit]
         self._expire(self.find_cache)
         if cursor:
@@ -929,7 +938,7 @@ class AgentHistoryCore:
         if (cursor or not isinstance(query, str) or len(query) > 200
                 or (agent and not AGENT.fullmatch(agent)) or not SOURCE.fullmatch(source_id)):
             raise _error("Invalid source search parameters.", "invalid_arguments")
-        scope = self._configuration(project_id, actor, policy_actor)
+        scope = yield from self._configuration_iter(project_id, actor, policy_actor)
         rows, reports = yield from self._search(scope, query, agent.casefold(), source_id)
         results = []
         payload_bytes = 0
@@ -961,7 +970,7 @@ class AgentHistoryCore:
                 raise ValueError()
         except (ValueError, TypeError):
             raise _error("Invalid source validation parameters.", "invalid_arguments") from None
-        scope = self._configuration(project_id, actor, policy_actor)
+        scope = yield from self._configuration_iter(project_id, actor, policy_actor)
         yield {"phase": "authorization_check"}
         return Prepared({"status": "ready"}, scope.key, ("find", project_id, tuple(evidence)))
 
@@ -1115,7 +1124,7 @@ class AgentHistoryCore:
         if ref["actor"] != actor:
             raise _deny()
         project_id = ref["project"]
-        scope = self._configuration(project_id, actor, policy_actor)
+        scope = yield from self._configuration_iter(project_id, actor, policy_actor)
         if ref["scope"] != scope.key:
             raise _restart()
         source_id, native_id = ref["source"], ref["native"]
@@ -1166,12 +1175,12 @@ class AgentHistoryCore:
         if not isinstance(result, Prepared):
             raise _restart()
         kind, project_id, evidence = result.vouchers
-        scope = self._configuration(project_id, arguments["actor"], arguments["policy_actor"])
+        scope = yield from self._configuration_iter(project_id, arguments["actor"], arguments["policy_actor"])
         if scope.key != result.scope:
             raise _restart()
+        codex_config = None
+        codex_validated_rows = []
         if kind == "find":
-            codex_config = None
-            codex_validated_rows = []
             for source, thread, proof in evidence:
                 if source == "codex":
                     if codex_config is None:
@@ -1187,30 +1196,32 @@ class AgentHistoryCore:
                 if current.proof != proof:
                     raise _restart()
                 yield {"phase": "authorization_check"}
-            if codex_config is not None:
-                # Re-verify Codex scope, live SQLite metadata, and live file stamps once
-                # after the batch (equivalent TOCTOU/revocation coverage without 3x/hit git discovery).
-                fresh_codex = self._codex_config(scope)
-                if fresh_codex["scope"] != codex_config["scope"]:
-                    raise _restart()
-                for tid, old_row in codex_validated_rows:
-                    latest = self.legacy._metadata(fresh_codex, thread_id=tid).get(tid)
-                    if not latest or not old_row or any(latest[k] != old_row[k] for k in ("cwd", "rollout_path")):
-                        raise _restart()
-                    verified_entry = self.legacy._verified.get(tid)
-                    if verified_entry is not None:
-                        with self.legacy._open_rollout(fresh_codex, latest) as fd:
-                            from .history_scan import stamp as _rollout_stamp
-                            import os as _os
-                            if _rollout_stamp(_os.fstat(fd)) != verified_entry["stamp"]:
-                                raise _error("Source changed during final checks; retry when stable.", "waiting_source_stable")
         else:
             current = yield from self._load(scope, evidence.source_id, evidence.native_id)
             if self._same_snapshot(scope, evidence, current):
                 result["appended_since_snapshot"] = True
+        final_scope = None
         if kind != "find" or evidence:
-            if self._configuration(project_id, arguments["actor"], arguments["policy_actor"]).key != scope.key:
+            final_scope = yield from self._configuration_iter(project_id, arguments["actor"], arguments["policy_actor"])
+            if final_scope.key != scope.key:
                 raise _restart()
+        if codex_config is not None:
+            # Re-verify Codex scope, live SQLite metadata, and live file stamps once
+            # after the batch, reusing final_scope's fresh workspace discovery.
+            fresh_codex = self._codex_config(final_scope or scope)
+            if fresh_codex["scope"] != codex_config["scope"]:
+                raise _restart()
+            for tid, old_row in codex_validated_rows:
+                latest = self.legacy._metadata(fresh_codex, thread_id=tid).get(tid)
+                if not latest or not old_row or any(latest[k] != old_row[k] for k in ("cwd", "rollout_path")):
+                    raise _restart()
+                verified_entry = self.legacy._verified.get(tid)
+                if verified_entry is not None:
+                    with self.legacy._open_rollout(fresh_codex, latest) as fd:
+                        from .history_scan import stamp as _rollout_stamp
+                        import os as _os
+                        if _rollout_stamp(_os.fstat(fd)) != verified_entry["stamp"]:
+                            raise _error("Source changed during final checks; retry when stable.", "waiting_source_stable")
         # Only vouchers in this page were reloaded in this fresh scope. Internal
         # scans, dropped matches and other pages contribute no delivery conditions.
         result.delivery_aliases = sorted(scope.delivery_aliases)

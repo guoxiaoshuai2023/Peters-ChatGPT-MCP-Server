@@ -1,0 +1,616 @@
+"""Zero-dependency, offline static HTML dashboard and Codex acceptance-targets generator.
+
+Security & trust properties:
+- Pure offline self-contained HTML (zero external scripts, fonts, CDNs, or network calls).
+- Strictly read-only presentation layer with zero write APIs, ports, or background daemons.
+- All JSON embedded safely (`</` escaped) and rendered via safe textContent / escaping.
+- Live browser JS computes elapsed age of both `rendered_at_utc` and each host's
+  `captured_at_utc`, automatically raising stale warnings if an old HTML file is opened later.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from .common import atomic_write_bytes, atomic_write_json
+
+_HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Peters ChatGPT MCP Server — 双机权限与验收看板</title>
+<style>
+  :root {
+    --bg: #f6f8fa;
+    --card: #ffffff;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #656d76;
+    --accent: #0969da;
+    --green-bg: #dafbe1; --green-fg: #116329; --green-bd: #4ac26b;
+    --blue-bg: #ddf4ff; --blue-fg: #0550ae; --blue-bd: #54aeff;
+    --amber-bg: #fff8c5; --amber-fg: #9a6700; --amber-bd: #d4a72c;
+    --orange-bg: #fff1e5; --orange-fg: #bc4c00; --orange-bd: #fb8f44;
+    --red-bg: #ffebe9; --red-fg: #cf222e; --red-bd: #ff8182;
+    --purple-bg: #fbefff; --purple-fg: #8250df; --purple-bd: #c297ff;
+    --gray-bg: #f3f4f6; --gray-fg: #57606a; --gray-bd: #d0d7de;
+    --dark-bg: #eaeef2; --dark-fg: #6e7781; --dark-bd: #afb8c1;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px 24px 60px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5; font-size: 14px;
+  }
+  .wrap { max-width: 1360px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+    gap: 12px; margin-bottom: 16px;
+  }
+  h1 { margin: 0; font-size: 22px; font-weight: 700; }
+  h2 { margin: 22px 0 10px; font-size: 17px; font-weight: 700; }
+  h3 { margin: 14px 0 8px; font-size: 15px; font-weight: 600; }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .meta-box {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 12px; font-size: 12px; color: var(--muted);
+  }
+  .meta-box strong { color: var(--text); }
+  .banner {
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; border: 1px solid;
+    font-size: 13px;
+  }
+  .banner-warn { background: var(--amber-bg); color: var(--amber-fg); border-color: var(--amber-bd); }
+  .banner-err { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-bd); }
+  .banner-ok { background: var(--green-bg); color: var(--green-fg); border-color: var(--green-bd); }
+  .grid-hosts { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; box-shadow: 0 1px 2px rgba(31,35,40,0.04);
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .card-title { font-size: 16px; font-weight: 700; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+  .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 10px; font-size: 13px; margin-top: 6px; }
+  .kv .k { color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+  .pill-btn { cursor: pointer; background: inherit; }
+  .pill-btn:hover { filter: brightness(0.95); }
+  .st-passed_real { background: var(--green-bg); color: var(--green-fg); border-color: var(--green-bd); }
+  .st-passed_controlled { background: var(--blue-bg); color: var(--blue-fg); border-color: var(--blue-bd); }
+  .st-verified_no_sample { background: var(--gray-bg); color: var(--gray-fg); border-color: var(--gray-bd); }
+  .st-coverage_unconfirmed { background: var(--purple-bg); color: var(--purple-fg); border-color: var(--purple-bd); }
+  .st-stale { background: var(--amber-bg); color: var(--amber-fg); border-color: var(--amber-bd); }
+  .st-unverified { background: var(--orange-bg); color: var(--orange-fg); border-color: var(--orange-bd); }
+  .st-failed { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-bd); }
+  .st-not_authorized { background: var(--dark-bg); color: var(--dark-fg); border-color: var(--dark-bd); font-weight: 500; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin: 14px 0 12px; padding: 10px 12px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+  }
+  .btn {
+    border: 1px solid var(--border); background: #fff; color: var(--text);
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 13px;
+  }
+  .btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  input[type="search"] {
+    padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px;
+    font-size: 13px; min-width: 210px;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; font-size: 12px; align-items: center; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 16px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid #eaeef2; text-align: left; vertical-align: top; font-size: 13px; }
+  th { background: #f6f8fa; font-weight: 600; color: var(--muted); font-size: 12px; }
+  tr:last-child td { border-bottom: none; }
+  .sec-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .sec-item {
+    border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+    background: var(--card); display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .tag { display: inline-block; background: #eef1f4; color: #24292f; border-radius: 4px; padding: 1px 6px; font-size: 11px; margin: 1px 3px 1px 0; }
+  .drawer {
+    position: fixed; right: 0; top: 0; bottom: 0; width: min(520px, 95vw);
+    background: var(--card); border-left: 1px solid var(--border);
+    box-shadow: -6px 0 24px rgba(31,35,40,0.16); padding: 18px 20px;
+    overflow-y: auto; z-index: 50; display: none;
+  }
+  .drawer.open { display: block; }
+  .drawer-close { float: right; border: 1px solid var(--border); background: #fff; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .count-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Peters ChatGPT MCP Server — 双机权限与真实验收看板</h1>
+      <div class="subtitle">只读离线视图 · 数据完全源自各主机实时运行态快照与不可变独立验收账本（零后台服务、零公网暴露面）</div>
+    </div>
+    <div class="meta-box" id="render-meta"></div>
+  </header>
+
+  <div id="live-stale-banner"></div>
+  <div id="global-banners"></div>
+
+  <h2>1. 主机总览与版本一致性</h2>
+  <div class="grid-hosts" id="host-cards"></div>
+
+  <div class="controls" id="controls">
+    <span class="small muted">主机筛选：</span>
+    <span id="host-filter-btns"></span>
+    <span class="small muted" style="margin-left:8px;">视图筛选：</span>
+    <button class="btn active" data-mode="all" id="btn-all">全部</button>
+    <button class="btn" data-mode="attention" id="btn-attn">仅看需关注（红/黄/橙/紫）</button>
+    <input type="search" id="search-box" placeholder="搜索项目 ID / 名称 / 路径...">
+  </div>
+
+  <div class="legend" id="legend"></div>
+
+  <div id="host-sections"></div>
+
+  <h2>待验收队列（Codex 与 Owner 对齐基准）</h2>
+  <div id="targets-section"></div>
+</div>
+
+<aside class="drawer" id="drawer" aria-label="验收与权限证据详情">
+  <button class="drawer-close" id="drawer-close">关闭</button>
+  <div id="drawer-body"></div>
+</aside>
+
+<script id="dashboard-data" type="application/json">__DASHBOARD_JSON__</script>
+<script>
+(function() {
+  const MODEL = JSON.parse(document.getElementById("dashboard-data").textContent);
+
+  const STATUS_META = {
+    passed_real:          { icon: "🟢", label: "真实已通过",     desc: "真实 ChatGPT 业务验收通过，版本与权限完全一致" },
+    passed_controlled:    { icon: "🔵", label: "受控已通过",     desc: "真实 ChatGPT 受控样本通过（非真实业务会话）" },
+    verified_no_sample:   { icon: "⚪", label: "核实无样本",     desc: "独立原生核实确无合法真实业务会话" },
+    coverage_unconfirmed: { icon: "🟣", label: "覆盖未确认",     desc: "受资源限制/未核验候选/覆盖缺口影响，尚无法确认" },
+    stale:                { icon: "🟡", label: "需重验",         desc: "版本、权限、运行健康、同步或快照时效已变，旧结果已失效" },
+    unverified:           { icon: "🟠", label: "已授权待验收",   desc: "现网已开放，尚未完成独立验收或原生样本确认" },
+    failed:               { icon: "🔴", label: "验收失败",       desc: "当前版本/权限下存在真实失败记录（含本地有会话但 MCP 未发现）" },
+    not_authorized:       { icon: "⬛", label: "未授权",         desc: "现网未开放该项目、来源或能力" }
+  };
+
+  const CAP_LABELS = {
+    project_files_read:   "项目文件读取与搜索 / Worktree",
+    candidate_markdown:   "候选 Markdown 文档新建",
+    agent_history:        "四来源 Agent 历史读取",
+    native_file_save:     "原生附件 / 生成文件保存",
+    original_file_export: "单次原件导出 (12.66 MB)",
+    chunked_file_export:  "分片原件导出 (raw-parts-v1)"
+  };
+
+  const SOURCE_LABELS = {
+    codex: "Codex",
+    antigravity: "Antigravity",
+    codeg: "Codeg",
+    deepseek: "DeepSeek"
+  };
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "className") node.className = v;
+        else if (k === "onclick") node.addEventListener("click", v);
+        else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+      }
+    }
+    for (const c of children) {
+      if (c === null || c === undefined) continue;
+      if (typeof c === "string") node.appendChild(document.createTextNode(c));
+      else node.appendChild(c);
+    }
+    return node;
+  }
+
+  function ageText(isoStr) {
+    if (!isoStr) return "未知";
+    const ms = Date.now() - Date.parse(isoStr);
+    if (Number.isNaN(ms)) return isoStr;
+    const mins = Math.max(0, Math.floor(ms / 60000));
+    if (mins < 2) return "刚刚";
+    if (mins < 60) return `${mins} 分钟前`;
+    const hrs = mins / 60;
+    if (hrs < 48) return `${hrs.toFixed(1)} 小时前`;
+    return `${(hrs / 24).toFixed(1)} 天前`;
+  }
+
+  function hoursSince(isoStr) {
+    const ms = Date.now() - Date.parse(isoStr);
+    return Number.isNaN(ms) ? 9999 : Math.max(0, ms / 3600000);
+  }
+
+  function makePill(status, clickable, onClick) {
+    const meta = STATUS_META[status] || { icon: "❓", label: status };
+    const attrs = { className: `pill st-${status}` + (clickable ? " pill-btn" : "") };
+    if (clickable && onClick) attrs.onclick = onClick;
+    return el(clickable ? "button" : "span", attrs, `${meta.icon} ${meta.label}`);
+  }
+
+  function openDrawer(title, rows) {
+    const body = document.getElementById("drawer-body");
+    body.innerHTML = "";
+    body.appendChild(el("h3", null, title));
+    for (const [k, v] of rows) {
+      const valNode = typeof v === "string" ? el("div", { className: "mono", style: "word-break:break-all;" }, v) : v;
+      body.appendChild(el("div", { style: "margin:10px 0;" },
+        el("div", { className: "small muted" }, k),
+        valNode
+      ));
+    }
+    document.getElementById("drawer").classList.add("open");
+  }
+  document.getElementById("drawer-close").addEventListener("click", () => {
+    document.getElementById("drawer").classList.remove("open");
+  });
+
+  // Render header meta & live staleness banner
+  const renderAgeH = hoursSince(MODEL.rendered_at_utc);
+  const staleHours = MODEL.snapshot_stale_hours || 24;
+  document.getElementById("render-meta").append(
+    el("div", null, "权威推荐正式版：", el("strong", { className: "mono" }, `v${MODEL.current_stable.version}`), " ", el("span", { className: "mono" }, `(${MODEL.current_stable.candidate_fingerprint.slice(0, 12)})`)),
+    el("div", null, "本页面渲染时间：", el("strong", { className: "mono" }, MODEL.rendered_at_utc), `（${ageText(MODEL.rendered_at_utc)}）`),
+    el("div", null, "验收契约版本：", el("strong", { className: "mono" }, MODEL.acceptance_contract_version), " · 待验项：", el("strong", null, String(MODEL.summary.pending_target_count)))
+  );
+
+  const liveBanner = document.getElementById("live-stale-banner");
+  const liveStaleHosts = MODEL.hosts.filter(h => !h.snapshot_missing && hoursSince(h.captured_at_utc) > staleHours);
+  if (renderAgeH > staleHours || liveStaleHosts.length > 0) {
+    const msgs = [];
+    if (renderAgeH > staleHours) msgs.push(`当前打开的离线看板已渲染于 ${ageText(MODEL.rendered_at_utc)}（超过 ${staleHours} 小时阈值），请运行 mcp_ops.py refresh 刷新后再做生产判断。`);
+    for (const h of liveStaleHosts) {
+      msgs.push(`主机 ${h.display_name} (${h.host_id}) 快照采集于 ${ageText(h.captured_at_utc)}，历史验收不可当作当前实时绿灯。`);
+    }
+    liveBanner.appendChild(el("div", { className: "banner banner-warn" }, el("strong", null, "时效提醒："), msgs.join(" ")));
+  }
+
+  // Global banners (version parity + iCloud global warnings)
+  const gBanners = document.getElementById("global-banners");
+  if (MODEL.global_warnings && MODEL.global_warnings.length > 0) {
+    gBanners.appendChild(el("div", { className: "banner banner-err" },
+      el("strong", null, "全局同步/状态告警："),
+      MODEL.global_warnings.map(w => `[${w.code}] ${w.detail}`).join("；")
+    ));
+  }
+  if (MODEL.hosts.length > 0) {
+    if (MODEL.summary.all_hosts_match_stable) {
+      gBanners.appendChild(el("div", { className: "banner banner-ok" },
+        `✅ 已接入的 ${MODEL.hosts.length} 台主机均运行权威正式版 v${MODEL.current_stable.version}（指纹 ${MODEL.current_stable.candidate_fingerprint.slice(0, 12)}）。注意：版本一致不代表各主机项目验收已全部通过，请核对下方矩阵。`
+      ));
+    } else {
+      gBanners.appendChild(el("div", { className: "banner banner-warn" },
+        `⚠️ 当前主机版本未全部与权威推荐版 v${MODEL.current_stable.version} 对齐，或存在主机快照缺失/异常，请查看各主机卡片。`
+      ));
+    }
+  }
+
+  // Legend
+  const legend = document.getElementById("legend");
+  legend.appendChild(el("span", { className: "muted" }, "状态图例："));
+  for (const [k, m] of Object.entries(STATUS_META)) {
+    legend.appendChild(el("span", { className: `pill st-${k}`, title: m.desc }, `${m.icon} ${m.label}`));
+  }
+
+  // Host Overview Cards
+  const cardsEl = document.getElementById("host-cards");
+  for (const h of MODEL.hosts) {
+    const card = el("div", { className: "card" });
+    if (h.snapshot_missing) {
+      card.append(
+        el("div", { className: "card-head" }, el("div", { className: "card-title" }, h.display_name), el("span", { className: "pill st-failed" }, "🔴 缺少快照")),
+        el("div", { className: "small muted" }, (h.sync_warnings || []).map(w => `[${w.code}] ${w.detail}`).join("；"))
+      );
+      cardsEl.appendChild(card);
+      continue;
+    }
+    const rel = h.release_check || {};
+    const liveAgeH = hoursSince(h.captured_at_utc);
+    const expiredNow = h.snapshot_expired || liveAgeH > staleHours;
+    const badge = (!h.health.ok || h.sync_degraded)
+      ? el("span", { className: "pill st-failed" }, "🔴 健康/同步异常")
+      : (expiredNow ? el("span", { className: "pill st-stale" }, "🟡 快照已过期") : el("span", { className: "pill st-passed_real" }, "🟢 运行态健康"));
+
+    card.appendChild(el("div", { className: "card-head" },
+      el("div", null, el("div", { className: "card-title" }, `${h.display_name} (${h.host_id})`), el("div", { className: "small muted" }, h.chatgpt_plugin_name ? `ChatGPT 插件：${h.chatgpt_plugin_name}` : "")),
+      badge
+    ));
+    const kv = el("div", { className: "kv" },
+      el("div", { className: "k" }, "运行版本"), el("div", { className: "mono" }, `v${rel.live_version || "?"} · ${(h.runtime.content_fingerprint || "missing").slice(0, 12)} ${rel.up_to_date ? "✅" : "⚠️ 需升级至 v" + rel.target_stable_version}`),
+      el("div", { className: "k" }, "权限模式"), el("div", { className: "mono" }, `${h.policy.mode || "?"} · 策略指纹 ${(h.policy.full_policy_digest || "none").slice(0, 12)} · lint=${(h.policy.lint_findings || []).length}`),
+      el("div", { className: "k" }, "活进程 / 端口"), el("div", { className: "mono" }, `PID=${h.runtime.pid ?? "N/A"} · HTTP=${h.runtime.http_status ?? "N/A"} · plist一致=${String(h.runtime.plist_matches_live_process)} · 隧道PID=${h.runtime.tunnel_pid ?? "N/A"}`),
+      el("div", { className: "k" }, "快照采集时间"), el("div", { className: "mono" }, `${h.captured_at_utc}（${ageText(h.captured_at_utc)}，seq=#${h.snapshot_seq}）`),
+      el("div", { className: "k" }, "授权规模"), el("div", null, `${(h.projects || []).length} 个项目 · 已启来源：${Object.entries(h.sources || {}).filter(([,s]) => s.enabled).map(([k]) => SOURCE_LABELS[k] || k).join(" / ") || "无"}`)
+    );
+    card.appendChild(kv);
+
+    if (h.health.issues && h.health.issues.length > 0) {
+      card.appendChild(el("div", { className: "banner banner-err", style: "margin:8px 0 0;padding:8px 10px;" }, "运行健康问题：" + h.health.issues.join("，")));
+    }
+    if (h.sync_warnings && h.sync_warnings.length > 0) {
+      card.appendChild(el("div", { className: "banner banner-warn", style: "margin:8px 0 0;padding:8px 10px;" }, "iCloud 同步/完整度告警：" + h.sync_warnings.map(w => `[${w.code}] ${w.detail}`).join("；")));
+    }
+
+    const cntRow = el("div", { className: "count-row" });
+    for (const key of ["passed_real", "passed_controlled", "verified_no_sample", "stale", "unverified", "coverage_unconfirmed", "failed"]) {
+      const n = (h.counts || {})[key] || 0;
+      if (n > 0) cntRow.appendChild(el("span", { className: `pill st-${key}` }, `${STATUS_META[key].icon} ${STATUS_META[key].label}: ${n}`));
+    }
+    card.appendChild(cntRow);
+    cardsEl.appendChild(card);
+  }
+
+  // Filter state
+  let selectedHost = "ALL";
+  let mode = "all";
+  let search = "";
+
+  const hostFilterEl = document.getElementById("host-filter-btns");
+  const allHostBtn = el("button", { className: "btn active", onclick: () => { selectedHost = "ALL"; updateFilterBtns(); renderSections(); } }, "全部主机");
+  hostFilterEl.appendChild(allHostBtn);
+  const hostBtns = [{ id: "ALL", btn: allHostBtn }];
+  for (const h of MODEL.hosts) {
+    const b = el("button", { className: "btn", onclick: () => { selectedHost = h.host_id; updateFilterBtns(); renderSections(); } }, h.display_name);
+    hostFilterEl.appendChild(b);
+    hostBtns.push({ id: h.host_id, btn: b });
+  }
+  function updateFilterBtns() {
+    for (const item of hostBtns) item.btn.classList.toggle("active", item.id === selectedHost);
+    document.getElementById("btn-all").classList.toggle("active", mode === "all");
+    document.getElementById("btn-attn").classList.toggle("active", mode === "attention");
+  }
+  document.getElementById("btn-all").addEventListener("click", () => { mode = "all"; updateFilterBtns(); renderSections(); });
+  document.getElementById("btn-attn").addEventListener("click", () => { mode = "attention"; updateFilterBtns(); renderSections(); });
+  document.getElementById("search-box").addEventListener("input", (e) => { search = (e.target.value || "").trim().toLowerCase(); renderSections(); });
+
+  function isAttention(st) {
+    return st === "failed" || st === "stale" || st === "unverified" || st === "coverage_unconfirmed";
+  }
+
+  function showEvidenceDrawer(title, cell, extraRows) {
+    const rows = [
+      ["当前判定状态", makePill(cell.status || cell.acceptance_status, false)],
+      ...(extraRows || []),
+    ];
+    if (cell.failure_reason) rows.push(["失败分类", cell.failure_reason]);
+    if (cell.stale_reasons && cell.stale_reasons.length > 0) rows.push(["失效/需重验原因", cell.stale_reasons.join("\n")]);
+    if (cell.mcp_probe) rows.push(["可选 MCP 轻量探测提示（非原生核实结论）", JSON.stringify(cell.mcp_probe, null, 2)]);
+    const ev = cell.latest_evidence;
+    if (ev) {
+      rows.push(["验收方与角色", `${ev.verified_by} (${ev.verifier_role}) · 证据等级：${ev.evidence_tier}`]);
+      rows.push(["验收时间 (UTC)", ev.verified_at_utc]);
+      rows.push(["验收时运行包指纹", ev.verified_runtime_fingerprint]);
+      rows.push(["验收时作用域指纹", ev.verified_item_scope_digest]);
+      if (ev.tested_projects && ev.tested_projects.length > 0) rows.push(["本次实际验证项目", ev.tested_projects.join(", ")]);
+      if (ev.sample_summary) rows.push(["核验样本摘要", ev.sample_summary]);
+      if (ev.report_path) rows.push(["私有独立报告路径", ev.report_path]);
+      if (ev.evidence_ref) rows.push(["证据索引 / 链接引用", ev.evidence_ref]);
+      if (ev.notes) rows.push(["备注", ev.notes]);
+    } else {
+      rows.push(["独立验收记录", "尚无有效独立验收记录"]);
+    }
+    if (cell.developer_notes && cell.developer_notes.length > 0) {
+      rows.push(["开发方自验参考记录（不计入绿灯）", cell.developer_notes.map(n => `${n.verified_at_utc} [${n.verified_by}] ${n.verdict}: ${n.sample_summary || n.notes}`).join("\n")]);
+    }
+    openDrawer(title, rows);
+  }
+
+  function renderSections() {
+    const root = document.getElementById("host-sections");
+    root.innerHTML = "";
+    const visibleHosts = MODEL.hosts.filter(h => selectedHost === "ALL" || h.host_id === selectedHost);
+
+    for (const h of visibleHosts) {
+      const sec = el("section", { style: "margin-bottom:26px;" });
+      sec.appendChild(el("h2", null, `主机：${h.display_name} (${h.host_id})`));
+      if (h.snapshot_missing) {
+        sec.appendChild(el("div", { className: "banner banner-err" }, "尚未采集到该主机快照。"));
+        root.appendChild(sec);
+        continue;
+      }
+
+      // A. Negative Security Strip
+      sec.appendChild(el("h3", null, "反向安全基线（绑定整机版本 + 全量策略指纹）"));
+      const secStrip = el("div", { className: "sec-strip" });
+      for (const item of (h.negative_security || [])) {
+        secStrip.appendChild(el("div", { className: "sec-item" },
+          el("div", { className: "small" }, item.label),
+          makePill(item.status, true, () => showEvidenceDrawer(`${h.display_name} · 反向安全：${item.label}`, item, [
+            ["检查项 ID", item.check_id],
+            ["现网全量策略指纹", h.policy.full_policy_digest || "N/A"]
+          ]))
+        ));
+      }
+      sec.appendChild(secStrip);
+
+      // B. Repo x Agent Acceptance Matrix
+      sec.appendChild(el("h3", null, "项目 × Agent 历史读取权限与真实验收矩阵（点击任意状态查看证据）"));
+      const mTable = el("table");
+      mTable.appendChild(el("thead", null, el("tr", null,
+        el("th", null, "项目 / 授权范围"),
+        el("th", null, "Codex"),
+        el("th", null, "Antigravity"),
+        el("th", null, "Codeg"),
+        el("th", null, "DeepSeek")
+      )));
+      const tbody = el("tbody");
+      let shownRows = 0;
+      for (const proj of (h.projects || [])) {
+        const rowCells = (h.matrix || {})[proj.id] || {};
+        const matchSearch = !search || `${proj.id} ${proj.name} ${proj.root}`.toLowerCase().includes(search);
+        const hasAttn = Object.values(rowCells).some(c => isAttention(c.status));
+        if (!matchSearch) continue;
+        if (mode === "attention" && !hasAttn) continue;
+        shownRows++;
+
+        const projInfo = el("td", null,
+          el("div", null, el("strong", null, proj.name || proj.id), " ", el("span", { className: "mono muted" }, `(${proj.id})`)),
+          el("div", { className: "mono muted small", style: "word-break:break-all;" }, proj.root),
+          el("div", { className: "small", style: "margin-top:3px;" },
+            el("span", { className: "tag" }, proj.auth_kind === "repository" ? "Git 仓库模式" : "外层目录模式"),
+            el("span", { className: "tag" }, `Worktrees: ${proj.valid_worktree_count}/${proj.worktree_count}`),
+            proj.exclude && proj.exclude.length > 0 ? el("span", { className: "tag" }, `排除规则: ${proj.exclude.length} 条`) : null
+          )
+        );
+        const tr = el("tr", null, projInfo);
+        for (const sid of ["codex", "antigravity", "codeg", "deepseek"]) {
+          const cell = rowCells[sid] || { status: "not_authorized" };
+          const td = el("td", null,
+            makePill(cell.status, true, () => showEvidenceDrawer(`${h.display_name} · ${proj.name} × ${SOURCE_LABELS[sid]}`, cell, [
+              ["项目根目录", proj.root],
+              ["授权方式", cell.grant_mode || "disabled"],
+              ["排除规则", (proj.exclude || []).join(", ") || "无"],
+              ["现网单元格作用域指纹", cell.item_scope_digest || "N/A"],
+              ["现网运行包指纹", h.runtime.content_fingerprint || "N/A"]
+            ])),
+            cell.stale_reasons && cell.stale_reasons.length > 0
+              ? el("div", { className: "small muted", style: "margin-top:3px;" }, cell.stale_reasons[0])
+              : (cell.grant_mode === "v1_explicit_threads_only" ? el("div", { className: "small muted", style: "margin-top:3px;" }, `v1 逐线程(${cell.explicit_thread_count})`) : null)
+          );
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      if (shownRows === 0) {
+        tbody.appendChild(el("tr", null, el("td", { colspan: "5", className: "muted" }, "当前筛选条件下无匹配项目。")));
+      }
+      mTable.appendChild(tbody);
+      sec.appendChild(mTable);
+
+      // C. Host Capabilities Table (Explicit Authorized Scope vs Representative Tested Scope)
+      sec.appendChild(el("h3", null, "产品能力开放状态与代表性验收范围"));
+      const cTable = el("table");
+      cTable.appendChild(el("thead", null, el("tr", null,
+        el("th", null, "产品能力"),
+        el("th", null, "现网开放状态"),
+        el("th", null, "开放项目范围"),
+        el("th", null, "代表性验收状态"),
+        el("th", null, "实际已测项目（不外推未测项目）")
+      )));
+      const cBody = el("tbody");
+      for (const [cid, label] of Object.entries(CAP_LABELS)) {
+        const cap = (h.capabilities || {})[cid] || { enabled: false, mode: "disabled", authorized_project_ids: [], acceptance_status: "not_authorized" };
+        if (mode === "attention" && !isAttention(cap.acceptance_status)) continue;
+        const authScope = cap.enabled ? `${(cap.authorized_project_ids || []).length} 个项目：${(cap.authorized_project_ids || []).join(", ")}` : "未开放";
+        const testedScope = (cap.tested_projects && cap.tested_projects.length > 0)
+          ? cap.tested_projects.join(", ")
+          : (cap.enabled ? "尚未登记代表性实测项目" : "—");
+        cBody.appendChild(el("tr", null,
+          el("td", null, el("strong", null, label), el("div", { className: "small muted" }, cap.detail || "")),
+          el("td", { className: "mono" }, cap.enabled ? `✅ ${cap.mode}` : `⬛ ${cap.mode}`),
+          el("td", { className: "small" }, authScope),
+          el("td", null, makePill(cap.acceptance_status, true, () => showEvidenceDrawer(`${h.display_name} · 能力：${label}`, cap, [
+            ["现网模式", cap.mode || "disabled"],
+            ["开放项目数", String((cap.authorized_project_ids || []).length)],
+            ["现网能力作用域指纹", cap.capability_scope_digest || "N/A"]
+          ]))),
+          el("td", { className: "small" }, testedScope)
+        ));
+      }
+      cTable.appendChild(cBody);
+      sec.appendChild(cTable);
+
+      root.appendChild(sec);
+    }
+
+    // Pending Acceptance Targets Table
+    const tRoot = document.getElementById("targets-section");
+    tRoot.innerHTML = "";
+    const filteredTargets = (MODEL.acceptance_targets || []).filter(t => selectedHost === "ALL" || t.host_id === selectedHost);
+    if (filteredTargets.length === 0) {
+      tRoot.appendChild(el("div", { className: "banner banner-ok" }, "当前筛选范围内无待验收项。"));
+      return;
+    }
+    const tTable = el("table");
+    tTable.appendChild(el("thead", null, el("tr", null,
+      el("th", null, "主机"),
+      el("th", null, "类型"),
+      el("th", null, "验收对象"),
+      el("th", null, "当前状态"),
+      el("th", null, "原因 / 作用域指纹前 12 位")
+    )));
+    const tBody = el("tbody");
+    for (const t of filteredTargets) {
+      const objLabel = t.target_type === "repo_agent"
+        ? `${t.project_name} (${t.project_id}) × ${SOURCE_LABELS[t.source_id] || t.source_id}`
+        : (t.target_type === "capability" ? (CAP_LABELS[t.capability_id] || t.capability_id) : (t.label || t.check_id));
+      tBody.appendChild(el("tr", null,
+        el("td", null, `${t.display_name}`),
+        el("td", { className: "mono small" }, t.target_type),
+        el("td", null, objLabel),
+        el("td", null, makePill(t.current_status, false)),
+        el("td", { className: "mono small muted" }, ((t.stale_reasons || []).join("; ") || "待首次验收") + ` | scope=${(t.expected_item_scope_digest || "").slice(0, 12)}`)
+      ));
+    }
+    tTable.appendChild(tBody);
+    tRoot.appendChild(tTable);
+  }
+
+  renderSections();
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def render_html(model: dict[str, Any]) -> str:
+    safe_json = json.dumps(model, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return _HTML_TEMPLATE.replace("__DASHBOARD_JSON__", safe_json)
+
+
+def write_dashboard_outputs(
+    model: dict[str, Any],
+    output_dir: Path,
+) -> dict[str, str]:
+    """Write local offline dashboard.html and machine-readable acceptance-targets.json (0600)."""
+    output_dir = output_dir.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(output_dir, 0o700)
+    html_path = output_dir / "dashboard.html"
+    targets_path = output_dir / "acceptance-targets.json"
+    atomic_write_bytes(html_path, render_html(model).encode("utf-8"), mode=0o600)
+    targets_doc = {
+        "schema_version": model["schema_version"],
+        "acceptance_contract_version": model["acceptance_contract_version"],
+        "rendered_at_utc": model["rendered_at_utc"],
+        "current_stable": model["current_stable"],
+        "summary": model["summary"],
+        "global_warnings": model["global_warnings"],
+        "hosts": [
+            {
+                "host_id": h["host_id"],
+                "display_name": h.get("display_name"),
+                "chatgpt_plugin_name": h.get("chatgpt_plugin_name"),
+                "snapshot_missing": h.get("snapshot_missing"),
+                "captured_at_utc": h.get("captured_at_utc"),
+                "snapshot_expired": h.get("snapshot_expired"),
+                "health_ok": (h.get("health") or {}).get("ok"),
+                "sync_degraded": h.get("sync_degraded"),
+                "runtime_fingerprint": (h.get("runtime") or {}).get("content_fingerprint"),
+                "policy_mode": (h.get("policy") or {}).get("mode"),
+                "policy_digest": (h.get("policy") or {}).get("full_policy_digest"),
+                "counts": h.get("counts"),
+            }
+            for h in model["hosts"]
+        ],
+        "acceptance_targets": model["acceptance_targets"],
+    }
+    atomic_write_json(targets_path, targets_doc, mode=0o600)
+    return {
+        "dashboard_html": str(html_path),
+        "acceptance_targets_json": str(targets_path),
+    }

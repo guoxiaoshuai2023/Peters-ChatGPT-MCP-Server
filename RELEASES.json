@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "acceptance_contract_version": "v1",
+  "current_stable": "0.5.8",
+  "releases": {
+    "0.5.8": {
+      "version": "0.5.8",
+      "status": "approved_production",
+      "tag": "v0.5.8",
+      "git_main_commit": "5b79fc93e47df8694773b078b51c7df7ffffb257",
+      "l4_frozen_commit": "8da55c456779c1ed71cd9db4e0e0620b967ffd38",
+      "version_dir": "versions/0.5.8",
+      "snapshot_id": "productized-four-source-history-0.5.8-candidate",
+      "source_content_fingerprint": "f8b39ee4640a9ac5ecf552a77455723dab69d2c2c3c4185b3cb528b69bd2d01d",
+      "candidate_fingerprint": "e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8",
+      "rollback_fingerprint": "fb5bc06b7bf1c70c4e944105c1dd0230591b12ed66a8c066a22aa7cef11cf78b",
+      "payload_file_count": 69,
+      "recommended_rollback_version": "0.5.7",
+      "summary": "Authorize once at outermost project root across subdirs, nested repos, submodules, bare repos and linked worktrees with honest coverage reporting, background QoS discovery caching, and Antigravity 2.36 queued USER_INPUT / 256 MiB snapshot support."
+    },
+    "0.5.7": {
+      "version": "0.5.7",
+      "status": "frozen_rollback_supported",
+      "tag": null,
+      "git_main_commit": "4d7a36aab0c6be7b731a7bcd21ded4e945c9ee14",
+      "l4_frozen_commit": "9cc619e9a6c3e627e837fe6794665749fa700f77",
+      "version_dir": "versions/0.5.7",
+      "snapshot_id": "productized-four-source-history-0.5.7-candidate",
+      "source_content_fingerprint": "2ff66ebdb05ff9a07c93e4b93fe54caac75e28f1d3a6e1c1d264789f32e63c66",
+      "candidate_fingerprint": "7ac3d3270f38c12c67d0a7837696dbcfefbc24471a8e64ad0cecfe14a149701c",
+      "rollback_fingerprint": "ff655fd00753ccda28e47678c70a94acf142359e4f20f8f83692c355720ad064",
+      "payload_file_count": 69,
+      "recommended_rollback_version": "0.5.6",
+      "summary": "Antigravity 2.33-2.36 full security-graded protobuf field audit and unified v1/v2 four-source exact-title-first search with 3-slot per-source concurrency."
+    },
+    "0.5.6": {
+      "version": "0.5.6",
+      "status": "frozen_archived",
+      "tag": null,
+      "git_main_commit": "fc2bb588cbe9e328386d0e6cbdf7c998dfeb7b0a",
+      "l4_frozen_commit": "4091054a0654cf8c0df492107515469183c0cd6b",
+      "version_dir": "versions/0.5.6",
+      "snapshot_id": "productized-four-source-history-0.5.6-candidate",
+      "source_content_fingerprint": "14a5a66ce9d9ea476bf8c4c62c5c2a496ec7e9929c4bfe6df7576753fb127757",
+      "candidate_fingerprint": "01201a5122564e34e6f5dedf36104fc1c3751f0c9facd3f9c8c745d25fd2497a",
+      "rollback_fingerprint": "3e0afc3e7229ce1e5084ab2fa029d19d1897aa11ff2f05994e6907bdd474a85a",
+      "payload_file_count": 69,
+      "recommended_rollback_version": "0.5.5",
+      "summary": "Antigravity byte-exact non-public replay deduplication with symmetric dual-transcript verification."
+    },
+    "0.5.5": {
+      "version": "0.5.5",
+      "status": "frozen_archived",
+      "tag": "v0.5.5",
+      "git_main_commit": "b20a5891e3b5047cd6fc261f28223004de84fee0",
+      "l4_frozen_commit": "b20a5891e3b5047cd6fc261f28223004de84fee0",
+      "version_dir": "versions/0.5.5",
+      "snapshot_id": "productized-four-source-history-0.5.5-candidate",
+      "source_content_fingerprint": "4e3c3373183594de9599035c128198a96d6899b252bef060f9d534e1b39e56c3",
+      "candidate_fingerprint": "66d641052da882a1aa96f4b4dcbf476322336298416e0cbbd0cfc35d60f9ca9b",
+      "rollback_fingerprint": "b20c3b5ff288d795f042a3ccab02839afe89a3182386ceefec0a25f56b17e739",
+      "payload_file_count": 69,
+      "recommended_rollback_version": null,
+      "summary": "Initial stable four-source history and unified v2 policy baseline with macOS Background QoS cooperative yields."
+    }
+  }
+}

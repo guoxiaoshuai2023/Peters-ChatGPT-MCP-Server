@@ -1,11 +1,11 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.5.5`](versions/0.5.5/AGENT_HISTORY.md)**（正式 Tag `v0.5.5`，冻结提交 `b20a5891e3b5047cd6fc261f28223004de84fee0`） · [长期维护与开发入口](MAINTAINING.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.5.8`](versions/0.5.8/AGENT_HISTORY.md)**（正式 Tag `v0.5.8`，`main` 合并提交 `5b79fc93e47df8694773b078b51c7df7ffffb257`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一正式稳定发布与后续维护入口为 **[`versions/0.5.5/`](versions/0.5.5/)**（`BUILD_SPEC.json` 候选指纹 `66d641052da882a1aa96f4b4dcbf476322336298416e0cbbd0cfc35d60f9ca9b`，检查用回滚指纹 `b20c3b5ff288d795f042a3ccab02839afe89a3182386ceefec0a25f56b17e739`）。
-> - `v0.5.5` 在 macOS arm64 / Python 3.12.14 上已完成独立技术复验、受控生产上线及真实 ChatGPT 外部端验收，支持统一 `v2` 项目白名单、Git worktree 自动发现、候选 Markdown 交付，以及 Codex、Antigravity Desktop（2.32.1 / 2.33+，含 macOS `ProcessType=Background` 后台冷启长轨迹）、Codeg 0.45.0 与 DeepSeek Harness 四来源只读会话核验与分页读取。
-> - **根目录 `peters_mcp/`（标记为 `0.6.0`）为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与修复请按 [MAINTAINING.md](MAINTAINING.md) 从 `versions/0.5.5/` 派生。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.5.8/`](versions/0.5.8/)**（`BUILD_SPEC.json` 候选指纹 `e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8`，检查用回滚指纹 `fb5bc06b7bf1c70c4e944105c1dd0230591b12ed66a8c066a22aa7cef11cf78b`）。
+> - `v0.5.8` 在 macOS arm64 / Python 3.12 上已完成独立 L4 R3 复验、合并后 CI 验证与真实 ChatGPT L5 验收，在 `v0.5.5` 四来源历史与统一 `v2` 白名单基础上，支持**项目最外层目录一次授权覆盖普通子目录/深层仓库/嵌套仓库/submodule/bare 仓库及外部关联 worktree**、精确 `!relative/path` 私有目录放行、四来源精确标题优先两阶段检索与 Antigravity 2.33–2.36 安全分级审计。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - **根目录 `peters_mcp/`（标记为 `0.6.0`）为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
 
 ---
 

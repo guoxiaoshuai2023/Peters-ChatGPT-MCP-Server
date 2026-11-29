@@ -59,6 +59,11 @@ jobs:
           echo "Running ${#TARGETS[@]} deterministic unittest targets via python -m unittest..."
           PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
 
+      - name: Run independent ops layer tests & validate RELEASES.json
+        run: |
+          PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s ops/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python -B ops/mcp_ops.py validate-releases
+
       - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5/v0.5.6/v0.5.7 frozen & v0.5.8 candidate)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'

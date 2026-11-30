@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
 
-from .common import SHA256_RE, read_json_strict
+from .common import SHA256_RE, parse_utc, read_json_strict, utc_now
 
 
 def load_releases(path: Path) -> dict[str, Any]:
@@ -57,11 +58,20 @@ def match_release_by_fingerprint(releases_doc: dict[str, Any], fingerprint: str 
     return None
 
 
-def check_host_release(releases_doc: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Compare a live host snapshot against RELEASES.json current_stable.
+def check_host_release(
+    releases_doc: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    snapshot_stale_hours: float = 24.0,
+    is_live_check: bool = False,
+    recent_local_inspect_failed: bool = False,
+    recent_local_inspect_error_codes: list[str] | None = None,
+) -> dict[str, Any]:
+    """Compare a host snapshot against RELEASES.json current_stable.
 
-    Refuses to declare up_to_date or recommend upgrade when runtime_binding_verified is False
-    (e.g. profile.runtime_dir disagrees with the live process entry or cwd).
+    Refuses to declare up_to_date or recommend upgrade when runtime_binding_verified is False,
+    and refuses to declare cached expired or locally-failed snapshots up_to_date.
     """
     current_ver = releases_doc["current_stable"]
     target = releases_doc["releases"][current_ver]
@@ -76,17 +86,40 @@ def check_host_release(releases_doc: dict[str, Any], snapshot: dict[str, Any]) -
         if live_match
         else ("unverified_binding" if not binding_ok else "unknown_or_custom")
     )
-    up_to_date = bool(
+
+    now = (now_utc or utc_now()).astimezone(timezone.utc)
+    captured_at = snapshot.get("captured_at_utc")
+    age_hours: float | None = None
+    snapshot_expired = False
+    if is_live_check:
+        age_hours = 0.0
+    else:
+        if not isinstance(captured_at, str) or not captured_at:
+            snapshot_expired = True
+        else:
+            try:
+                cap_dt = parse_utc(captured_at)
+                age_hours = max(0.0, (now - cap_dt).total_seconds() / 3600.0)
+                snapshot_expired = age_hours > snapshot_stale_hours
+            except ValueError:
+                snapshot_expired = True
+
+    fp_matches_stable = bool(
         binding_ok
         and verified_clean
         and live_fp == target["candidate_fingerprint"]
         and runtime.get("bundle_mode") == "candidate"
     )
+    up_to_date = bool(fp_matches_stable and not snapshot_expired and not recent_local_inspect_failed)
     rollback_ver = target.get("recommended_rollback_version")
     rollback_entry = releases_doc["releases"].get(rollback_ver) if rollback_ver else None
 
     if not binding_ok or not verified_clean:
         action = "investigate_runtime_binding"
+    elif recent_local_inspect_failed:
+        action = "investigate_recent_local_inspect_failure"
+    elif snapshot_expired:
+        action = "refresh_stale_snapshot_or_run_live"
     elif up_to_date and health.get("ok"):
         action = "none"
     elif up_to_date:
@@ -98,6 +131,14 @@ def check_host_release(releases_doc: dict[str, Any], snapshot: dict[str, Any]) -
         "host_id": snapshot.get("host_id"),
         "display_name": snapshot.get("display_name"),
         "policy_mode": (snapshot.get("policy") or {}).get("mode"),
+        "source": "live_inspect" if is_live_check else "cached_snapshot",
+        "snapshot_seq": snapshot.get("snapshot_seq"),
+        "snapshot_captured_at_utc": captured_at,
+        "snapshot_age_hours": round(age_hours, 2) if age_hours is not None else None,
+        "snapshot_expired": snapshot_expired,
+        "snapshot_stale_threshold_hours": snapshot_stale_hours,
+        "recent_local_inspect_failed": recent_local_inspect_failed,
+        "recent_local_inspect_error_codes": list(recent_local_inspect_error_codes or []),
         "runtime_binding_verified": binding_ok,
         "live_version": live_version,
         "live_fingerprint": runtime.get("content_fingerprint"),

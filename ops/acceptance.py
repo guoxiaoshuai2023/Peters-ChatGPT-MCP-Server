@@ -33,6 +33,7 @@ from typing import Any
 
 from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
 from .common import (
+    HOST_ID_RE,
     ICLOUD_CONFLICT_RE,
     SAFE_ID_RE,
     SHA256_RE,
@@ -142,6 +143,8 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
     elif target_type == "capability":
         if capability_id not in CANONICAL_CAPABILITIES:
             raise ValueError(f"capability requires capability_id in {CANONICAL_CAPABILITIES}")
+        if verdict == "verified_no_sample":
+            raise ValueError("enabled capability targets are directly testable and cannot use verdict='verified_no_sample'")
     else:
         valid_checks = {cid for cid, _ in NEGATIVE_SECURITY_CHECKS}
         if check_id not in valid_checks:
@@ -174,9 +177,15 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("passed_controlled strictly requires evidence_tier='real_chatgpt_controlled'")
         if not (isinstance(record.get("report_path"), str) and record["report_path"].strip()):
             raise ValueError("passed_controlled requires non-empty report_path")
+        if not (isinstance(record.get("sample_summary"), str) and record["sample_summary"].strip()):
+            raise ValueError("passed_controlled requires non-empty sample_summary")
     elif verdict == "verified_no_sample":
         if evidence_tier not in {"native_audit", "real_chatgpt_business"}:
             raise ValueError("verified_no_sample requires native_audit or real_chatgpt_business confirmation")
+        if not (isinstance(record.get("report_path"), str) and record["report_path"].strip()):
+            raise ValueError("verified_no_sample requires non-empty report_path tracing the independent native audit")
+        if not (isinstance(record.get("sample_summary"), str) and record["sample_summary"].strip()):
+            raise ValueError("verified_no_sample requires non-empty sample_summary documenting the native store check")
     elif verdict == "failed":
         reason = record.get("failure_reason")
         if reason is not None and reason not in VALID_FAILURE_REASONS:
@@ -197,12 +206,36 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
             "capability records with passed_real or passed_controlled strictly require at least one tested_projects entry"
         )
 
+    contract_ver = record.get("acceptance_contract_version")
+    if contract_ver is None:
+        contract_ver = ACCEPTANCE_CONTRACT_VERSION
+    elif not isinstance(contract_ver, str) or not SAFE_ID_RE.fullmatch(contract_ver):
+        raise ValueError(f"Invalid acceptance_contract_version: {contract_ver!r}")
+
     bound_seq = record.get("bound_snapshot_seq")
     if bound_seq is not None and (type(bound_seq) is not int or bound_seq < 1):
         raise ValueError("bound_snapshot_seq must be a positive integer when provided")
     bound_sha = record.get("bound_snapshot_sha256")
     if bound_sha is not None and (not isinstance(bound_sha, str) or not SHA256_RE.fullmatch(bound_sha)):
         raise ValueError("bound_snapshot_sha256 must be a 64-hex SHA-256 when provided")
+
+    bound_cap_raw = record.get("bound_snapshot_captured_at_utc")
+    bound_cap_dt = None
+    if bound_cap_raw is not None:
+        bound_cap_dt = parse_utc(bound_cap_raw)
+        if verified_dt < bound_cap_dt:
+            raise ValueError(
+                f"verified_at_utc ({utc_iso(verified_dt)}) precedes bound_snapshot_captured_at_utc ({utc_iso(bound_cap_dt)})"
+            )
+
+    started_raw = record.get("verification_started_at_utc")
+    started_dt = None
+    if started_raw is not None:
+        started_dt = parse_utc(started_raw)
+        if started_dt > verified_dt:
+            raise ValueError("verification_started_at_utc cannot be later than verified_at_utc")
+        if bound_cap_dt is not None and started_dt < bound_cap_dt:
+            raise ValueError("verification_started_at_utc cannot precede bound_snapshot_captured_at_utc")
 
     normalized = {
         "schema_version": SCHEMA_VERSION,
@@ -219,7 +252,7 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "verifier_role": verifier_role,
         "verified_by": verified_by,
         "verified_at_utc": utc_iso(verified_dt, subsecond=True),
-        "acceptance_contract_version": record.get("acceptance_contract_version") or ACCEPTANCE_CONTRACT_VERSION,
+        "acceptance_contract_version": contract_ver,
         "verified_runtime_fingerprint": rt_fp,
         "verified_policy_digest": pol_fp,
         "verified_item_scope_digest": scope_fp if target_type != "negative_security" else pol_fp,
@@ -231,6 +264,10 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "evidence_ref": (record.get("evidence_ref") or "").strip(),
         "notes": (record.get("notes") or "").strip(),
     }
+    if bound_cap_dt is not None:
+        normalized["bound_snapshot_captured_at_utc"] = utc_iso(bound_cap_dt, subsecond=True)
+    if started_dt is not None:
+        normalized["verification_started_at_utc"] = utc_iso(started_dt, subsecond=True)
     return normalized
 
 
@@ -255,25 +292,69 @@ def write_acceptance_record(state_dir: Path, record: dict[str, Any]) -> tuple[Pa
     return dst, signed
 
 
+def _validate_watermark_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    if doc.get("schema_version") != 1:
+        raise ValueError(f"Unsupported watermark schema_version: {doc.get('schema_version')!r}")
+    if "self_sha256" in doc and not verify_self_sha256(doc):
+        raise ValueError("Watermark file failed self_sha256 verification")
+    hosts = doc.get("hosts")
+    if not isinstance(hosts, dict):
+        raise ValueError("Watermark hosts field must be a JSON object")
+    clean_hosts: dict[str, Any] = {}
+    for hid, rec in hosts.items():
+        validate_host_id(hid)
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid watermark entry for {hid}")
+        max_seq = rec.get("max_seq")
+        max_utc = rec.get("max_captured_at_utc")
+        seq_digests = rec.get("seq_digests")
+        if type(max_seq) is not int or max_seq < 1:
+            raise ValueError(f"Invalid max_seq for {hid}")
+        if not isinstance(max_utc, str):
+            raise ValueError(f"Missing max_captured_at_utc for {hid}")
+        parse_utc(max_utc)
+        if not isinstance(seq_digests, dict) or not seq_digests:
+            raise ValueError(f"Invalid seq_digests for {hid}")
+        for k, v in seq_digests.items():
+            if not isinstance(k, str) or not k.isdigit() or not isinstance(v, str) or not SHA256_RE.fullmatch(v):
+                raise ValueError(f"Invalid seq_digests item for {hid}")
+        clean_hosts[hid] = {
+            "max_seq": max_seq,
+            "max_captured_at_utc": max_utc,
+            "seq_digests": dict(seq_digests),
+        }
+    return {"schema_version": 1, "hosts": clean_hosts}
+
+
 def update_and_check_watermarks(
     watermark_path: Path,
     snapshots: dict[str, dict[str, Any]],
     *,
     persist: bool = True,
-) -> dict[str, list[dict[str, str]]]:
-    """Track locally observed per-host snapshot high-watermarks to detect iCloud rollback/replay."""
+) -> dict[str, Any]:
+    """Track locally observed per-host snapshot high-watermarks to detect iCloud rollback/replay.
+
+    Never silently swallows corrupt/tampered watermark files: returns explicit corrupt_detail
+    without overwriting the damaged file so callers degrade all hosts conservatively.
+    """
     warnings_by_host: dict[str, list[dict[str, str]]] = {}
     state: dict[str, Any] = {"schema_version": 1, "hosts": {}}
-    if watermark_path.is_file() and not watermark_path.is_symlink():
+    had_existing_unsigned = False
+
+    if os.path.lexists(watermark_path):
         try:
             loaded = read_json_strict(watermark_path)
-            if isinstance(loaded.get("hosts"), dict):
-                state = loaded
-        except Exception:
-            pass
+            had_existing_unsigned = "self_sha256" not in loaded
+            state = _validate_watermark_doc(loaded)
+        except Exception as exc:
+            return {
+                "warnings_by_host": warnings_by_host,
+                "known_host_ids": [],
+                "corrupt_detail": f"{watermark_path.name}: {exc}",
+            }
 
     hosts_wm = state.setdefault("hosts", {})
-    changed = False
+    changed = had_existing_unsigned
     for hid, snap in snapshots.items():
         seq = snap.get("snapshot_seq")
         cap_utc = snap.get("captured_at_utc")
@@ -331,8 +412,12 @@ def update_and_check_watermarks(
             changed = True
 
     if persist and changed:
-        atomic_write_json(watermark_path, state, mode=0o600)
-    return warnings_by_host
+        atomic_write_json(watermark_path, with_self_sha256(state), mode=0o600)
+    return {
+        "warnings_by_host": warnings_by_host,
+        "known_host_ids": sorted(hosts_wm.keys()),
+        "corrupt_detail": None,
+    }
 
 
 def load_state_bundle(
@@ -341,6 +426,7 @@ def load_state_bundle(
     materialize_icloud: bool = True,
     watermark_path: Path | None = None,
     persist_watermarks: bool = True,
+    local_status_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read all host snapshots, acceptance records, sync probes, and detect iCloud/rollback/corruption faults."""
     state_dir = state_dir.expanduser().resolve()
@@ -349,6 +435,9 @@ def load_state_bundle(
     snapshots: dict[str, dict[str, Any]] = {}
     records_by_host: dict[str, list[dict[str, Any]]] = {}
     sync_probes: dict[str, dict[str, Any]] = {}
+    known_peer_hosts: set[str] = set()
+    watermark_corrupt = False
+    local_inspect_status_by_host: dict[str, dict[str, Any]] = {}
 
     def add_warn(host_id: str | None, code: str, detail: str) -> None:
         item = {"code": code, "detail": detail}
@@ -364,6 +453,9 @@ def load_state_bundle(
             "snapshots": snapshots,
             "records_by_host": records_by_host,
             "sync_probes": sync_probes,
+            "known_peer_hosts": [],
+            "watermark_corrupt": False,
+            "local_inspect_status_by_host": local_inspect_status_by_host,
             "host_warnings": host_warnings,
             "global_warnings": global_warnings,
         }
@@ -487,6 +579,10 @@ def load_state_bundle(
                 try:
                     probe = read_json_strict(child)
                     phid = probe.get("host_id")
+                    if "self_sha256" in probe and not verify_self_sha256(probe):
+                        target_hid = phid if isinstance(phid, str) and HOST_ID_RE.fullmatch(phid) else None
+                        add_warn(target_hid, "corrupt_sync_probe", f"sync-probes/{cname}: failed self_sha256")
+                        continue
                     if isinstance(phid, str):
                         validate_host_id(phid)
                         sync_probes[phid] = probe
@@ -495,18 +591,140 @@ def load_state_bundle(
                 except Exception as exc:
                     add_warn(None, "corrupt_sync_probe", f"sync-probes/{cname}: {exc}")
 
-    # 4. Local high-watermark regression check (detects iCloud reverting snapshot #2 -> #1)
+    # 3b. Cross-check peer snapshot receipts in sync probes against locally visible snapshots
+    for probe_host, probe in sorted(sync_probes.items()):
+        obs_map = probe.get("observed_peer_snapshots")
+        if not isinstance(obs_map, dict):
+            continue
+        for peer_id, obs in sorted(obs_map.items()):
+            if not isinstance(peer_id, str) or not isinstance(obs, dict):
+                continue
+            try:
+                validate_host_id(peer_id)
+            except ValueError:
+                continue
+            known_peer_hosts.add(peer_id)
+            obs_seq = obs.get("snapshot_seq")
+            obs_cap = obs.get("captured_at_utc")
+            obs_sha = obs.get("self_sha256")
+            local_snap = snapshots.get(peer_id)
+            if local_snap is None:
+                add_warn(
+                    peer_id,
+                    "known_peer_snapshot_missing",
+                    f"Peer probe from {probe_host} observed {peer_id} snapshot #{obs_seq}, but local snapshot.json is missing",
+                )
+                continue
+            local_seq = local_snap.get("snapshot_seq")
+            local_cap = local_snap.get("captured_at_utc")
+            local_sha = local_snap.get("self_sha256")
+            ahead_warned = False
+            if isinstance(obs_seq, int) and isinstance(local_seq, int):
+                if obs_seq > local_seq:
+                    add_warn(
+                        peer_id,
+                        "peer_receipt_ahead_of_local_snapshot",
+                        f"Peer probe from {probe_host} already observed {peer_id} seq #{obs_seq}, ahead of locally visible seq #{local_seq}",
+                    )
+                    ahead_warned = True
+                elif obs_seq == local_seq and isinstance(obs_sha, str) and isinstance(local_sha, str) and obs_sha != local_sha:
+                    add_warn(
+                        peer_id,
+                        "peer_receipt_digest_conflict",
+                        f"Peer probe from {probe_host} observed digest {obs_sha[:12]} for {peer_id} seq #{obs_seq}, conflicting with local {local_sha[:12]}",
+                    )
+            if not ahead_warned and isinstance(obs_cap, str) and isinstance(local_cap, str):
+                try:
+                    if parse_utc(obs_cap) > parse_utc(local_cap):
+                        add_warn(
+                            peer_id,
+                            "peer_receipt_ahead_of_local_snapshot",
+                            f"Peer probe from {probe_host} already observed {peer_id} captured_at {obs_cap}, ahead of local {local_cap}",
+                        )
+                except ValueError:
+                    pass
+
+    # 4. Local high-watermark regression check (detects iCloud rollback, vanished known peers, & corrupt watermarks)
     if watermark_path is not None:
-        wm_warns = update_and_check_watermarks(watermark_path, snapshots, persist=persist_watermarks)
-        for hid, wlist in wm_warns.items():
+        wm_res = update_and_check_watermarks(watermark_path, snapshots, persist=persist_watermarks)
+        for hid, wlist in wm_res["warnings_by_host"].items():
             for item in wlist:
                 add_warn(hid, item["code"], item["detail"])
+        for hid in wm_res["known_host_ids"]:
+            known_peer_hosts.add(hid)
+            if hid not in snapshots:
+                if not any(w["code"] == "known_peer_snapshot_missing" for w in host_warnings.get(hid, [])):
+                    add_warn(
+                        hid,
+                        "known_peer_snapshot_missing",
+                        f"Host {hid} was previously observed in local watermarks, but snapshot.json is currently missing",
+                    )
+        if wm_res["corrupt_detail"]:
+            watermark_corrupt = True
+            add_warn(
+                None,
+                "corrupt_watermark_file",
+                f"Local high-watermark file is corrupt or tampered ({wm_res['corrupt_detail']}); degrading all hosts until repaired",
+            )
+
+    # 5. Strictly local inspect status check (surfaces recent local inspect failures even when shared snapshot is older & green)
+    effective_local_status_path = local_status_path
+    if effective_local_status_path is None and watermark_path is not None:
+        cand_status = watermark_path.parent / ".local-inspect-status.json"
+        if os.path.lexists(cand_status):
+            effective_local_status_path = cand_status
+
+    if effective_local_status_path is not None and os.path.lexists(effective_local_status_path):
+        try:
+            st_doc = read_json_strict(effective_local_status_path)
+            if not verify_self_sha256(st_doc):
+                raise ValueError("failed self_sha256 verification")
+            lhid = validate_host_id(st_doc.get("host_id", ""))
+            attempt_at = st_doc.get("last_attempt_at_utc")
+            attempt_dt = parse_utc(attempt_at)
+            attempt_ok = bool(st_doc.get("last_attempt_ok"))
+            err_codes = list(st_doc.get("last_error_codes") or [])
+            local_summary = {
+                "host_id": lhid,
+                "last_attempt_at_utc": utc_iso(attempt_dt, subsecond=True),
+                "last_attempt_ok": attempt_ok,
+                "last_error_codes": err_codes,
+                "last_probe_error_code": st_doc.get("last_probe_error_code"),
+                "last_runtime_error_code": st_doc.get("last_runtime_error_code"),
+                "last_published_snapshot_seq": st_doc.get("last_published_snapshot_seq"),
+            }
+            local_inspect_status_by_host[lhid] = local_summary
+            if not attempt_ok:
+                snap_for_lhid = snapshots.get(lhid)
+                is_newer_than_snapshot = snap_for_lhid is None
+                if snap_for_lhid is not None:
+                    try:
+                        is_newer_than_snapshot = attempt_dt > parse_utc(snap_for_lhid["captured_at_utc"])
+                    except ValueError:
+                        is_newer_than_snapshot = True
+                if is_newer_than_snapshot:
+                    add_warn(
+                        lhid,
+                        "recent_local_inspect_failed",
+                        f"Most recent local inspect at {local_summary['last_attempt_at_utc']} failed "
+                        f"({','.join(err_codes[:4]) or 'unknown'}); shared snapshot reflects only the last successful capture",
+                    )
+        except Exception as exc:
+            watermark_corrupt = True
+            add_warn(
+                None,
+                "corrupt_local_inspect_status",
+                f"Local inspect status file is corrupt or tampered ({effective_local_status_path.name}: {exc})",
+            )
 
     return {
         "state_dir": str(state_dir),
         "snapshots": snapshots,
         "records_by_host": records_by_host,
         "sync_probes": sync_probes,
+        "known_peer_hosts": sorted(known_peer_hosts),
+        "watermark_corrupt": watermark_corrupt,
+        "local_inspect_status_by_host": local_inspect_status_by_host,
         "host_warnings": host_warnings,
         "global_warnings": global_warnings,
     }
@@ -675,33 +893,50 @@ def compute_dashboard_model(
     records_by_host = state_bundle["records_by_host"]
     host_warnings = state_bundle["host_warnings"]
     sync_probes = state_bundle["sync_probes"]
+    known_peer_hosts = set(state_bundle.get("known_peer_hosts") or ())
+    watermark_corrupt = bool(state_bundle.get("watermark_corrupt"))
+    local_status_map = state_bundle.get("local_inspect_status_by_host") or {}
     global_warnings = list(state_bundle["global_warnings"])
 
-    # Include sync_probes so probe-only known hosts are NEVER silently dropped!
-    all_host_ids = sorted(set(snapshots) | set(records_by_host) | set(host_warnings) | set(sync_probes))
+    # Include sync_probes AND previously observed / peer-referenced hosts so vanished peers NEVER drop silently!
+    all_host_ids = sorted(
+        set(snapshots) | set(records_by_host) | set(host_warnings) | set(sync_probes) | known_peer_hosts
+    )
     hosts_out: list[dict[str, Any]] = []
     targets_out: list[dict[str, Any]] = []
 
     live_fingerprints: dict[str, str | None] = {}
-    any_host_missing_or_degraded = False
+    any_host_missing_or_degraded = watermark_corrupt
 
     for hid in all_host_ids:
         snap = snapshots.get(hid)
         h_warns = list(host_warnings.get(hid) or [])
+        if watermark_corrupt and not any(w["code"] == "corrupt_watermark_file" for w in h_warns):
+            h_warns.append({
+                "code": "corrupt_watermark_file",
+                "detail": "Local watermark or inspect-status file is corrupt; rollback/freshness cannot be ruled out",
+            })
         sync_codes = [w["code"] for w in h_warns]
         sync_degraded = bool(sync_codes)
         h_records = records_by_host.get(hid) or []
+        local_status = local_status_map.get(hid)
 
         if snap is None:
             any_host_missing_or_degraded = True
-            if not any(w["code"] == "missing_snapshot_file" for w in h_warns):
-                h_warns.append({"code": "missing_snapshot_file", "detail": f"Host {hid} known via probe/records but snapshot.json missing"})
+            if not any(w["code"] in {"missing_snapshot_file", "known_peer_snapshot_missing"} for w in h_warns):
+                h_warns.append({"code": "missing_snapshot_file", "detail": f"Host {hid} known via probe/records/watermarks but snapshot.json missing"})
+            if not any(w["code"] == "known_peer_missing" and hid in w["detail"] for w in global_warnings):
+                global_warnings.append({
+                    "code": "known_peer_missing",
+                    "detail": f"Known host {hid} snapshot.json is missing or not yet synced locally",
+                })
             hosts_out.append({
                 "host_id": hid,
                 "display_name": hid,
                 "snapshot_missing": True,
                 "sync_warnings": h_warns,
                 "sync_degraded": True,
+                "local_inspect_status": local_status,
                 "release_check": None,
                 "counts": {},
                 "matrix": {},
@@ -720,10 +955,19 @@ def compute_dashboard_model(
         live_security_fp = effective_security_digest(snap)
         snap_seq = snap.get("snapshot_seq")
         snap_sha = snap.get("self_sha256")
+        snap_contract = snap.get("acceptance_contract_version") or ACCEPTANCE_CONTRACT_VERSION
         live_fingerprints[hid] = live_rt_fp
         if sync_degraded or snapshot_expired or not health.get("ok") or not live_rt_fp:
             any_host_missing_or_degraded = True
-        rel_check = check_host_release(releases_doc, snap)
+        recent_local_failed = any(w["code"] == "recent_local_inspect_failed" for w in h_warns)
+        rel_check = check_host_release(
+            releases_doc,
+            snap,
+            now_utc=now,
+            snapshot_stale_hours=snapshot_stale_hours,
+            recent_local_inspect_failed=recent_local_failed,
+            recent_local_inspect_error_codes=(local_status.get("last_error_codes") if isinstance(local_status, dict) else None),
+        )
 
         repo_agent_recs: dict[tuple[str, str], list[dict[str, Any]]] = {}
         cap_recs: dict[str, list[dict[str, Any]]] = {}
@@ -793,6 +1037,7 @@ def compute_dashboard_model(
                         "snapshot_seq": snap_seq,
                         "snapshot_self_sha256": snap_sha,
                         "snapshot_captured_at_utc": snap["captured_at_utc"],
+                        "acceptance_contract_version": snap_contract,
                         "expected_runtime_fingerprint": live_rt_fp,
                         "expected_policy_digest": live_security_fp,
                         "expected_item_scope_digest": cell_live.get("item_scope_digest"),
@@ -848,6 +1093,7 @@ def compute_dashboard_model(
                     "snapshot_seq": snap_seq,
                     "snapshot_self_sha256": snap_sha,
                     "snapshot_captured_at_utc": snap["captured_at_utc"],
+                    "acceptance_contract_version": snap_contract,
                     "expected_runtime_fingerprint": live_rt_fp,
                     "expected_policy_digest": live_security_fp,
                     "expected_item_scope_digest": cap_live.get("capability_scope_digest"),
@@ -890,15 +1136,27 @@ def compute_dashboard_model(
                     "snapshot_seq": snap_seq,
                     "snapshot_self_sha256": snap_sha,
                     "snapshot_captured_at_utc": snap["captured_at_utc"],
+                    "acceptance_contract_version": snap_contract,
                     "expected_runtime_fingerprint": live_rt_fp,
                     "expected_policy_digest": live_security_fp,
                     "expected_item_scope_digest": live_security_fp,
                 })
 
+        host_level_unscoped_grants = [
+            {
+                "source_id": sid,
+                "unscoped_explicit_thread_count": int((snap.get("sources") or {}).get(sid, {}).get("unscoped_explicit_thread_count") or 0),
+                "source_scope_digest": (snap.get("sources") or {}).get(sid, {}).get("source_scope_digest"),
+            }
+            for sid in CANONICAL_SOURCES
+            if int((snap.get("sources") or {}).get(sid, {}).get("unscoped_explicit_thread_count") or 0) > 0
+        ]
+
         hosts_out.append({
             "host_id": hid,
             "display_name": snap.get("display_name") or hid,
             "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
+            "ops_tool": snap.get("ops_tool"),
             "snapshot_missing": False,
             "snapshot_seq": snap_seq,
             "snapshot_self_sha256": snap_sha,
@@ -906,6 +1164,8 @@ def compute_dashboard_model(
             "snapshot_age_hours": round(age_hours, 2),
             "snapshot_expired": snapshot_expired,
             "snapshot_stale_threshold_hours": snapshot_stale_hours,
+            "local_inspect_status": local_status,
+            "host_level_unscoped_grants": host_level_unscoped_grants,
             "runtime": rt,
             "policy": pol,
             "boundary_check": snap.get("boundary_check") or {},

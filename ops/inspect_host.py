@@ -32,13 +32,17 @@ from typing import Any
 
 from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
 from .common import (
+    DEFAULT_OUTPUT_FILENAMES,
     atomic_write_bytes,
     atomic_write_json,
     check_target_boundary,
+    compute_ops_tool_provenance,
+    paths_overlap,
     read_json_strict,
     utc_iso,
     validate_host_id,
     verify_runtime_payload,
+    verify_self_sha256,
     with_self_sha256,
 )
 
@@ -213,6 +217,8 @@ def main():
                 "adapter": "codex",
                 "grant_mode": "disabled",
                 "explicit_thread_count": 0,
+                "unscoped_explicit_thread_count": 0,
+                "host_level_unscoped_only": False,
                 "denied_count": 0,
                 "path_alias_count": 0,
                 "source_scope_digest": canonical_sha({"mode": "v1", "source_id": "codex", "enabled": False}),
@@ -247,6 +253,8 @@ def main():
                 "adapter": "codex",
                 "grant_mode": grant_mode,
                 "explicit_thread_count": len(effective_codex_threads),
+                "unscoped_explicit_thread_count": codex_unscoped_threads,
+                "host_level_unscoped_only": bool(not codex_inherit and codex_unscoped_threads > 0 and not codex_explicit_by_proj),
                 "denied_count": len(codex_denied),
                 "path_alias_count": 0,
                 "source_scope_digest": canonical_sha({
@@ -352,21 +360,33 @@ def main():
             eff_cand_dir = proj.candidate_directory
         if eff_cand_dir is not None:
             cand_parts = tuple(p for p in eff_cand_dir.strip("/").split("/") if p)
+            cand_probe_files = ("example.md", "report-1.md", "a.md", "0.md")
             cand_excluded = bool(
                 not cand_parts
                 or path_excluded(cand_parts, proj.exclude)
-                or path_excluded((*cand_parts, "_ops_probe.md"), proj.exclude)
+                or all(path_excluded((*cand_parts, fn), proj.exclude) for fn in cand_probe_files)
             )
             candidate_enabled = not cand_excluded
         else:
             candidate_enabled = False
 
-        # Detect blanket all-files exclude (e.g. exclude: ["*"] with no !allowlist exceptions)
+        # Detect blanket all-files exclude (e.g. exclude: ["*"] or ["**"] with no !allowlist exceptions)
+        # using structurally diverse filenames so partial excludes like ["*.txt"] or ["_*.md"] stay accessible.
         has_allow_rule = any(p.startswith("!") for p in proj.exclude)
+        all_excl_probes = (
+            ("README.md",),
+            ("alpha.json",),
+            ("beta.py",),
+            ("gamma.txt",),
+            ("Makefile",),
+            ("a",),
+            ("0",),
+            ("dir1", "file1.md"),
+            ("sub", "item.bin"),
+        )
         files_all_excluded = bool(
             not has_allow_rule
-            and path_excluded(("_ops_probe_a.txt",), proj.exclude)
-            and path_excluded(("_ops_dir_a", "_ops_probe_b.txt"), proj.exclude)
+            and all(path_excluded(parts, proj.exclude) for parts in all_excl_probes)
         )
 
         # Collect ALL valid worktree roots + project root for boundary protection checks
@@ -376,6 +396,23 @@ def main():
             "exclude": list(proj.exclude),
             "roots": wt_roots,
         })
+
+        # Capture valid worktree identities without volatile HEAD/branch/mtime so normal git commits
+        # remain stable while adding, deregistering, moving, or invalidating a worktree invalidates scope.
+        valid_worktree_identities = sorted(
+            {
+                (
+                    str(w.get("id") or w.get("worktree_id") or ""),
+                    canonical_sha(str(Path(w["root"]).resolve())) if w.get("root") else "",
+                    str(w.get("state") or ""),
+                    str(w.get("repository_id") or ""),
+                )
+                for w in valid_wts
+            }
+        )
+        valid_worktree_ids = sorted(
+            {str(w.get("id") or w.get("worktree_id") or "") for w in valid_wts if (w.get("id") or w.get("worktree_id"))}
+        )
 
         scope_payload = {
             "id": proj.id,
@@ -388,6 +425,8 @@ def main():
             "candidate_directory": eff_cand_dir,
             "candidate_enabled": candidate_enabled,
             "files_all_excluded": files_all_excluded,
+            "valid_worktrees": valid_worktree_identities,
+            "workspace_fingerprint": info.get("fingerprint"),
             "mode": mode,
         }
         p_digest = canonical_sha(scope_payload)
@@ -404,6 +443,7 @@ def main():
             "files_all_excluded": files_all_excluded,
             "worktree_count": len(wt_list),
             "valid_worktree_count": len(valid_wts),
+            "valid_worktree_ids": valid_worktree_ids,
             "invalid_worktree_states": sorted({w.get("state") for w in invalid_wts if w.get("state")}),
             "project_scope_digest": p_digest,
         })
@@ -512,7 +552,18 @@ def main():
             "registered_project_ids": all_pids,
             "authorized_project_ids": all_pids if enabled_sources else [],
             "enabled_sources": enabled_sources,
-            "detail": f"{mode} 模式，已启用 {len(enabled_sources)} 个来源: {', '.join(enabled_sources) or '无'}",
+            "host_level_unscoped_sources": [
+                sid for sid in ("codex", "antigravity", "codeg", "deepseek")
+                if (sources_out[sid].get("unscoped_explicit_thread_count") or 0) > 0
+            ],
+            "detail": (
+                f"{mode} 模式，已启用 {len(enabled_sources)} 个来源: {', '.join(enabled_sources) or '无'}"
+                + (
+                    f"（含主机级未归属项目显式会话：{sources_out['codex'].get('unscoped_explicit_thread_count', 0)} 条，不摊入项目矩阵）"
+                    if (sources_out.get("codex") or {}).get("unscoped_explicit_thread_count", 0) > 0
+                    else ""
+                )
+            ),
             "capability_scope_digest": canonical_sha({
                 "cap": "agent_history",
                 "mode": mode,
@@ -638,12 +689,11 @@ def main():
                     cell_grant = "v1_inherit_projects"
                     explicit_n = codex_explicit_by_proj.get(pid, 0)
                 else:
+                    # Host-level unscoped explicit threads (project_id=None) are NEVER returned when
+                    # querying a specific project_id in native v0.5.8; track them at source level only!
                     explicit_n = codex_explicit_by_proj.get(pid, 0)
-                    authorized = bool(explicit_n > 0 or codex_unscoped_threads > 0)
-                    cell_grant = (
-                        "v1_explicit_threads_only" if explicit_n > 0
-                        else ("v1_explicit_threads_unscoped" if codex_unscoped_threads > 0 else "disabled")
-                    )
+                    authorized = bool(explicit_n > 0)
+                    cell_grant = "v1_explicit_threads_only" if authorized else "disabled"
             else:
                 actor_count = src.get("actor_count", 0)
                 auth_actor_count = (src.get("v1_actor_projects_counts") or {}).get(pid, 0)
@@ -853,6 +903,206 @@ def _next_snapshot_seq(snapshot_path: Path) -> int:
     return 1
 
 
+def _best_effort_git_worktrees(repo_root: Path) -> list[str]:
+    """Best-effort read-only git worktree list for offline boundary checks."""
+    if not repo_root.is_dir():
+        return []
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return []
+        roots: list[str] = []
+        for line in res.stdout.splitlines():
+            if line.startswith("worktree "):
+                raw = line[len("worktree ") :].strip()
+                if raw:
+                    roots.append(str(Path(raw).expanduser().resolve()))
+        return roots
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Collect known project/worktree scopes from existing snapshots & verified local status."""
+    by_pid: dict[str, dict[str, Any]] = {}
+
+    def _merge(pid: str, exclude: list[str], roots: list[str]) -> None:
+        entry = by_pid.setdefault(pid, {"project_id": pid, "exclude": list(exclude), "roots": set()})
+        if exclude and not entry["exclude"]:
+            entry["exclude"] = list(exclude)
+        for r in roots:
+            if r:
+                entry["roots"].add(str(Path(r).expanduser().resolve()))
+
+    # 1. Previously verified local worktree scopes (if present and intact)
+    if output_dir is not None:
+        local_st = output_dir / ".local-inspect-status.json"
+        if local_st.is_file() and not local_st.is_symlink():
+            try:
+                doc = read_json_strict(local_st)
+                if verify_self_sha256(doc) and isinstance(doc.get("worktree_scopes"), list):
+                    for sc in doc["worktree_scopes"]:
+                        if isinstance(sc, dict) and sc.get("project_id"):
+                            _merge(str(sc["project_id"]), list(sc.get("exclude") or []), list(sc.get("roots") or []))
+            except Exception:
+                pass
+
+    # 2. All valid host snapshots present in state_dir (plus best-effort linked git worktrees on this host)
+    hosts_root = state_dir / "hosts"
+    if hosts_root.is_dir() and not hosts_root.is_symlink():
+        for entry in sorted(hosts_root.iterdir()):
+            if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
+                continue
+            snap_path = entry / "snapshot.json"
+            if not snap_path.is_file() or snap_path.is_symlink():
+                continue
+            try:
+                snap = read_json_strict(snap_path)
+                if not verify_self_sha256(snap):
+                    continue
+                for p in snap.get("projects") or []:
+                    if not isinstance(p, dict) or not p.get("id") or not p.get("root"):
+                        continue
+                    proot = Path(str(p["root"])).expanduser().resolve()
+                    roots = [str(proot), *_best_effort_git_worktrees(proot)]
+                    _merge(str(p["id"]), list(p.get("exclude") or []), roots)
+            except Exception:
+                continue
+
+    return [
+        {"project_id": pid, "exclude": info["exclude"], "roots": sorted(info["roots"])}
+        for pid, info in sorted(by_pid.items())
+    ]
+
+
+def verify_offline_write_boundaries(
+    state_dir: Path,
+    output_dir: Path | None = None,
+    *,
+    check_state_dir: bool = True,
+    check_output_dir: bool = True,
+    runtime_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Verify state_dir and/or output_dir when running offline/synthetic without a LaunchAgent plist."""
+    state_dir = state_dir.expanduser().resolve()
+    out_resolved = output_dir.expanduser().resolve() if output_dir is not None else None
+    rt_resolved = runtime_dir.expanduser().resolve() if runtime_dir is not None else None
+
+    if check_output_dir and out_resolved is not None and paths_overlap(out_resolved, state_dir):
+        raise RuntimeError(f"Refusing write: output_dir {out_resolved} overlaps shared state_dir {state_dir}")
+    if rt_resolved is not None:
+        if check_state_dir and paths_overlap(state_dir, rt_resolved):
+            raise RuntimeError(f"Refusing write: state_dir {state_dir} overlaps runtime_dir {rt_resolved}")
+        if check_output_dir and out_resolved is not None and paths_overlap(out_resolved, rt_resolved):
+            raise RuntimeError(f"Refusing write: output_dir {out_resolved} overlaps runtime_dir {rt_resolved}")
+
+    scopes = _collect_offline_scopes(state_dir, out_resolved)
+    if check_state_dir:
+        ok_s, iss_s = check_target_boundary(
+            state_dir,
+            scopes,
+            allow_excluded_subdir=False,
+            probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+        )
+        if not ok_s:
+            raise RuntimeError(f"Refusing write to state_dir: {', '.join(iss_s)}")
+    if check_output_dir and out_resolved is not None:
+        ok_o, iss_o = check_target_boundary(
+            out_resolved,
+            scopes,
+            allow_excluded_subdir=True,
+            forbid_overlap_with=state_dir,
+            probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+        )
+        if not ok_o:
+            raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
+    return {"snapshot": None, "worktree_scopes": scopes}
+
+
+def _try_write_local_inspect_status(
+    *,
+    output_dir: Path | None,
+    state_dir: Path,
+    runtime_dir: Path,
+    host_id: str,
+    captured_at: str,
+    attempt_ok: bool,
+    error_codes: list[str],
+    probe_error_code: str | None,
+    runtime_error_code: str | None,
+    published_seq: int | None,
+    scope_verified: bool,
+    output_boundary_ok: bool | None,
+    worktree_scopes: list[dict[str, Any]],
+) -> None:
+    """Persist strictly local inspect outcome (0600) ONLY into a provably safe output_dir.
+
+    When live scope verification failed, NEVER creates files in an unverified directory;
+    only updates an already-verified `.local-inspect-status.json` for the same (host_id, output_dir)
+    after re-checking against previously verified worktree scopes and state_dir snapshots.
+    """
+    if output_dir is None:
+        return
+    if paths_overlap(output_dir, state_dir) or paths_overlap(output_dir, runtime_dir):
+        return
+
+    status_path = output_dir / ".local-inspect-status.json"
+    prev_doc: dict[str, Any] | None = None
+    if status_path.is_file() and not status_path.is_symlink():
+        try:
+            loaded = read_json_strict(status_path)
+            if (
+                verify_self_sha256(loaded)
+                and loaded.get("host_id") == host_id
+                and loaded.get("verified_output_dir") == str(output_dir)
+            ):
+                prev_doc = loaded
+        except Exception:
+            prev_doc = None
+
+    if scope_verified and output_boundary_ok is True:
+        retained_scopes = worktree_scopes
+    else:
+        # Unverified current scope: ONLY update an existing previously-verified local status file
+        if prev_doc is None:
+            return
+        prior_scopes = _collect_offline_scopes(state_dir, output_dir)
+        ok_o, _ = check_target_boundary(
+            output_dir,
+            prior_scopes,
+            allow_excluded_subdir=True,
+            forbid_overlap_with=state_dir,
+            probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+        )
+        if not ok_o:
+            return
+        retained_scopes = list(prev_doc.get("worktree_scopes") or [])
+
+    doc = with_self_sha256({
+        "schema_version": 1,
+        "host_id": host_id,
+        "verified_output_dir": str(output_dir),
+        "last_attempt_at_utc": captured_at,
+        "last_attempt_ok": attempt_ok,
+        "last_error_codes": sorted(set(error_codes)),
+        "last_probe_error_code": probe_error_code,
+        "last_runtime_error_code": runtime_error_code,
+        "last_published_snapshot_seq": (
+            published_seq if published_seq is not None else (prev_doc.get("last_published_snapshot_seq") if prev_doc else None)
+        ),
+        "worktree_scopes": retained_scopes,
+    })
+    try:
+        atomic_write_json(status_path, doc, mode=0o600)
+    except OSError:
+        pass
+
+
 def inspect_host(
     profile: dict[str, Any],
     *,
@@ -860,6 +1110,7 @@ def inspect_host(
     direct_argv: list[str] | None = None,
     skip_live_service_checks: bool = False,
     write_snapshot: bool = True,
+    state_dir_override: Path | None = None,
     output_dir_override: Path | None = None,
     return_worktree_scopes: bool = False,
 ) -> dict[str, Any]:
@@ -868,7 +1119,8 @@ def inspect_host(
     runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
     # Preserve .venv/bin/python symlink (never .resolve() a venv python binary!)
     python_bin = Path(os.path.abspath(os.path.expanduser(str(profile["python_bin"]))))
-    state_dir = Path(profile["state_dir"]).expanduser().resolve()
+    raw_state = state_dir_override if state_dir_override is not None else profile["state_dir"]
+    state_dir = Path(raw_state).expanduser().resolve()
     raw_out = output_dir_override if output_dir_override is not None else profile.get("output_dir")
     output_dir = Path(raw_out).expanduser().resolve() if raw_out else None
 
@@ -928,27 +1180,37 @@ def inspect_host(
     tunnel_alive = None
     http_status = None
 
-    if not skip_live_service_checks and launch_label:
-        pid = _launchctl_pid(launch_label)
-        if pid is None:
-            issues.append("origin_service_down")
+    if not skip_live_service_checks:
+        if not launch_label:
+            issues.append("origin_label_not_configured")
             plist_matches_live = False
             live_cwd_matches = False
         else:
-            started_at, live_args_str = _ps_process_info(pid)
-            if plist_argv and live_args_str is not None:
-                expected_str = " ".join(plist_argv).strip()
-                plist_matches_live = (live_args_str == expected_str)
-                if not plist_matches_live:
-                    issues.append("plist_live_args_drift")
-            live_cwd = _live_process_cwd(pid)
-            if live_cwd is None:
+            pid = _launchctl_pid(launch_label)
+            if pid is None:
+                issues.append("origin_service_down")
+                plist_matches_live = False
                 live_cwd_matches = False
-                issues.append("live_cwd_unverified")
             else:
-                live_cwd_matches = _same_dir_identity(live_cwd, runtime_dir)
-                if not live_cwd_matches:
-                    issues.append("live_cwd_runtime_mismatch")
+                started_at, live_args_str = _ps_process_info(pid)
+                if not plist_argv:
+                    plist_matches_live = False
+                elif live_args_str is None:
+                    plist_matches_live = False
+                    issues.append("live_ps_args_unverified")
+                else:
+                    expected_str = " ".join(plist_argv).strip()
+                    plist_matches_live = (live_args_str == expected_str)
+                    if not plist_matches_live:
+                        issues.append("plist_live_args_drift")
+                live_cwd = _live_process_cwd(pid)
+                if live_cwd is None:
+                    live_cwd_matches = False
+                    issues.append("live_cwd_unverified")
+                else:
+                    live_cwd_matches = _same_dir_identity(live_cwd, runtime_dir)
+                    if not live_cwd_matches:
+                        issues.append("live_cwd_runtime_mismatch")
     if not skip_live_service_checks and tunnel_label:
         tunnel_pid = _launchctl_pid(tunnel_label)
         tunnel_alive = bool(tunnel_pid is not None and tunnel_pid > 0)
@@ -961,15 +1223,17 @@ def inspect_host(
         and workdir_matches_profile
         and (skip_live_service_checks or (plist_matches_live is True and live_cwd_matches is True))
     )
+    if not runtime_binding_verified and not issues:
+        issues.append("runtime_binding_unverified")
 
-    # 5. Run isolated read-only `-B` subprocess ONLY when runtime payload & entry binding verified!
+    # 5. Run isolated read-only `-B` subprocess ONLY when FULL runtime_binding_verified is True!
     probe_result: dict[str, Any] = {}
     probe_error_code = None
     local_probe_stderr = None
     if not plist_argv:
         issues.append("no_server_argv_to_probe")
         probe_error_code = "no_server_argv_to_probe"
-    elif not verified_clean or not entry_matches_profile:
+    elif not runtime_binding_verified:
         probe_error_code = "runtime_untrusted_for_probe"
         issues.append("runtime_probe_skipped_unverified")
     else:
@@ -1016,9 +1280,9 @@ def inspect_host(
 
     projects = probe_result.get("projects") or []
     worktree_scopes = probe_result.get("worktree_scopes") or []
-    scope_verified = bool(probe_result.get("ok") is True)
+    scope_verified = bool(runtime_binding_verified and probe_result.get("ok") is True)
 
-    # 6. CRITICAL SECURITY CHECK: verify state_dir & output_dir against ALL projects + valid worktrees!
+    # 6. CRITICAL SECURITY CHECK: verify state_dir & output_dir against ALL projects + valid worktrees + runtime_dir!
     state_boundary_ok = False
     state_boundary_issues: list[str] = []
     output_boundary_ok = None
@@ -1029,6 +1293,8 @@ def inspect_host(
             state_dir,
             worktree_scopes,
             allow_excluded_subdir=False,
+            forbid_overlap_with=runtime_dir,
+            probe_filenames=DEFAULT_OUTPUT_FILENAMES,
         )
         for code in state_boundary_issues:
             issues.append(f"state_dir_{code}")
@@ -1038,7 +1304,11 @@ def inspect_host(
                 worktree_scopes,
                 allow_excluded_subdir=True,
                 forbid_overlap_with=state_dir,
+                probe_filenames=DEFAULT_OUTPUT_FILENAMES,
             )
+            if paths_overlap(output_dir, runtime_dir):
+                output_boundary_ok = False
+                output_boundary_issues = sorted(set([*output_boundary_issues, "target_overlaps_runtime_dir"]))
             for code in output_boundary_issues:
                 issues.append(f"output_dir_{code}")
     else:
@@ -1051,6 +1321,7 @@ def inspect_host(
     snapshot_path = state_dir / "hosts" / host_id / "snapshot.json"
     seq = _next_snapshot_seq(snapshot_path)
     captured_at = utc_iso()
+    ops_tool = compute_ops_tool_provenance()
 
     # Keep shared snapshot strictly minimal: opaque error codes only (zero raw stderr text!)
     snapshot = with_self_sha256({
@@ -1061,6 +1332,7 @@ def inspect_host(
         "host_id": host_id,
         "display_name": profile["display_name"],
         "chatgpt_plugin_name": profile.get("chatgpt_plugin_name") or "",
+        "ops_tool": ops_tool,
         "runtime": {
             "snapshot_id": runtime_manifest.get("snapshot_id"),
             "bundle_mode": runtime_manifest.get("bundle_mode"),
@@ -1122,17 +1394,62 @@ def inspect_host(
 
     if write_snapshot:
         if not scope_verified:
+            _try_write_local_inspect_status(
+                output_dir=output_dir,
+                state_dir=state_dir,
+                runtime_dir=runtime_dir,
+                host_id=host_id,
+                captured_at=captured_at,
+                attempt_ok=False,
+                error_codes=issues,
+                probe_error_code=probe_error_code,
+                runtime_error_code=runtime_error_code,
+                published_seq=None,
+                scope_verified=False,
+                output_boundary_ok=output_boundary_ok,
+                worktree_scopes=worktree_scopes,
+            )
             raise RuntimeError(
                 f"Refusing to publish snapshot to {state_dir}: unable to verify authorized project/worktree boundary "
                 f"(probe_error_code={probe_error_code or 'unknown'})"
             )
         if not state_boundary_ok:
+            _try_write_local_inspect_status(
+                output_dir=output_dir,
+                state_dir=state_dir,
+                runtime_dir=runtime_dir,
+                host_id=host_id,
+                captured_at=captured_at,
+                attempt_ok=False,
+                error_codes=issues,
+                probe_error_code=probe_error_code,
+                runtime_error_code=runtime_error_code,
+                published_seq=None,
+                scope_verified=scope_verified,
+                output_boundary_ok=output_boundary_ok,
+                worktree_scopes=worktree_scopes,
+            )
             raise RuntimeError(
                 f"Refusing to write shared snapshot into state_dir {state_dir}: {', '.join(state_boundary_issues)}"
             )
         snapshot_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(snapshot_path.parent, 0o700)
         atomic_write_json(snapshot_path, snapshot, mode=0o600)
+        _try_write_local_inspect_status(
+            output_dir=output_dir,
+            state_dir=state_dir,
+            runtime_dir=runtime_dir,
+            host_id=host_id,
+            captured_at=captured_at,
+            attempt_ok=bool(len(issues) == 0),
+            error_codes=issues,
+            probe_error_code=probe_error_code,
+            runtime_error_code=runtime_error_code,
+            published_seq=seq,
+            scope_verified=scope_verified,
+            output_boundary_ok=output_boundary_ok,
+            worktree_scopes=worktree_scopes,
+        )
 
     if return_worktree_scopes:
         return {"snapshot": snapshot, "worktree_scopes": worktree_scopes}
@@ -1142,44 +1459,36 @@ def inspect_host(
 def verify_profile_write_boundaries(
     profile: dict[str, Any],
     *,
+    state_dir_override: Path | None = None,
     output_dir_override: Path | None = None,
     check_state_dir: bool = True,
     check_output_dir: bool = True,
     direct_argv: list[str] | None = None,
     skip_live_service_checks: bool = False,
 ) -> dict[str, Any]:
-    """Verify state_dir and/or output_dir against live host project/worktree boundaries BEFORE writing."""
-    state_dir = Path(profile["state_dir"]).expanduser().resolve()
+    """Verify ACTUAL resolved state_dir and/or output_dir against live host boundaries BEFORE writing."""
+    raw_state = state_dir_override if state_dir_override is not None else profile["state_dir"]
+    state_dir = Path(raw_state).expanduser().resolve()
     raw_out = output_dir_override if output_dir_override is not None else profile.get("output_dir")
     output_dir = Path(raw_out).expanduser().resolve() if raw_out else None
-    if check_output_dir and output_dir is not None:
-        from .common import paths_overlap
-        if paths_overlap(output_dir, state_dir):
-            raise RuntimeError(f"Refusing write: output_dir {output_dir} overlaps shared state_dir {state_dir}")
+    runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
 
-    # On any real host with origin_plist (or direct_argv), live runtime scope verification is mandatory.
+    if check_output_dir and output_dir is not None and paths_overlap(output_dir, state_dir):
+        raise RuntimeError(f"Refusing write: output_dir {output_dir} overlaps shared state_dir {state_dir}")
+    if check_state_dir and paths_overlap(state_dir, runtime_dir):
+        raise RuntimeError(f"Refusing write: state_dir {state_dir} overlaps runtime_dir {runtime_dir}")
+    if check_output_dir and output_dir is not None and paths_overlap(output_dir, runtime_dir):
+        raise RuntimeError(f"Refusing write: output_dir {output_dir} overlaps runtime_dir {runtime_dir}")
+
+    # On any real host with origin_plist (or direct_argv), live runtime & process binding verification is mandatory!
     if direct_argv is None and not profile.get("origin_plist"):
-        # Fallback for synthetic/offline profiles without a LaunchAgent plist: verify against
-        # any existing verified host snapshot's project roots + forbid state/output overlap.
-        snap_path = state_dir / "hosts" / validate_host_id(profile["host_id"]) / "snapshot.json"
-        if snap_path.is_file() and not snap_path.is_symlink():
-            snap = read_json_strict(snap_path)
-            scopes = [
-                {"project_id": p["id"], "exclude": list(p.get("exclude") or []), "roots": [p["root"]]}
-                for p in (snap.get("projects") or [])
-                if isinstance(p, dict) and p.get("root")
-            ]
-            if check_state_dir:
-                ok_s, iss_s = check_target_boundary(state_dir, scopes, allow_excluded_subdir=False)
-                if not ok_s:
-                    raise RuntimeError(f"Refusing write to state_dir: {', '.join(iss_s)}")
-            if check_output_dir and output_dir is not None:
-                ok_o, iss_o = check_target_boundary(
-                    output_dir, scopes, allow_excluded_subdir=True, forbid_overlap_with=state_dir
-                )
-                if not ok_o:
-                    raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
-        return {"snapshot": None, "worktree_scopes": []}
+        return verify_offline_write_boundaries(
+            state_dir,
+            output_dir,
+            check_state_dir=check_state_dir,
+            check_output_dir=check_output_dir,
+            runtime_dir=runtime_dir,
+        )
 
     res = inspect_host(
         profile,
@@ -1187,15 +1496,16 @@ def verify_profile_write_boundaries(
         direct_argv=direct_argv,
         skip_live_service_checks=skip_live_service_checks,
         write_snapshot=False,
-        output_dir_override=output_dir_override,
+        state_dir_override=state_dir,
+        output_dir_override=output_dir,
         return_worktree_scopes=True,
     )
     snap = res["snapshot"]
     bchk = snap["boundary_check"]
-    if not bchk["scope_verified"]:
+    if not snap["runtime"]["runtime_binding_verified"] or not bchk["scope_verified"]:
         raise RuntimeError(
-            f"Refusing write: cannot verify authorized project/worktree scope "
-            f"(probe_error_code={snap.get('probe_error_code') or 'unknown'})"
+            f"Refusing write: cannot verify live runtime binding and authorized project/worktree scope "
+            f"(probe_error_code={snap.get('probe_error_code') or 'unknown'}, issues={snap['health']['issues']})"
         )
     if check_state_dir and not bchk["state_dir_outside_all_worktrees"]:
         raise RuntimeError(
@@ -1203,6 +1513,6 @@ def verify_profile_write_boundaries(
         )
     if check_output_dir and bchk["output_dir_protected_from_mcp"] is False:
         raise RuntimeError(
-            f"Refusing write to output_dir: exposed to MCP or overlaps state_dir ({bchk['output_dir_issues']})"
+            f"Refusing write to output_dir: exposed to MCP or overlaps state_dir/runtime_dir ({bchk['output_dir_issues']})"
         )
     return res

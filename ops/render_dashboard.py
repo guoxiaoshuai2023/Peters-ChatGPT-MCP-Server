@@ -491,15 +491,27 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         badge
       ));
       const bchk = h.boundary_check || {};
+      const toolInfo = h.ops_tool || {};
+      const toolText = toolInfo.ops_files_sha256
+        ? `ops=${toolInfo.ops_files_sha256.slice(0, 12)}` + (toolInfo.git_commit ? ` · git=${toolInfo.git_commit.slice(0, 12)}` + (toolInfo.git_dirty ? " (dirty)" : "") : "")
+        : "未记录";
       const kv = el("div", { className: "kv" },
         el("div", { className: "k" }, "运行版本"), el("div", { className: "mono" }, `v${rel.live_version || "?"} · ${(h.runtime.content_fingerprint || "missing").slice(0, 12)} · 活进程绑定=${String(h.runtime.runtime_binding_verified)} ${rel.up_to_date ? "✅" : "⚠️ " + (rel.action_required || "")}`),
         el("div", { className: "k" }, "权限模式"), el("div", { className: "mono" }, `${h.policy.mode || "?"} · 安全边界 ${(h.policy.host_security_boundary_digest || h.policy.full_policy_digest || "none").slice(0, 12)} · lint=${(h.policy.lint_findings || []).length}`),
         el("div", { className: "k" }, "活进程 / 端口"), el("div", { className: "mono" }, `PID=${h.runtime.pid ?? "N/A"} · HTTP=${h.runtime.http_status ?? "N/A"} · CWD核实=${String(h.runtime.live_cwd_matches_runtime_dir)} · 隧道PID=${h.runtime.tunnel_pid ?? "N/A"}`),
         el("div", { className: "k" }, "输出隔离校验"), el("div", { className: "mono" }, `已核查 ${bchk.checked_project_roots_count ?? "?"} 项目 / ${bchk.checked_worktree_roots_count ?? "?"} 工作树 · state隔离=${String(bchk.state_dir_outside_all_worktrees)} · output保护=${String(bchk.output_dir_protected_from_mcp)}`),
-        el("div", { className: "k" }, "快照采集时间"), el("div", { className: "mono" }, `${h.captured_at_utc}（${ageText(h.captured_at_utc)}，seq=#${h.snapshot_seq}）`),
+        el("div", { className: "k" }, "最后成功采集"), el("div", { className: "mono" }, `${h.captured_at_utc}（${ageText(h.captured_at_utc)}，seq=#${h.snapshot_seq}）`),
+        el("div", { className: "k" }, "采集工具出处"), el("div", { className: "mono" }, toolText),
         el("div", { className: "k" }, "授权规模"), el("div", null, `${(h.projects || []).length} 个登记项目 · 已启来源：${Object.entries(h.sources || {}).filter(([,s]) => s.enabled).map(([k]) => SOURCE_LABELS[k] || k).join(" / ") || "无"}`)
       );
       card.appendChild(kv);
+
+      if (h.local_inspect_status && h.local_inspect_status.last_attempt_ok === false) {
+        const ls = h.local_inspect_status;
+        card.appendChild(el("div", { className: "banner banner-err", style: "margin:8px 0 0;padding:8px 10px;" },
+          `最近一次本地巡检失败（${ls.last_attempt_at_utc}）：${(ls.last_error_codes || []).join("，") || ls.last_probe_error_code || "unknown"}。上方共享快照仅为此前最后一次成功采集，当前正面结论已降级。`
+        ));
+      }
 
       if (h.health.issues && h.health.issues.length > 0) {
         card.appendChild(el("div", { className: "banner banner-err", style: "margin:8px 0 0;padding:8px 10px;" }, "运行健康问题：" + h.health.issues.join("，")));
@@ -562,6 +574,12 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       sec.appendChild(secStrip);
 
       // B. Repo x Agent Acceptance Matrix
+      if (h.host_level_unscoped_grants && h.host_level_unscoped_grants.length > 0) {
+        sec.appendChild(el("div", { className: "banner banner-warn", style: "margin:10px 0;" },
+          "主机级未归属项目显式会话（不摊入下方项目矩阵，仅全局检索可见）：" +
+          h.host_level_unscoped_grants.map(g => `${SOURCE_LABELS[g.source_id] || g.source_id} ${g.unscoped_explicit_thread_count} 条`).join("；")
+        ));
+      }
       sec.appendChild(el("h3", null, "项目 × Agent 历史读取权限与真实验收矩阵（点击任意状态查看证据）"));
       const mTable = el("table");
       mTable.appendChild(el("thead", null, el("tr", null,
@@ -763,11 +781,14 @@ def write_dashboard_outputs(
                 "host_id": h["host_id"],
                 "display_name": h.get("display_name"),
                 "chatgpt_plugin_name": h.get("chatgpt_plugin_name"),
+                "ops_tool": h.get("ops_tool"),
                 "snapshot_missing": h.get("snapshot_missing"),
                 "snapshot_seq": h.get("snapshot_seq"),
                 "snapshot_self_sha256": h.get("snapshot_self_sha256"),
                 "captured_at_utc": h.get("captured_at_utc"),
                 "snapshot_expired": h.get("snapshot_expired"),
+                "local_inspect_status": h.get("local_inspect_status"),
+                "host_level_unscoped_grants": h.get("host_level_unscoped_grants") or [],
                 "health_ok": (h.get("health") or {}).get("ok"),
                 "sync_degraded": h.get("sync_degraded"),
                 "runtime_fingerprint": (h.get("runtime") or {}).get("content_fingerprint"),

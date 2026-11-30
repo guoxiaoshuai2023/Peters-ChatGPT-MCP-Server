@@ -22,6 +22,55 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ICLOUD_CONFLICT_RE = re.compile(r"(?:\s+\d+|\s+\(\d+\)|\s+conflict[^/]*)\.[A-Za-z0-9]+$", re.IGNORECASE)
 MAX_STATE_JSON_BYTES = 4 * 1024 * 1024
 
+DEFAULT_OUTPUT_FILENAMES = (
+    "dashboard.html",
+    "acceptance-targets.json",
+    ".observed-watermarks.json",
+    ".local-inspect-status.json",
+    "last-inspect-error.local.txt",
+)
+
+
+def compute_ops_tool_provenance(ops_dir: Path | None = None) -> dict[str, Any]:
+    """Compute deterministic ops/*.py source digest and best-effort Git commit provenance."""
+    base = (ops_dir or Path(__file__).resolve().parent).resolve()
+    repo_root = base.parent
+    file_hashes: list[tuple[str, str]] = []
+    for py_file in sorted(base.glob("*.py")):
+        if py_file.is_file() and not py_file.is_symlink():
+            file_hashes.append((py_file.name, sha256_bytes(py_file.read_bytes())))
+    ops_files_sha = sha256_canonical(file_hashes)
+
+    git_commit: str | None = None
+    git_dirty: bool | None = None
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if head.returncode == 0:
+            cand = head.stdout.strip()
+            if re.fullmatch(r"[0-9a-f]{40}", cand):
+                git_commit = cand
+                st = subprocess.run(
+                    ["git", "-C", str(repo_root), "status", "--porcelain", "--", "ops", "RELEASES.json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if st.returncode == 0:
+                    git_dirty = bool(st.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return {
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "ops_files_sha256": ops_files_sha,
+    }
+
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -116,7 +165,7 @@ def check_target_boundary(
     *,
     allow_excluded_subdir: bool = False,
     forbid_overlap_with: Path | None = None,
-    probe_filenames: tuple[str, ...] = ("dashboard.html", "acceptance-targets.json"),
+    probe_filenames: tuple[str, ...] = DEFAULT_OUTPUT_FILENAMES,
 ) -> tuple[bool, list[str]]:
     """Verify target_path cannot be exposed via any authorized project root or valid worktree.
 

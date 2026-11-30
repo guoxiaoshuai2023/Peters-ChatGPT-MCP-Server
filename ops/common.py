@@ -1,8 +1,9 @@
-"""Shared atomic I/O, canonical hashing, path safety, and iCloud Drive health helpers."""
+"""Shared atomic I/O, canonical hashing, path-exclusion boundary guards, and iCloud Drive helpers."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -26,8 +27,11 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def utc_iso(dt: datetime | None = None) -> str:
+def utc_iso(dt: datetime | None = None, *, subsecond: bool = True) -> str:
+    """Format UTC timestamp with microsecond precision by default for unambiguous event ordering."""
     value = (dt or utc_now()).astimezone(timezone.utc)
+    if subsecond:
+        return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -66,8 +70,100 @@ def paths_overlap(a: Path, b: Path) -> bool:
     return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _allow_parts(pattern: str) -> list[str]:
+    raw = pattern[1:].strip("/")
+    return [part.casefold() for part in raw.split("/") if part]
+
+
+def catalog_path_excluded(rel_posix: str, patterns: tuple[str, ...] | list[str], *, positive_only: bool = False) -> bool:
+    """Mirror versions/0.5.8/peters_mcp/catalog.py path_excluded semantics, including !allowlist rules."""
+    if not patterns:
+        return False
+    parts = [part for part in rel_posix.strip("/").split("/") if part]
+    if not parts:
+        return False
+    folded = [part.casefold() for part in parts]
+    length = len(folded)
+    for depth in range(1, length + 1):
+        prefix = "/".join(folded[:depth])
+        name = folded[depth - 1]
+        matched_patterns: list[str] = []
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                if positive_only:
+                    continue
+                allow = _allow_parts(pattern)
+                allow_len = len(allow)
+                if allow_len and length >= allow_len and folded[:allow_len] == allow:
+                    allow_prefix = "/".join(allow)
+                    matched_patterns = [
+                        pat_fold
+                        for pat_fold in matched_patterns
+                        if not (depth <= allow_len or fnmatchcase(allow_prefix, pat_fold))
+                    ]
+            else:
+                pat_fold = pattern.casefold()
+                if fnmatchcase(prefix, pat_fold) or fnmatchcase(name, pat_fold):
+                    matched_patterns.append(pat_fold)
+        if matched_patterns:
+            return True
+    return False
+
+
+def check_target_boundary(
+    target_path: Path,
+    worktree_scopes: list[dict[str, Any]],
+    *,
+    allow_excluded_subdir: bool = False,
+    forbid_overlap_with: Path | None = None,
+    probe_filenames: tuple[str, ...] = ("dashboard.html", "acceptance-targets.json"),
+) -> tuple[bool, list[str]]:
+    """Verify target_path cannot be exposed via any authorized project root or valid worktree.
+
+    - If forbid_overlap_with is provided, rejects any overlap with that directory (e.g. output_dir vs state_dir).
+    - If allow_excluded_subdir is False (used for shared iCloud state_dir), ANY overlap with any
+      project root or valid worktree root is rejected.
+    - If allow_excluded_subdir is True (used for local output_dir), placing target_path inside a
+      project root or worktree root is permitted ONLY when catalog_path_excluded excludes the
+      directory AND every probe filename inside it (respecting !allowlist exceptions).
+    """
+    issues: list[str] = []
+    resolved_target = target_path.expanduser().resolve()
+
+    if forbid_overlap_with is not None and paths_overlap(resolved_target, forbid_overlap_with):
+        issues.append("target_overlaps_forbidden_boundary")
+
+    for scope in worktree_scopes:
+        pid = scope.get("project_id") or "unknown"
+        patterns = list(scope.get("exclude") or [])
+        roots = list(scope.get("roots") or [])
+        for raw_root in roots:
+            wroot = Path(raw_root).expanduser().resolve()
+            if not paths_overlap(resolved_target, wroot):
+                continue
+            if not allow_excluded_subdir:
+                issues.append(f"overlaps_authorized_worktree:{pid}")
+                continue
+            # target_path must be strictly INSIDE wroot (never equal to or ancestor of wroot)
+            if resolved_target == wroot or wroot.is_relative_to(resolved_target):
+                issues.append(f"overlaps_authorized_worktree_root:{pid}")
+                continue
+            rel_dir = resolved_target.relative_to(wroot).as_posix()
+            dir_excl = catalog_path_excluded(rel_dir, patterns)
+            files_excl = all(
+                catalog_path_excluded(f"{rel_dir}/{fname}", patterns)
+                for fname in probe_filenames
+            )
+            if not (dir_excl and files_excl):
+                issues.append(f"unexcluded_overlap_in_worktree:{pid}")
+
+    return len(issues) == 0, sorted(set(issues))
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600, create_dir_mode: int = 0o700) -> None:
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, create_dir_mode)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".ops-tmp-")
     try:
         with os.fdopen(fd, "wb") as fh:

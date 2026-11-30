@@ -375,6 +375,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             }
             snap2 = inspect_host(prof2, direct_argv=argv2, skip_live_service_checks=True)
             self.assertTrue(snap2["health"]["ok"], snap2["health"])
+            self.assertTrue(snap2["runtime"]["runtime_binding_verified"])
             self.assertEqual(snap2["policy"]["mode"], "v2")
             self.assertEqual(snap2["runtime"]["content_fingerprint"], self.candidate_fp)
             self.assertEqual(len(snap2["projects"]), 2)
@@ -399,29 +400,30 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap1 = inspect_host(prof1, direct_argv=argv1, skip_live_service_checks=True)
             self.assertTrue(snap1["health"]["ok"], snap1["health"])
             self.assertEqual(snap1["policy"]["mode"], "v1")
-            # Codex explicit thread ONLY for proj-a
             self.assertTrue(snap1["project_sources"]["proj-a"]["codex"]["authorized"])
             self.assertEqual(snap1["project_sources"]["proj-a"]["codex"]["grant_mode"], "v1_explicit_threads_only")
             self.assertFalse(snap1["project_sources"]["proj-b"]["codex"]["authorized"])
-            # Antigravity actor allowlist ONLY for proj-a
             self.assertTrue(snap1["project_sources"]["proj-a"]["antigravity"]["authorized"])
             self.assertFalse(snap1["project_sources"]["proj-b"]["antigravity"]["authorized"])
-            # File capabilities enabled on v1 host
             self.assertTrue(snap1["capabilities"]["native_file_save"]["enabled"])
             self.assertTrue(snap1["capabilities"]["original_file_export"]["enabled"])
             self.assertTrue(snap1["capabilities"]["chunked_file_export"]["enabled"])
+            # v1 projects without candidate_directory must NOT appear in candidate_markdown!
+            self.assertFalse(snap1["capabilities"]["candidate_markdown"]["enabled"])
+            self.assertEqual(snap1["capabilities"]["candidate_markdown"]["authorized_project_ids"], [])
 
             # Security guard: refuse if state_dir overlaps an authorized project root!
             bad_prof = dict(prof2, state_dir=str((root / "host-v2" / "workspaces" / "proj-a" / "nested-state").resolve()))
             with self.assertRaises(RuntimeError) as cm:
                 inspect_host(bad_prof, direct_argv=argv2, skip_live_service_checks=True, write_snapshot=True)
-            self.assertIn("state_dir_overlaps_authorized_project:proj-a", str(cm.exception))
+            self.assertIn("overlaps_authorized_worktree:proj-a", str(cm.exception))
 
-            # Runtime payload drift detection (.DS_Store)
+            # Runtime payload drift detection (.DS_Store) -> fails closed BEFORE importing runtime!
             (rt2 / ".DS_Store").write_bytes(b"junk")
             snap_dirty = inspect_host(prof2, direct_argv=argv2, skip_live_service_checks=True, write_snapshot=False)
             self.assertFalse(snap_dirty["health"]["ok"])
             self.assertIn("runtime_payload_unverified", snap_dirty["health"]["issues"])
+            self.assertIn("runtime_probe_skipped_unverified", snap_dirty["health"]["issues"])
 
     def test_03_anti_fake_green_granular_invalidation_and_failure_override(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ops-state-") as td:
@@ -440,7 +442,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
             now = datetime.now(timezone.utc)
             rt_fp = snap["runtime"]["content_fingerprint"]
-            pol_fp = snap["policy"]["full_policy_digest"]
+            pol_fp = snap["policy"]["host_security_boundary_digest"]
             scope_a_ag = snap["project_sources"]["proj-a"]["antigravity"]["item_scope_digest"]
             scope_b_ag = snap["project_sources"]["proj-b"]["antigravity"]["item_scope_digest"]
             scope_a_ds = snap["project_sources"]["proj-a"]["deepseek"]["item_scope_digest"]
@@ -611,6 +613,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap_mod = json.loads((state_dir / "hosts" / "host-a" / "snapshot.json").read_text(encoding="utf-8"))
             snap_mod["snapshot_seq"] += 1
             snap_mod["policy"]["full_policy_digest"] = "c" * 64
+            snap_mod["policy"]["host_security_boundary_digest"] = "c" * 64
             snap_mod["project_sources"]["proj-a"]["deepseek"]["item_scope_digest"] = "d" * 64
             atomic_write_json(state_dir / "hosts" / "host-a" / "snapshot.json", with_self_sha256(snap_mod))
             model_mod = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc, now_utc=now)
@@ -762,7 +765,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap1 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
             now = datetime.now(timezone.utc)
             rt_fp = snap1["runtime"]["content_fingerprint"]
-            pol_fp = snap1["policy"]["full_policy_digest"]
+            pol_fp = snap1["policy"]["host_security_boundary_digest"]
             for pid in ("proj-a", "proj-b"):
                 write_acceptance_record(state_dir, {
                     "host_id": "host-mut",
@@ -840,6 +843,575 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             self.assertEqual(h3["matrix"]["proj-c"]["codex"]["status"], "unverified")
             sec_priv = next(x for x in h3["negative_security"] if x["check_id"] == "private_exclude_isolation")
             self.assertEqual(sec_priv["status"], "stale")
+
+    def test_07_p1_1_record_binding_blocks_A_to_B_misbinding_and_supports_target_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-1-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            out_dir = root / "out"
+            base = root / "h1"
+            rt, desc_path, argv = self._build_v2_fixture(base)
+            prof_path = _write_json(root / "prof.json", {
+                "host_id": "host-ab",
+                "display_name": "Host AB",
+                "runtime_dir": str(rt),
+                "python_bin": sys.executable,
+                "state_dir": str(state_dir),
+                "output_dir": str(out_dir),
+            })
+            prof = json.loads(prof_path.read_text(encoding="utf-8"))
+            snap_a = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            t_verified_a = snap_a["captured_at_utc"]
+            # Render acceptance-targets.json at state A (seq=1)
+            bundle_a = load_state_bundle(state_dir, materialize_icloud=False)
+            model_a = compute_dashboard_model(bundle_a, self.releases_doc)
+            write_dashboard_outputs(model_a, out_dir)
+            targets_a_copy = root / "targets-state-A.json"
+            shutil.copy2(out_dir / "acceptance-targets.json", targets_a_copy)
+
+            # Mutate proj-a exclude -> publish state B (seq=2) AFTER verification time of A
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(rt)}
+            doc2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+                cwd=str(rt), env=env, text=True,
+            ))["document"]
+            for p in doc2["projects"]:
+                if p["id"] == "proj-a":
+                    p["exclude"] = ["private", "!private/repo", "extra-secret"]
+            cand2 = _write_json(base / "cand2.json", doc2)
+            prev2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+                 "--descriptor", str(desc_path), "--document", str(cand2)],
+                cwd=str(rt), env=env, text=True,
+            ))
+            prev2_path = _write_json(base / "prev2.json", prev2)
+            subprocess.run(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate",
+                 "--descriptor", str(desc_path), "--preview", str(prev2_path), "--preview-sha256", prev2["sha256"]],
+                cwd=str(rt), env=env, check=True, capture_output=True, text=True,
+            )
+            snap_b = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            self.assertEqual(snap_b["snapshot_seq"], 2)
+            self.assertNotEqual(
+                snap_a["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+                snap_b["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+            )
+
+            # 1) --from-snapshot with earlier verified_at MUST BE REFUSED (cannot certify B with A's timestamp!)
+            rc_bad = ops_cli_main([
+                "record", "--profile", str(prof_path),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--verified-at", t_verified_a, "--from-snapshot",
+                "--sample-summary", "A evidence", "--report-path", "private/a.md",
+            ])
+            self.assertEqual(rc_bad, 1)
+
+            # 2) --target-file captured at A writes A's bound scope -> evaluates as STALE against live B!
+            rc_a = ops_cli_main([
+                "record", "--profile", str(prof_path),
+                "--target-file", str(targets_a_copy),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--verified-at", t_verified_a,
+                "--sample-summary", "A evidence", "--report-path", "private/a.md",
+            ])
+            self.assertEqual(rc_a, 0)
+            m_b = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m_b["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "stale")
+
+            # 3) Meanwhile, untouched proj-b bound via targets_a_copy REMAINS passed_real after normal refresh!
+            rc_b_ok = ops_cli_main([
+                "record", "--profile", str(prof_path),
+                "--target-file", str(targets_a_copy),
+                "--target-type", "repo_agent", "--project-id", "proj-b", "--source-id", "codex",
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--verified-at", t_verified_a,
+                "--sample-summary", "B untouched evidence", "--report-path", "private/b.md",
+            ])
+            self.assertEqual(rc_b_ok, 0)
+            m_b2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m_b2["hosts"][0]["matrix"]["proj-b"]["codex"]["status"], "passed_real")
+
+    def test_08_p1_2_v1_candidate_all_excluded_denied_explicit_codex_and_partial_actors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-2-") as td:
+            root = Path(td).resolve()
+            base = root / "v1"
+            rt = self._copy_runtime(base / "runtime")
+            p_cand = base / "ws" / "with-cand"
+            p_nocand = base / "ws" / "no-cand"
+            p_allexcl = base / "ws" / "all-excl"
+            for d in (p_cand, p_nocand, p_allexcl):
+                _init_git_repo(d)
+            (p_cand / "docs" / "candidates" / "chatgpt").mkdir(parents=True, exist_ok=True)
+            src_root = base / "sources"
+            for name in ("codex", "antigravity"):
+                (src_root / name).mkdir(parents=True, exist_ok=True)
+                os.chmod(src_root / name, 0o700)
+
+            proj_cfg = _write_json(base / "projects.json", {
+                "projects": [
+                    {"id": "with-cand", "name": "With Cand", "root": str(p_cand.resolve()), "exclude": [], "candidate_directory": "docs/candidates/chatgpt"},
+                    {"id": "no-cand", "name": "No Cand", "root": str(p_nocand.resolve()), "exclude": []},
+                    {"id": "all-excl", "name": "All Excluded", "root": str(p_allexcl.resolve()), "exclude": ["*"]},
+                ]
+            })
+            # Sole explicit Codex grant is ALSO in denied_threads -> effective authorization MUST be False!
+            tid = "01999999-aaaa-7bbb-8ccc-222222222222"
+            hist_cfg = _write_json(base / "history-access.json", {
+                "version": 2,
+                "codex_home": str((src_root / "codex").resolve()),
+                "state_db": "state_5.sqlite",
+                "inherit_projects": False,
+                "threads": [{"id": tid, "project_id": "with-cand"}],
+                "denied_threads": [tid],
+            })
+            # Multi-actor v1 Antigravity: actor1 has with-cand & no-cand; actor2 has ONLY with-cand
+            agent_cfg = _write_json(base / "agent-history.json", {
+                "version": 1,
+                "sources": {
+                    "antigravity": {
+                        "adapter": "antigravity",
+                        "root": str((src_root / "antigravity").resolve()),
+                        "enabled": True,
+                        "inherit_projects": True,
+                        "actors": {"a" * 64: ["with-cand", "no-cand"], "b" * 64: ["with-cand"]},
+                        "threads": {},
+                        "denied_threads": [],
+                    }
+                },
+            })
+            acc_cfg = self._make_access_config(base)
+            file_cfg, exp_cfg, chunk_cfg = self._make_file_configs(base, save_enabled=True, export_enabled=True, chunked_enabled=True)
+            argv = [
+                sys.executable, "-B", str(rt / "run_release.py"),
+                "--access-config", str(acc_cfg),
+                "--config", str(proj_cfg),
+                "--history-config", str(hist_cfg),
+                "--agent-history-config", str(agent_cfg),
+                "--history-policy-mode", "v1",
+                "--file-config", str(file_cfg),
+                "--file-export-config", str(exp_cfg),
+                "--chunked-export-config", str(chunk_cfg),
+            ]
+            snap = inspect_host({
+                "host_id": "v1-acc", "display_name": "V1 Accurate",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }, direct_argv=argv, skip_live_service_checks=True)
+            self.assertTrue(snap["health"]["ok"], snap["health"])
+            # Candidate markdown ONLY enabled for with-cand (not no-cand, not all-excl!)
+            self.assertEqual(snap["capabilities"]["candidate_markdown"]["authorized_project_ids"], ["with-cand"])
+            # All-excluded project excluded from file read, save, export, chunked export
+            for cid in ("project_files_read", "native_file_save", "original_file_export", "chunked_file_export"):
+                self.assertEqual(snap["capabilities"][cid]["authorized_project_ids"], ["no-cand", "with-cand"])
+                self.assertEqual(snap["capabilities"][cid]["excluded_all_files_project_ids"], ["all-excl"])
+            # Sole denied Codex thread -> NOT authorized!
+            self.assertFalse(snap["sources"]["codex"]["enabled"])
+            self.assertFalse(snap["project_sources"]["with-cand"]["codex"]["authorized"])
+            # Partial multi-actor Antigravity exposed clearly
+            self.assertTrue(snap["project_sources"]["with-cand"]["antigravity"]["actor_scope_uniform"])
+            self.assertFalse(snap["project_sources"]["no-cand"]["antigravity"]["actor_scope_uniform"])
+            self.assertEqual(snap["project_sources"]["no-cand"]["antigravity"]["grant_detail"], "v1_partial_actors:1/2")
+
+    def test_09_p1_3_scope_dependencies_revoked_tested_project_audience_save_addrs_and_v2_projection(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-3-") as td:
+            root = Path(td).resolve()
+            base = root / "v1"
+            rt, argv = self._build_v1_fixture(base)
+            state_dir = root / "state"
+            prof = {
+                "host_id": "h-scope", "display_name": "Scope Host",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out"),
+            }
+            snap1 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            now = datetime.now(timezone.utc)
+            rt_fp = snap1["runtime"]["content_fingerprint"]
+            sec_fp = snap1["policy"]["host_security_boundary_digest"]
+
+            # Certify native_file_save, original_file_export, chunked_file_export ONLY on proj-b + negative_security
+            for cid in ("native_file_save", "original_file_export", "chunked_file_export"):
+                write_acceptance_record(state_dir, {
+                    "host_id": "h-scope", "target_type": "capability", "capability_id": cid,
+                    "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                    "verified_item_scope_digest": snap1["capabilities"][cid]["capability_scope_digest"],
+                    "tested_projects": ["proj-b"],
+                    "sample_summary": "tested on proj-b", "report_path": "private/cap.md",
+                })
+            write_acceptance_record(state_dir, {
+                "host_id": "h-scope", "target_type": "negative_security", "check_id": "unauthorized_project_isolation",
+                "verdict": "passed_controlled", "evidence_tier": "real_chatgpt_controlled",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                "sample_summary": "neg ok", "report_path": "private/sec.md",
+            })
+
+            # A) Revoke proj-b from projects.json -> ALL 3 file capabilities + negative_security MUST become stale!
+            p_doc = json.loads((base / "projects.json").read_text(encoding="utf-8"))
+            p_doc["projects"] = [p for p in p_doc["projects"] if p["id"] == "proj-a"]
+            _write_json(base / "projects.json", p_doc)
+            snap2 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            m2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc, now_utc=now)
+            for cid in ("native_file_save", "original_file_export", "chunked_file_export"):
+                self.assertEqual(m2["hosts"][0]["capabilities"][cid]["acceptance_status"], "stale")
+            self.assertEqual(m2["hosts"][0]["negative_security"][0]["status"], "stale")
+
+            # B) Change ONLY AccessSettings.audience -> access_boundary_digest & host_security_boundary_digest MUST change!
+            acc = json.loads((base / "access.json").read_text(encoding="utf-8"))
+            acc["audience"] = "f" * 64
+            _write_json(base / "access.json", acc)
+            snap3 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            self.assertNotEqual(snap2["policy"]["access_boundary_digest"], snap3["policy"]["access_boundary_digest"])
+            self.assertNotEqual(snap2["policy"]["host_security_boundary_digest"], snap3["policy"]["host_security_boundary_digest"])
+
+            # C) Narrow native_file_save source allowed IP address (same host key!) -> capability_scope_digest MUST change!
+            fc = json.loads((base / "original-files.json").read_text(encoding="utf-8"))
+            fc["sources"] = {"files.example.com": ["93.184.216.34"]}
+            _write_json(base / "original-files.json", fc)
+            snap4 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            self.assertNotEqual(
+                snap3["capabilities"]["native_file_save"]["capability_scope_digest"],
+                snap4["capabilities"]["native_file_save"]["capability_scope_digest"],
+            )
+
+            # D) v2 legacy_history tool_evidence change -> Codex source_scope_digest MUST change!
+            base2 = root / "v2"
+            rt2, desc2, argv2 = self._build_v2_fixture(base2)
+            prof2 = {
+                "host_id": "h-v2-proj", "display_name": "V2 Proj Rule",
+                "runtime_dir": str(rt2), "python_bin": sys.executable,
+                "state_dir": str(root / "state2"), "output_dir": str(root / "out2"),
+            }
+            s_v2_a = inspect_host(prof2, direct_argv=argv2, skip_live_service_checks=True)
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(rt2)}
+            doc = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc2)],
+                cwd=str(rt2), env=env, text=True,
+            ))["document"]
+            doc["legacy_history"]["tool_evidence"] = [
+                {"id": "01999999-aaaa-7bbb-8ccc-333333333333", "allow_tool_results": True, "label": "rule1"}
+            ]
+            cand = _write_json(base2 / "c_te.json", doc)
+            prev = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+                 "--descriptor", str(desc2), "--document", str(cand)],
+                cwd=str(rt2), env=env, text=True,
+            ))
+            pp = _write_json(base2 / "p_te.json", prev)
+            subprocess.run(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate",
+                 "--descriptor", str(desc2), "--preview", str(pp), "--preview-sha256", prev["sha256"]],
+                cwd=str(rt2), env=env, check=True, capture_output=True, text=True,
+            )
+            s_v2_b = inspect_host(prof2, direct_argv=argv2, skip_live_service_checks=True)
+            self.assertNotEqual(
+                s_v2_a["sources"]["codex"]["source_scope_digest"],
+                s_v2_b["sources"]["codex"]["source_scope_digest"],
+            )
+
+    def test_10_p1_4_ledger_constraints_subsecond_ordering_and_same_timestamp_failure_wins(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-4-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            rt, _, argv = self._build_v2_fixture(root / "h1")
+            snap = inspect_host({
+                "host_id": "h-ord", "display_name": "Order Host",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out"),
+            }, direct_argv=argv, skip_live_service_checks=True)
+            rt_fp = snap["runtime"]["content_fingerprint"]
+            sec_fp = snap["policy"]["host_security_boundary_digest"]
+            scope_fp = snap["project_sources"]["proj-a"]["codex"]["item_scope_digest"]
+            cap_fp = snap["capabilities"]["project_files_read"]["capability_scope_digest"]
+
+            # 1) Empty tested_projects on capability passed_real MUST be rejected
+            with self.assertRaises(ValueError):
+                validate_acceptance_record({
+                    "host_id": "h-ord", "target_type": "capability", "capability_id": "project_files_read",
+                    "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": "2026-11-30T02:45:11.100Z",
+                    "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                    "verified_item_scope_digest": cap_fp, "tested_projects": [],
+                    "sample_summary": "ok", "report_path": "private/r.md",
+                })
+
+            # 2) verified_no_sample on mandatory negative_security MUST be rejected
+            with self.assertRaises(ValueError):
+                validate_acceptance_record({
+                    "host_id": "h-ord", "target_type": "negative_security", "check_id": "private_exclude_isolation",
+                    "verdict": "verified_no_sample", "evidence_tier": "native_audit",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": "2026-11-30T02:45:11.100Z",
+                    "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                    "sample_summary": "none", "report_path": "private/r.md",
+                })
+
+            # 3) Sub-second ordering: .100Z pass vs .900Z fail -> fail MUST win (even with higher hex id on pass!)
+            write_acceptance_record(state_dir, {
+                "record_id": "20261130T024511100000Z_ffffffff",
+                "host_id": "h-ord", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": "2026-11-30T02:45:11.100Z",
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                "verified_item_scope_digest": scope_fp, "sample_summary": "earlier pass", "report_path": "private/p.md",
+            })
+            write_acceptance_record(state_dir, {
+                "record_id": "20261130T024511900000Z_00000001",
+                "host_id": "h-ord", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "failed", "failure_reason": "incomplete_read_or_pagination",
+                "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": "2026-11-30T02:45:11.900Z",
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                "verified_item_scope_digest": scope_fp, "sample_summary": "later fail", "report_path": "private/f.md",
+            })
+            m1 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m1["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "failed")
+
+            # 4) Exact same microsecond tie-breaker: failed MUST beat passed_real regardless of record_id!
+            scope_b = snap["project_sources"]["proj-b"]["codex"]["item_scope_digest"]
+            write_acceptance_record(state_dir, {
+                "record_id": "20261130T024512500000Z_ffffffff",
+                "host_id": "h-ord", "target_type": "repo_agent", "project_id": "proj-b", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": "2026-11-30T02:45:12.500000Z",
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                "verified_item_scope_digest": scope_b, "sample_summary": "same-us pass", "report_path": "private/p.md",
+            })
+            write_acceptance_record(state_dir, {
+                "record_id": "20261130T024512500000Z_00000001",
+                "host_id": "h-ord", "target_type": "repo_agent", "project_id": "proj-b", "source_id": "codex",
+                "verdict": "failed", "failure_reason": "other",
+                "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": "2026-11-30T02:45:12.500000Z",
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_fp,
+                "verified_item_scope_digest": scope_b, "sample_summary": "same-us fail", "report_path": "private/f.md",
+            })
+            m2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m2["hosts"][0]["matrix"]["proj-b"]["codex"]["status"], "failed")
+
+    def test_11_p1_5_probe_only_parity_watermark_rollback_and_offline_js_live_stale(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-5-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            out_dir = root / "out"
+            rt, _, argv = self._build_v2_fixture(root / "h1")
+            prof = {
+                "host_id": "demo-a", "display_name": "Demo A",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            snap1 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            snap1_backup = (state_dir / "hosts" / "demo-a" / "snapshot.json").read_bytes()
+            now = datetime.now(timezone.utc)
+            write_acceptance_record(state_dir, {
+                "host_id": "demo-a", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": snap1["runtime"]["content_fingerprint"],
+                "verified_policy_digest": snap1["policy"]["host_security_boundary_digest"],
+                "verified_item_scope_digest": snap1["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+                "sample_summary": "ok", "report_path": "private/r.md",
+            })
+
+            # 1) Probe-only peer host (demo-b) MUST appear as snapshot_missing AND set all_hosts_match_stable=False!
+            _write_json(state_dir / "sync-probes" / "demo-b.json", {
+                "schema_version": 1, "host_id": "demo-b", "written_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            })
+            wm = out_dir / ".observed-watermarks.json"
+            m_probe = compute_dashboard_model(
+                load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm),
+                self.releases_doc, now_utc=now,
+            )
+            self.assertEqual(m_probe["summary"]["host_count"], 2)
+            self.assertFalse(m_probe["summary"]["all_hosts_match_stable"])
+            host_b = next(h for h in m_probe["hosts"] if h["host_id"] == "demo-b")
+            self.assertTrue(host_b["snapshot_missing"])
+
+            # 2) Conflict copy inside sync-probes/ MUST warn & degrade demo-a to stale!
+            (state_dir / "sync-probes" / "demo-a 2.json").write_text("{}", encoding="utf-8")
+            m_cprobe = compute_dashboard_model(
+                load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm),
+                self.releases_doc, now_utc=now,
+            )
+            host_a_cp = next(h for h in m_cprobe["hosts"] if h["host_id"] == "demo-a")
+            self.assertTrue(any(w["code"] == "icloud_conflict_copy" for w in host_a_cp["sync_warnings"]))
+            self.assertEqual(host_a_cp["matrix"]["proj-a"]["codex"]["status"], "stale")
+            (state_dir / "sync-probes" / "demo-a 2.json").unlink()
+
+            # 3) High-watermark rollback detection: advance to seq #2, then restore valid seq #1 -> MUST flag regression & stale!
+            snap2 = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            self.assertEqual(snap2["snapshot_seq"], 2)
+            load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm)
+            # Reappear valid seq #1
+            (state_dir / "hosts" / "demo-a" / "snapshot.json").write_bytes(snap1_backup)
+            m_rb = compute_dashboard_model(
+                load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm),
+                self.releases_doc, now_utc=now,
+            )
+            host_a_rb = next(h for h in m_rb["hosts"] if h["host_id"] == "demo-a")
+            self.assertTrue(any(w["code"] == "snapshot_sequence_regression" for w in host_a_rb["sync_warnings"]))
+            self.assertEqual(host_a_rb["matrix"]["proj-a"]["codex"]["status"], "stale")
+
+            # 4) Verify rendered offline HTML has live computeEffectiveModel & execute it in JSC if available
+            html = render_html(m_rb)
+            self.assertIn("computeEffectiveModel", html)
+            self.assertIn("visibilitychange", html)
+            self.assertIn("setInterval(renderAll", html)
+            jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+            if jsc.is_file():
+                # Build a fresh-at-render-time green model whose timestamps are 26h old at browser open!
+                old_t = (now - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                fresh_then = compute_dashboard_model(
+                    load_state_bundle(state_dir, materialize_icloud=False),
+                    self.releases_doc,
+                    now_utc=now,
+                )
+                # Force demo-a green at render time, then shift rendered_at & captured_at back 26h
+                fresh_then["rendered_at_utc"] = old_t
+                for hh in fresh_then["hosts"]:
+                    if hh["host_id"] == "demo-a":
+                        hh["captured_at_utc"] = old_t
+                        hh["snapshot_expired"] = False
+                        hh["sync_degraded"] = False
+                        hh["matrix"]["proj-a"]["codex"]["status"] = "passed_real"
+                        hh["counts"]["passed_real"] = 1
+                html_exp = render_html(fresh_then)
+                import re as _re
+                js_body = _re.findall(r"<script>(.*?)</script>", html_exp, _re.S)[0]
+                m_fn = _re.search(r"function computeEffectiveModel\(\) \{.*?\n  \}\n", js_body, _re.S)
+                self.assertIsNotNone(m_fn)
+                harness = (
+                    f"const RAW_MODEL = {json.dumps(fresh_then)};\n"
+                    "const POSITIVE_STATUSES = new Set(['passed_real','passed_controlled','verified_no_sample']);\n"
+                    "function hoursSince(s){ return Math.max(0,(Date.now()-Date.parse(s))/3600000); }\n"
+                    "function isAttention(s){ return s==='failed'||s==='stale'||s==='unverified'||s==='coverage_unconfirmed'; }\n"
+                    + m_fn.group(0)
+                    + "\nconst eff = computeEffectiveModel();\n"
+                    + "const ha = eff.hosts.find(h => h.host_id === 'demo-a');\n"
+                    + "print(JSON.stringify({status: ha.matrix['proj-a'].codex.status, green_count: ha.counts.passed_real, stale_count: ha.counts.stale, all_stable: eff.summary.all_hosts_match_stable, in_targets: eff.acceptance_targets.some(t => t.host_id==='demo-a' && t.project_id==='proj-a' && t.source_id==='codex')}));\n"
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".js") as jfh:
+                    jfh.write(harness)
+                    jfh.flush()
+                    out = json.loads(subprocess.check_output([str(jsc), jfh.name], text=True).strip())
+                self.assertEqual(out["status"], "stale")
+                self.assertEqual(out["green_count"], 0)
+                self.assertGreaterEqual(out["stale_count"], 1)
+                self.assertFalse(out["all_stable"])
+                self.assertTrue(out["in_targets"])
+
+    def test_12_p1_6_runtime_dir_entry_mismatch_blocks_probe_and_check_release(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-6-") as td:
+            root = Path(td).resolve()
+            # Build frozen 0.5.7 AND use 0.5.8 candidate_dir
+            src057 = REPO_ROOT / "versions" / "0.5.7"
+            spec057 = json.loads((src057 / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+            out057 = root / "built-057"
+            cmd = [
+                sys.executable, "-B", str(src057 / "tools" / "build_file_release.py"),
+                "--source", str(src057), "--output", str(out057), "--snapshot-id", spec057["snapshot_id"],
+            ]
+            for item in spec057["include"]:
+                cmd.extend(["--include", item])
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            rt057 = out057 / "candidate"
+
+            base = root / "h1"
+            rt058, _, argv058 = self._build_v2_fixture(base)
+            # Live process runs 0.5.7/run_release.py, while profile.runtime_dir wrongly points to 0.5.8!
+            argv_running_057 = [
+                str(rt057 / "run_release.py") if os.path.basename(tok) == "run_release.py" else tok
+                for tok in argv058
+            ]
+            snap_mismatch = inspect_host({
+                "host_id": "h-mis", "display_name": "Misbound Host",
+                "runtime_dir": str(rt058), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }, direct_argv=argv_running_057, skip_live_service_checks=True, write_snapshot=False)
+            self.assertFalse(snap_mismatch["health"]["ok"])
+            self.assertFalse(snap_mismatch["runtime"]["runtime_binding_verified"])
+            self.assertIn("runtime_dir_entry_mismatch", snap_mismatch["health"]["issues"])
+            self.assertIn("runtime_probe_skipped_unverified", snap_mismatch["health"]["issues"])
+            rel = check_host_release(self.releases_doc, snap_mismatch)
+            self.assertFalse(rel["up_to_date"])
+            self.assertEqual(rel["action_required"], "investigate_runtime_binding")
+
+    def test_13_p1_7_worktree_allowlist_output_guards_and_sanitized_errors(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ops-p1-7-") as td:
+            root = Path(td).resolve()
+            base = root / "h1"
+            rt, _, argv = self._build_v2_fixture(base)
+            # Add an external linked Git worktree for proj-b outside proj-b's root!
+            ext_wt = root / "external-linked-wt"
+            _git(base / "workspaces" / "proj-b", "worktree", "add", "-b", "ops-wt-test", str(ext_wt))
+
+            # 1) Placing state_dir inside external linked worktree MUST be refused!
+            with self.assertRaises(RuntimeError) as cm_wt:
+                inspect_host({
+                    "host_id": "h-wt", "display_name": "WT Host",
+                    "runtime_dir": str(rt), "python_bin": sys.executable,
+                    "state_dir": str(ext_wt / "nested-state"), "output_dir": str(root / "out"),
+                }, direct_argv=argv, skip_live_service_checks=True, write_snapshot=True)
+            self.assertIn("overlaps_authorized_worktree:proj-b", str(cm_wt.exception))
+
+            # 2) output_dir inside private/ops-view (excluded by "private") ALLOWED;
+            #    output_dir inside private/repo/ops-view (re-opened by "!private/repo") REFUSED!
+            safe_out = base / "workspaces" / "proj-a" / "private" / "ops-view"
+            reopened_out = base / "workspaces" / "proj-a" / "private" / "repo" / "ops-view"
+            snap_safe = inspect_host({
+                "host_id": "h-wt", "display_name": "WT Host",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(safe_out),
+            }, direct_argv=argv, skip_live_service_checks=True, write_snapshot=True)
+            self.assertTrue(snap_safe["boundary_check"]["output_dir_protected_from_mcp"])
+            self.assertTrue(snap_safe["health"]["ok"], snap_safe["health"])
+
+            snap_reopened = inspect_host({
+                "host_id": "h-wt", "display_name": "WT Host",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(reopened_out),
+            }, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertFalse(snap_reopened["boundary_check"]["output_dir_protected_from_mcp"])
+            self.assertIn("output_dir_unexcluded_overlap_in_worktree:proj-a", snap_reopened["health"]["issues"])
+
+            # 3) probe-sync --read-only MUST NOT create sync-probes directory!
+            ro_state = root / "ro-empty-state"
+            ro_state.mkdir()
+            rc_ro = ops_cli_main([
+                "probe-sync", "--state-dir", str(ro_state), "--host-id", "ro-host", "--read-only", "--no-materialize"
+            ])
+            self.assertEqual(rc_ro, 0)
+            self.assertFalse((ro_state / "sync-probes").exists())
+
+            # 4) Failed probe MUST NOT leak raw stderr into snapshot and MUST refuse publishing snapshot!
+            broken_argv = [str(rt / "run_release.py"), "--history-policy-mode", "v2", "--agent-history-config", str(root / "nonexistent-secret-path.json")]
+            snap_fail = inspect_host({
+                "host_id": "h-err", "display_name": "Err Host",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }, direct_argv=broken_argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertEqual(snap_fail["probe_error_code"], "runtime_policy_probe_failed")
+            self.assertNotIn("nonexistent-secret-path", json.dumps(snap_fail))
+            with self.assertRaises(RuntimeError):
+                inspect_host({
+                    "host_id": "h-err", "display_name": "Err Host",
+                    "runtime_dir": str(rt), "python_bin": sys.executable,
+                    "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+                }, direct_argv=broken_argv, skip_live_service_checks=True, write_snapshot=True)
 
 
 if __name__ == "__main__":

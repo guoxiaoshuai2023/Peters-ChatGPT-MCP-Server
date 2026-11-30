@@ -31,11 +31,11 @@
 覆盖 `project_files_read`、`candidate_markdown`、`native_file_save`、`original_file_export`、`chunked_file_export`（按各主机实际启用状态判断；未启用或只读检视态显示 ⬛ `not_authorized`）：
 
 - 允许在已开放项目中选取代表性项目完成真实 ChatGPT 行为验收（例如文件浏览/搜索/读取校验哈希、候选 Markdown 确认新建不覆盖、受控原件导出核对 SHA-256 等）；
-- **强制透明原则**：必须在 `tested_projects` 中明确写出本次实际测试过的项目 ID；看板会并列展示“现网开放项目范围”与“本次实际测试项目”，**绝不把单个受控项目的通过外推为全部项目均已逐一验收**。
+- **强制透明原则**：`passed_real` / `passed_controlled` 必须填写至少一个有效的 `tested_projects`（留空将被校验器直接拒绝）；看板并列展示“现网实际开放项目范围（已剔除 `exclude: ["*"]` 等全排除或未启用候选的项目）”与“本次实际测试项目”，一旦任一 `tested_projects` 被撤权，旧结论自动降级为 🟡 `stale`，**绝不把单个受控项目的通过外推为全部项目均已逐一验收**。
 
 ### 2.3 主机级反向安全基线（4 项必检）
 
-每台主机独立追踪以下 4 项，**绑定整机 `runtime_fingerprint + full_policy_digest`**（升级版本或任意权限/项目变动均自动转黄提醒复核）：
+每台主机独立追踪以下 4 项，**绑定整机 `runtime_fingerprint + host_security_boundary_digest`**（覆盖策略、Access `audience`/允许邮箱及全部文件能力边界；升级版本或任意安全边界变动均自动转黄提醒复核；必检安全项禁止使用 `verified_no_sample`）：
 
 1. `unauthorized_project_isolation`：未授权项目拒绝发现与读取；
 2. `private_exclude_isolation`：项目 `exclude` 目录及自托管策略存储目录严格不可见；
@@ -67,12 +67,16 @@
 - `sync-probes/<host_id>.json`：轻量双机连通性探针。
 - 生成产物 `dashboard.html` 与 `acceptance-targets.json` **仅生成在各机本地私有输出目录**，不回写 iCloud。
 
-### 独立验收方标准回写命令示例
+### 独立验收方标准回写命令示例（强制绑定开始取证时的目标清单或冻结快照）
+
+- 推荐做法：开始验收前先保存当次的 `acceptance-targets.json`（或快照副本），回写时传入 `--target-file <frozen-targets.json>`（或 `--snapshot-file` / `--expect-scope-digest`），确保从开始取证到回写始终引用同一份主机、目标、运行包与作用域；即使中途权限变化，也能保留原状态历史并拒绝把旧证据错绑到新作用域。
+- 使用 `--from-snapshot` 时，若 `--verified-at` 早于当前快照的 `captured_at_utc`，工具会直接拒绝写入；时间戳保留微秒精度，且同微秒并发冲突时按保守优先级由 `failed` 胜出。
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B ops/mcp_ops.py record \
   --profile private/host-profile.local.json \
   --host-id <target-host-id> \
+  --target-file <start-of-run-acceptance-targets.json> \
   --target-type repo_agent \
   --project-id <project-id> \
   --source-id <codex|antigravity|codeg|deepseek> \
@@ -80,7 +84,6 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B ops/mcp_ops.py record \
   --evidence-tier real_chatgpt_business \
   --verifier-role independent \
   --verified-by codex \
-  --from-snapshot \
   --sample-summary "6 页 / 183 条公开消息，末轮与原生一致" \
   --report-path "private/l5-independent-v058/REPORT.md" \
   --evidence-ref "EVIDENCE-SHA256SUMS" \

@@ -119,7 +119,7 @@ jobs:
           violations = []
           for rel in tracked:
               if rules[0][1].search(rel):
-                  violations.append((rel, "pycache", rel))
+                  violations.append((rel, "pycache"))
                   continue
               path = Path(rel)
               if not path.is_file():
@@ -135,10 +135,10 @@ jobs:
                           continue
                       if rel.endswith("test_file_release.py") and name == "private_key":
                           continue
-                      violations.append((rel, name, val[:60]))
+                      violations.append((rel, name))
           if violations:
-              for v in violations[:20]:
-                  print("VIOLATION:", v)
+              for rel, name in violations[:20]:
+                  print(f"VIOLATION: path={rel} rule={name}")
               raise SystemExit(1)
           print(f"PRIVACY_HYGIENE_SCAN: OK ({len(tracked)} tracked files, 0 violations)")
           PY

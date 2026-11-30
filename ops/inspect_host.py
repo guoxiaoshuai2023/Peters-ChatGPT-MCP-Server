@@ -1,18 +1,26 @@
-"""Fast, read-only unified v1/v2 live host inspector.
+"""Fast, read-only unified v1/v2 live host inspector with strict binding & boundary guards.
 
 Design invariants:
-- Reads live runtime state from the actual LaunchAgent plist, live launchctl/ps process,
-  runtime/manifest.json, and the host's own runtime/ code in an isolated `-B` subprocess.
-- Never modifies runtime/, active policies, or serving-v2/scratch.
-- Default mode is lightweight (~1s) and performs NO full history-database scan.
-- Optional --probe-coverage runs strictly informational MCP coverage counts in an isolated
-  0700 temp scratch directory and NEVER claims 0 MCP hits means no native sample exists.
-- Refuses to write snapshots into any state_dir that overlaps an authorized project root.
+- Cross-verifies live LaunchAgent plist, live process argv, live process cwd (`lsof`),
+  entry script directory, and runtime/manifest.json byte-for-byte BEFORE importing any
+  code from runtime_dir.
+- Follows native v1 and v2 permission semantics exactly:
+  - v1 candidate_markdown is enabled ONLY when candidate_directory is explicitly set and
+    not excluded by catalog.path_excluded; v2 defaults to docs/candidates/chatgpt.
+  - Blanket exclude (e.g. `exclude: ["*"]`) marks `files_all_excluded=True` and separates
+    registered projects from file-accessible projects.
+  - v1 Codex & Agent explicit grants subtract `denied_threads` before authorization check
+    and expose per-actor partial grant metadata cleanly.
+- Covers all effective scope dependencies (project scopes, allowed file source addresses,
+  Access audience/emails, v2 legacy_history projection rules, v2 exceptions values, and
+  host_security_boundary_digest) while staying invariant under normal git commits / chats.
+- Enforces write-boundary non-overlap against ALL discovered valid worktrees and real
+  catalog.path_excluded rules, refusing to write snapshots or local outputs to exposed
+  paths and keeping raw diagnostic errors strictly local (never pushed to shared iCloud).
 """
 
 from __future__ import annotations
 
-import argparse
 import http.client
 import json
 import os
@@ -20,15 +28,14 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
-import sys
 from typing import Any
 
 from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
 from .common import (
+    atomic_write_bytes,
     atomic_write_json,
-    paths_overlap,
+    check_target_boundary,
     read_json_strict,
-    sha256_canonical,
     utc_iso,
     validate_host_id,
     verify_runtime_payload,
@@ -37,23 +44,20 @@ from .common import (
 
 CANONICAL_SOURCES = ("codex", "antigravity", "codeg", "deepseek")
 
-# Executed in an isolated `-B` subprocess importing the host's actual runtime/.
+# Executed in an isolated `-B` subprocess ONLY AFTER runtime payload & binding are verified.
 _RUNTIME_PROBE_SCRIPT = r"""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import secrets
 import sys
-import tempfile
 
 def canonical_sha(obj):
     raw = json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 def extract_server_args(argv):
-    # Locate run_release.py or cloudflare/peters_mcp invocation and slice arguments after it.
     idx = 0
     for i, tok in enumerate(argv):
         base = os.path.basename(tok)
@@ -61,7 +65,6 @@ def extract_server_args(argv):
             idx = i + 1
             break
     else:
-        # Allow passing server flags directly (e.g. unit tests)
         idx = 0
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--access-config", type=Path)
@@ -84,9 +87,7 @@ def main():
     sys.path.insert(0, str(runtime_dir))
 
     ns, unknown = extract_server_args(server_argv)
-    warnings = []
-    if unknown:
-        warnings.append(f"unrecognized_server_args:{','.join(unknown[:6])}")
+    unrecognized_count = len(unknown)
 
     try:
         from peters_mcp._file_release_mode import INSPECTION_ONLY as BUNDLE_INSPECTION_ONLY
@@ -94,7 +95,7 @@ def main():
         BUNDLE_INSPECTION_ONLY = False
     effective_inspection_only = bool(ns.file_inspection_only or BUNDLE_INSPECTION_ONLY)
 
-    # Access settings boundary digest (strictly non-secret; avoids importing ASGI deps)
+    # Access settings boundary digest (strictly non-secret; covers audience, team_domain, hostname, emails)
     access_boundary = {"configured": False, "digest": None}
     if ns.access_config:
         acc_data = json.loads(Path(ns.access_config).read_text(encoding="utf-8"))
@@ -106,19 +107,20 @@ def main():
             "digest": canonical_sha({
                 "public_hostname": acc_data["public_hostname"],
                 "team_domain": acc_data["team_domain"],
+                "audience_sha256": canonical_sha(acc_data["audience"]),
                 "allowed_emails_count": len(emails),
                 "allowed_emails_sha256": canonical_sha(emails),
             }),
         }
 
     from peters_mcp.agent_history_policy import AgentPolicy
-    from peters_mcp.catalog import Catalog
-    from peters_mcp.history import HistoryAccess
+    from peters_mcp.catalog import Catalog, path_excluded
 
     mode = ns.history_policy_mode
     lint_findings = []
-    policy_doc = None
-    full_policy_digest = None
+    raw_policy_digest = None
+    v2_pointer_sha256 = None
+    v2_generation_content_sha256 = None
     sources_out = {}
     project_sources_out = {}
 
@@ -126,16 +128,19 @@ def main():
         if not ns.agent_history_config:
             raise ValueError("v2 mode missing --agent-history-config")
         agent_policy = AgentPolicy(ns.agent_history_config, mode="v2")
-        policy_doc, full_policy_digest = agent_policy.snapshot()
+        policy_doc, v2_pointer_sha256 = agent_policy.snapshot()
+        v2_generation_content_sha256 = canonical_sha(policy_doc)
+        raw_policy_digest = v2_pointer_sha256
         try:
             from peters_mcp.agent_history_admin import lint_policy
             lint_findings = lint_policy(policy_doc)
         except Exception as exc:
-            lint_findings = [{"code": "lint_error", "message": str(exc)}]
+            lint_findings = [{"code": "lint_error", "message": type(exc).__name__}]
         catalog = Catalog.from_policy(agent_policy)
         catalog.set_agent_history_policy(agent_policy)
         raw_projects_by_id = {p["id"]: p for p in policy_doc["projects"]}
         raw_sources = policy_doc["sources"]
+        legacy_history_doc = policy_doc.get("legacy_history")
 
         for sid in ("codex", "antigravity", "codeg", "deepseek"):
             s = raw_sources.get(sid)
@@ -154,6 +159,23 @@ def main():
             denied = sorted(s.get("denied_threads") or [])
             aliases = s.get("path_aliases") or []
             exceptions = s.get("exceptions") or {}
+            scope_payload = {
+                "mode": "v2",
+                "source_id": sid,
+                "adapter": s.get("adapter"),
+                "enabled": enabled,
+                "format": s.get("format"),
+                "instance_id": s.get("instance_id"),
+                "root_identity": s.get("root_identity"),
+                "links": s.get("links") or {},
+                "denied_sha256": canonical_sha(denied),
+                "aliases_sha256": canonical_sha(aliases),
+                # Hash FULL exception mappings (project_id & proofs, not only keys!)
+                "exceptions_sha256": canonical_sha(exceptions),
+            }
+            if sid == "codex":
+                # Include legacy_history public projection rules (tool_evidence / allow_tool_results / mcp_tools)
+                scope_payload["legacy_history_sha256"] = canonical_sha(legacy_history_doc)
             sources_out[sid] = {
                 "enabled": enabled,
                 "adapter": s.get("adapter"),
@@ -161,19 +183,7 @@ def main():
                 "explicit_thread_count": len(exceptions),
                 "denied_count": len(denied),
                 "path_alias_count": len(aliases),
-                "source_scope_digest": canonical_sha({
-                    "mode": "v2",
-                    "source_id": sid,
-                    "adapter": s.get("adapter"),
-                    "enabled": enabled,
-                    "format": s.get("format"),
-                    "instance_id": s.get("instance_id"),
-                    "root_identity": s.get("root_identity"),
-                    "links": s.get("links") or {},
-                    "denied_sha256": canonical_sha(denied),
-                    "aliases_sha256": canonical_sha(aliases),
-                    "exceptions_sha256": canonical_sha(sorted(exceptions.keys())),
-                }),
+                "source_scope_digest": canonical_sha(scope_payload),
             }
     else:
         if not ns.config:
@@ -181,7 +191,6 @@ def main():
         catalog = Catalog.from_config(ns.config)
         raw_projects_doc = json.loads(Path(ns.config).read_text(encoding="utf-8"))
         raw_projects_by_id = {p["id"]: p for p in raw_projects_doc.get("projects", [])}
-        # Codex v1 history config
         default_hist = runtime_dir / "history-access.json"
         hist_path = ns.history_config
         if hist_path is None and (default_hist.exists() or default_hist.is_symlink()):
@@ -189,7 +198,6 @@ def main():
         codex_raw = None
         if hist_path is not None:
             codex_raw = json.loads(Path(hist_path).read_text(encoding="utf-8"))
-        # Agent v1 policy (antigravity/codeg/deepseek)
         agent_v1_sources = {}
         agent_v1_digest = None
         agent_policy = AgentPolicy(ns.agent_history_config, mode="v1")
@@ -198,7 +206,7 @@ def main():
             agent_v1_sources = loaded_sources
             catalog.set_agent_history_policy(agent_policy)
 
-        # Codex source summary (v1)
+        # Codex source summary (v1): subtract denied_threads BEFORE counting effective explicit grants!
         if codex_raw is None:
             sources_out["codex"] = {
                 "enabled": False,
@@ -214,27 +222,31 @@ def main():
             codex_unscoped_threads = 0
         else:
             codex_inherit = bool(codex_raw.get("inherit_projects", False))
-            codex_threads = codex_raw.get("threads") or []
             codex_denied = sorted(codex_raw.get("denied_threads") or [])
+            codex_denied_set = set(codex_denied)
+            raw_codex_threads = codex_raw.get("threads") or []
+            effective_codex_threads = [
+                item for item in raw_codex_threads
+                if isinstance(item, dict) and item.get("id") not in codex_denied_set
+            ]
             codex_explicit_by_proj = {}
             codex_unscoped_threads = 0
-            for item in codex_threads:
-                if isinstance(item, dict):
-                    pid = item.get("project_id")
-                    if pid:
-                        codex_explicit_by_proj[pid] = codex_explicit_by_proj.get(pid, 0) + 1
-                    else:
-                        codex_unscoped_threads += 1
-            codex_enabled = bool(codex_inherit or codex_threads)
+            for item in effective_codex_threads:
+                pid = item.get("project_id")
+                if pid:
+                    codex_explicit_by_proj[pid] = codex_explicit_by_proj.get(pid, 0) + 1
+                else:
+                    codex_unscoped_threads += 1
+            codex_enabled = bool(codex_inherit or effective_codex_threads)
             grant_mode = (
                 "v1_inherit_projects" if codex_inherit
-                else ("v1_explicit_threads_only" if codex_threads else "disabled")
+                else ("v1_explicit_threads_only" if effective_codex_threads else "disabled")
             )
             sources_out["codex"] = {
                 "enabled": codex_enabled,
                 "adapter": "codex",
                 "grant_mode": grant_mode,
-                "explicit_thread_count": len(codex_threads),
+                "explicit_thread_count": len(effective_codex_threads),
                 "denied_count": len(codex_denied),
                 "path_alias_count": 0,
                 "source_scope_digest": canonical_sha({
@@ -244,12 +256,13 @@ def main():
                     "inherit_projects": codex_inherit,
                     "codex_home_sha256": canonical_sha(str(codex_raw.get("codex_home") or "")),
                     "state_db": codex_raw.get("state_db"),
-                    "threads_sha256": canonical_sha(codex_threads),
+                    "threads_sha256": canonical_sha(raw_codex_threads),
+                    "effective_threads_sha256": canonical_sha(effective_codex_threads),
                     "denied_sha256": canonical_sha(codex_denied),
                 }),
             }
 
-        # Other 3 sources (v1)
+        # Other 3 sources (v1): subtract denied threads + track per-actor uniformity without exposing actor IDs
         for sid in ("antigravity", "codeg", "deepseek"):
             sp = agent_v1_sources.get(sid)
             if sp is None:
@@ -260,28 +273,40 @@ def main():
                     "explicit_thread_count": 0,
                     "denied_count": 0,
                     "path_alias_count": 0,
+                    "actor_count": 0,
                     "source_scope_digest": canonical_sha({"mode": "v1", "source_id": sid, "enabled": False}),
                 }
                 continue
-            actor_projects = sorted({p for ps in sp.actors.values() for p in ps})
-            # Hash actor keys without exposing principal digests
+            actor_count = len(sp.actors)
+            actor_projects_counts = {}
+            for ps in sp.actors.values():
+                for p in ps:
+                    actor_projects_counts[p] = actor_projects_counts.get(p, 0) + 1
+            actor_projects = sorted(actor_projects_counts.keys())
+            effective_threads = {tid: pid for tid, pid in sp.threads.items() if tid not in sp.denied}
+            explicit_by_proj = {}
+            for pid in effective_threads.values():
+                explicit_by_proj[pid] = explicit_by_proj.get(pid, 0) + 1
             actors_summary = sorted((canonical_sha(actor), sorted(ps)) for actor, ps in sp.actors.items())
+            has_any_grant = bool(
+                sp.enabled
+                and actor_projects
+                and (sp.inherit or any(explicit_by_proj.get(pid, 0) > 0 for pid in actor_projects))
+            )
             grant_mode = (
-                "disabled" if not sp.enabled
+                "disabled" if not has_any_grant
                 else ("v1_inherit_projects" if sp.inherit else "v1_explicit_threads_only")
             )
             sources_out[sid] = {
-                "enabled": bool(sp.enabled and bool(actor_projects)),
+                "enabled": has_any_grant,
                 "adapter": sp.adapter,
-                "grant_mode": grant_mode if (sp.enabled and bool(actor_projects)) else "disabled",
-                "explicit_thread_count": len(sp.threads),
+                "grant_mode": grant_mode,
+                "explicit_thread_count": len(effective_threads),
                 "denied_count": len(sp.denied),
                 "path_alias_count": 0,
-                "v1_actor_projects": actor_projects,
-                "v1_explicit_by_project": {
-                    pid: sum(1 for v in sp.threads.values() if v == pid)
-                    for pid in sorted(set(sp.threads.values()))
-                },
+                "actor_count": actor_count,
+                "v1_actor_projects_counts": actor_projects_counts,
+                "v1_explicit_by_project": explicit_by_proj,
                 "source_scope_digest": canonical_sha({
                     "mode": "v1",
                     "source_id": sid,
@@ -293,11 +318,12 @@ def main():
                     "links": sp.links,
                     "actors_sha256": canonical_sha(actors_summary),
                     "threads_sha256": canonical_sha(sorted(sp.threads.items())),
+                    "effective_threads_sha256": canonical_sha(sorted(effective_threads.items())),
                     "denied_sha256": canonical_sha(sorted(sp.denied)),
                 }),
             }
 
-        full_policy_digest = canonical_sha({
+        raw_policy_digest = canonical_sha({
             "mode": "v1",
             "projects_sha256": canonical_sha(raw_projects_doc),
             "codex_sha256": canonical_sha(codex_raw) if codex_raw is not None else None,
@@ -308,15 +334,49 @@ def main():
     discovered = catalog.repositories.discover_all()
     projects_out = []
     project_scope_digests = {}
+    worktree_scopes = []
+
     for pid in sorted(catalog.projects):
         proj = catalog.projects[pid]
-        raw_p = raw_projects_by_id.get(pid, {})
         info = discovered.get(pid, {})
         wt_list = info.get("worktrees") or []
         valid_wts = [w for w in wt_list if w.get("state") == "valid"]
         invalid_wts = [w for w in wt_list if w.get("state") != "valid"]
         auth_kind = "repository" if proj.repository_id is not None else "directory"
-        cand_dir = proj.candidate_directory or "docs/candidates/chatgpt"
+
+        # Match candidates.py lines 53-68 EXACTLY:
+        # v2 defaults None -> docs/candidates/chatgpt; v1 requires explicit candidate_directory!
+        if mode == "v2":
+            eff_cand_dir = proj.candidate_directory or "docs/candidates/chatgpt"
+        else:
+            eff_cand_dir = proj.candidate_directory
+        if eff_cand_dir is not None:
+            cand_parts = tuple(p for p in eff_cand_dir.strip("/").split("/") if p)
+            cand_excluded = bool(
+                not cand_parts
+                or path_excluded(cand_parts, proj.exclude)
+                or path_excluded((*cand_parts, "_ops_probe.md"), proj.exclude)
+            )
+            candidate_enabled = not cand_excluded
+        else:
+            candidate_enabled = False
+
+        # Detect blanket all-files exclude (e.g. exclude: ["*"] with no !allowlist exceptions)
+        has_allow_rule = any(p.startswith("!") for p in proj.exclude)
+        files_all_excluded = bool(
+            not has_allow_rule
+            and path_excluded(("_ops_probe_a.txt",), proj.exclude)
+            and path_excluded(("_ops_dir_a", "_ops_probe_b.txt"), proj.exclude)
+        )
+
+        # Collect ALL valid worktree roots + project root for boundary protection checks
+        wt_roots = sorted({str(proj.root.resolve()), *(str(Path(w["root"]).resolve()) for w in valid_wts if w.get("root"))})
+        worktree_scopes.append({
+            "project_id": proj.id,
+            "exclude": list(proj.exclude),
+            "roots": wt_roots,
+        })
+
         scope_payload = {
             "id": proj.id,
             "root": str(proj.root),
@@ -325,7 +385,9 @@ def main():
             "directory_identity": proj.directory_identity,
             "exclude": list(proj.exclude),
             "allow_hidden": list(proj.allow_hidden),
-            "candidate_directory": cand_dir,
+            "candidate_directory": eff_cand_dir,
+            "candidate_enabled": candidate_enabled,
+            "files_all_excluded": files_all_excluded,
             "mode": mode,
         }
         p_digest = canonical_sha(scope_payload)
@@ -337,48 +399,54 @@ def main():
             "auth_kind": auth_kind,
             "exclude": list(proj.exclude),
             "allow_hidden": list(proj.allow_hidden),
-            "candidate_directory": cand_dir,
+            "candidate_directory": eff_cand_dir,
+            "candidate_enabled": candidate_enabled,
+            "files_all_excluded": files_all_excluded,
             "worktree_count": len(wt_list),
             "valid_worktree_count": len(valid_wts),
             "invalid_worktree_states": sorted({w.get("state") for w in invalid_wts if w.get("state")}),
             "project_scope_digest": p_digest,
         })
 
-    # File capabilities (read-only)
+    # File capabilities (read-only; strictly honor files_all_excluded & candidate_enabled!)
     all_pids = [p["id"] for p in projects_out]
+    file_accessible_pids = [p["id"] for p in projects_out if not p["files_all_excluded"]]
+    excluded_all_files_pids = [p["id"] for p in projects_out if p["files_all_excluded"]]
+    candidate_enabled_pids = [p["id"] for p in projects_out if p["candidate_enabled"]]
+
     file_save_cfg = None
-    file_save_error = None
+    file_save_error_code = None
     if ns.file_config:
         try:
             from peters_mcp.file_config import read_file_config
             file_save_cfg = read_file_config(ns.file_config)
         except Exception as exc:
-            file_save_error = str(exc)
+            file_save_error_code = getattr(exc, "code", None) or type(exc).__name__
 
     export_cfg = None
-    export_error = None
+    export_error_code = None
     if ns.file_export_config:
         try:
             from peters_mcp.file_export import read_export_config
             export_cfg = read_export_config(ns.file_export_config)
         except Exception as exc:
-            export_error = str(exc)
+            export_error_code = getattr(exc, "code", None) or type(exc).__name__
 
     chunked_cfg = None
-    chunked_error = None
+    chunked_error_code = None
     if ns.chunked_export_config:
         try:
             from peters_mcp.chunked_export_config import read_chunked_export_config
             chunked_cfg = read_chunked_export_config(ns.chunked_export_config)
         except Exception as exc:
-            chunked_error = str(exc)
+            chunked_error_code = getattr(exc, "code", None) or type(exc).__name__
 
-    native_save_enabled = bool(file_save_cfg and file_save_cfg.enabled and not effective_inspection_only)
+    native_save_enabled = bool(file_save_cfg and file_save_cfg.enabled and not effective_inspection_only and file_accessible_pids)
     native_save_mode = (
         "enabled" if native_save_enabled
         else ("inspection_only" if (effective_inspection_only and ns.file_config) else "disabled")
     )
-    orig_export_enabled = bool(export_cfg and export_cfg.enabled and not effective_inspection_only)
+    orig_export_enabled = bool(export_cfg and export_cfg.enabled and not effective_inspection_only and file_accessible_pids)
     orig_export_mode = (
         "enabled" if orig_export_enabled
         else ("inspection_only" if (effective_inspection_only and ns.file_export_config) else "disabled")
@@ -396,41 +464,59 @@ def main():
         "private_protection_configured": bool(ns.file_config),
     })
 
+    # Normalized full file-save source map (hosts AND allowed address lists, never just keys!)
+    normalized_save_sources = (
+        {host: (list(addrs) if addrs is not None else None) for host, addrs in sorted(file_save_cfg.sources_map.items())}
+        if file_save_cfg else {}
+    )
+
     enabled_sources = [sid for sid in ("codex", "antigravity", "codeg", "deepseek") if sources_out[sid]["enabled"]]
+    file_proj_digests = {pid: project_scope_digests[pid] for pid in file_accessible_pids}
+    cand_proj_digests = {pid: project_scope_digests[pid] for pid in candidate_enabled_pids}
+
     capabilities_out = {
         "project_files_read": {
-            "enabled": bool(all_pids),
-            "mode": "enabled" if all_pids else "disabled",
-            "authorized_project_ids": all_pids,
-            "detail": f"UTF-8 文本读取/搜索与 Worktree 发现，开放 {len(all_pids)} 个项目",
+            "enabled": bool(file_accessible_pids),
+            "mode": "enabled" if file_accessible_pids else "disabled",
+            "registered_project_ids": all_pids,
+            "authorized_project_ids": file_accessible_pids,
+            "excluded_all_files_project_ids": excluded_all_files_pids,
+            "detail": (
+                f"UTF-8 文本读取/搜索与 Worktree 发现，文件可访问 {len(file_accessible_pids)}/{len(all_pids)} 个项目"
+                + (f"（全路径排除：{', '.join(excluded_all_files_pids)}）" if excluded_all_files_pids else "")
+            ),
             "capability_scope_digest": canonical_sha({
                 "cap": "project_files_read",
-                "projects": {pid: project_scope_digests[pid] for pid in all_pids},
+                "projects": file_proj_digests,
+                "excluded_all": excluded_all_files_pids,
                 "shared": shared_security_digest,
             }),
         },
         "candidate_markdown": {
-            "enabled": bool(all_pids),
-            "mode": "enabled" if all_pids else "disabled",
-            "authorized_project_ids": all_pids,
-            "candidate_directories": {p["id"]: p["candidate_directory"] for p in projects_out},
-            "detail": f"新建候选 Markdown（需客户端写确认、不覆盖），开放 {len(all_pids)} 个项目",
+            "enabled": bool(candidate_enabled_pids),
+            "mode": "enabled" if candidate_enabled_pids else "disabled",
+            "registered_project_ids": all_pids,
+            "authorized_project_ids": candidate_enabled_pids,
+            "candidate_directories": {p["id"]: p["candidate_directory"] for p in projects_out if p["candidate_enabled"]},
+            "detail": f"新建候选 Markdown（需客户端写确认、不覆盖），实际启用 {len(candidate_enabled_pids)}/{len(all_pids)} 个项目",
             "capability_scope_digest": canonical_sha({
                 "cap": "candidate_markdown",
-                "dirs": {p["id"]: p["candidate_directory"] for p in projects_out},
-                "projects": {pid: project_scope_digests[pid] for pid in all_pids},
+                "dirs": {p["id"]: p["candidate_directory"] for p in projects_out if p["candidate_enabled"]},
+                "projects": cand_proj_digests,
                 "shared": shared_security_digest,
             }),
         },
         "agent_history": {
             "enabled": bool(enabled_sources and all_pids),
             "mode": mode if enabled_sources else "disabled",
+            "registered_project_ids": all_pids,
             "authorized_project_ids": all_pids if enabled_sources else [],
             "enabled_sources": enabled_sources,
             "detail": f"{mode} 模式，已启用 {len(enabled_sources)} 个来源: {', '.join(enabled_sources) or '无'}",
             "capability_scope_digest": canonical_sha({
                 "cap": "agent_history",
                 "mode": mode,
+                "projects": {pid: project_scope_digests[pid] for pid in all_pids},
                 "sources": {sid: sources_out[sid]["source_scope_digest"] for sid in ("codex", "antigravity", "codeg", "deepseek")},
                 "shared": shared_security_digest,
             }),
@@ -438,12 +524,14 @@ def main():
         "native_file_save": {
             "enabled": native_save_enabled,
             "mode": native_save_mode,
-            "authorized_project_ids": all_pids if native_save_enabled else [],
-            "allowed_source_hosts_count": len(file_save_cfg.sources_map) if file_save_cfg else 0,
+            "registered_project_ids": all_pids,
+            "authorized_project_ids": file_accessible_pids if native_save_enabled else [],
+            "excluded_all_files_project_ids": excluded_all_files_pids if native_save_enabled else [],
+            "allowed_source_hosts_count": len(normalized_save_sources),
             "special_exceptions_count": len(file_save_cfg.special_exceptions) if file_save_cfg else 0,
-            "config_error": file_save_error,
+            "config_error_code": file_save_error_code,
             "detail": (
-                f"已启用原生文件保存（开放 {len(all_pids)} 个项目，{len(file_save_cfg.sources_map)} 个受信任来源域名）"
+                f"已启用原生文件保存（文件可访问 {len(file_accessible_pids)}/{len(all_pids)} 个项目，{len(normalized_save_sources)} 个来源域名）"
                 if native_save_enabled else (
                     "只读检视态（--file-inspection-only 或 enabled=false，禁止新写入）"
                     if native_save_mode == "inspection_only" else "未启用"
@@ -453,57 +541,89 @@ def main():
                 "cap": "native_file_save",
                 "enabled": native_save_enabled,
                 "mode": native_save_mode,
-                "sources_hosts": sorted(file_save_cfg.sources_map.keys()) if file_save_cfg else [],
+                "projects": file_proj_digests if native_save_enabled else {},
+                "excluded_all": excluded_all_files_pids if native_save_enabled else [],
+                "sources_map_sha256": canonical_sha(normalized_save_sources),
                 "exceptions": list(file_save_cfg.special_exceptions) if file_save_cfg else [],
+                "min_free_bytes": file_save_cfg.min_free_bytes if file_save_cfg else 0,
+                "max_workers": file_save_cfg.max_workers if file_save_cfg else 0,
+                "control_sha256": canonical_sha(str(file_save_cfg.control_directory)) if file_save_cfg else None,
+                "spools_sha256": canonical_sha([str(r) for r in file_save_cfg.spool_roots]) if file_save_cfg else None,
                 "shared": shared_security_digest,
             }),
         },
         "original_file_export": {
             "enabled": orig_export_enabled,
             "mode": orig_export_mode,
-            "authorized_project_ids": all_pids if orig_export_enabled else [],
+            "registered_project_ids": all_pids,
+            "authorized_project_ids": file_accessible_pids if orig_export_enabled else [],
+            "excluded_all_files_project_ids": excluded_all_files_pids if orig_export_enabled else [],
             "max_file_bytes": export_cfg.max_file_bytes if export_cfg else 0,
-            "config_error": export_error,
+            "config_error_code": export_error_code,
             "detail": (
-                f"已启用单次原件导出（上限 {export_cfg.max_file_bytes:,} 字节，开放 {len(all_pids)} 个项目）"
+                f"已启用单次原件导出（上限 {export_cfg.max_file_bytes:,} 字节，文件可访问 {len(file_accessible_pids)}/{len(all_pids)} 个项目）"
                 if orig_export_enabled else "未启用"
             ),
             "capability_scope_digest": canonical_sha({
                 "cap": "original_file_export",
                 "enabled": orig_export_enabled,
                 "mode": orig_export_mode,
+                "projects": file_proj_digests if orig_export_enabled else {},
+                "excluded_all": excluded_all_files_pids if orig_export_enabled else [],
                 "max_file_bytes": export_cfg.max_file_bytes if export_cfg else 0,
+                "min_free_bytes": export_cfg.min_free_bytes if export_cfg else 0,
                 "profile_id": export_cfg.profile_id if export_cfg else None,
+                "spool_sha256": canonical_sha(str(export_cfg.spool_root)) if export_cfg else None,
                 "shared": shared_security_digest,
             }),
         },
         "chunked_file_export": {
             "enabled": chunked_enabled,
             "mode": chunked_mode,
-            "authorized_project_ids": all_pids if chunked_enabled else [],
+            "registered_project_ids": all_pids,
+            "authorized_project_ids": file_accessible_pids if chunked_enabled else [],
+            "excluded_all_files_project_ids": excluded_all_files_pids if chunked_enabled else [],
             "max_file_bytes": chunked_cfg.max_file_bytes if chunked_cfg else 0,
             "protocol_version": chunked_cfg.protocol_version if chunked_cfg else None,
-            "config_error": chunked_error,
+            "config_error_code": chunked_error_code,
             "detail": (
-                f"已启用分片原件导出 {chunked_cfg.protocol_version}（上限 {chunked_cfg.max_file_bytes:,} 字节）"
+                f"已启用分片原件导出 {chunked_cfg.protocol_version}（上限 {chunked_cfg.max_file_bytes:,} 字节，文件可访问 {len(file_accessible_pids)}/{len(all_pids)} 个项目）"
                 if chunked_enabled else "未启用"
             ),
             "capability_scope_digest": canonical_sha({
                 "cap": "chunked_file_export",
                 "enabled": chunked_enabled,
                 "mode": chunked_mode,
+                "projects": file_proj_digests if chunked_enabled else {},
+                "excluded_all": excluded_all_files_pids if chunked_enabled else [],
                 "max_file_bytes": chunked_cfg.max_file_bytes if chunked_cfg else 0,
+                "min_free_bytes": chunked_cfg.min_free_bytes if chunked_cfg else 0,
                 "protocol_version": chunked_cfg.protocol_version if chunked_cfg else None,
+                "orig_export_digest": canonical_sha(export_cfg.max_file_bytes if export_cfg else 0),
                 "shared": shared_security_digest,
             }),
         },
     }
+
+    # Comprehensive host security boundary digest (bound by negative_security checks!)
+    host_security_boundary_digest = canonical_sha({
+        "mode": mode,
+        "raw_policy_digest": raw_policy_digest,
+        "v2_generation_content_sha256": v2_generation_content_sha256,
+        "access_boundary_digest": access_boundary["digest"],
+        "file_inspection_only": effective_inspection_only,
+        "capabilities": {cid: capabilities_out[cid]["capability_scope_digest"] for cid in sorted(capabilities_out)},
+    })
 
     # Build Project x Source authorization matrix & per-cell scope digests
     for pid in all_pids:
         project_sources_out[pid] = {}
         for sid in ("codex", "antigravity", "codeg", "deepseek"):
             src = sources_out[sid]
+            actor_count = 0
+            auth_actor_count = 0
+            actor_uniform = True
+            grant_detail = ""
             if mode == "v2":
                 authorized = bool(src["enabled"])
                 cell_grant = "unified_v2" if authorized else "disabled"
@@ -525,9 +645,11 @@ def main():
                         else ("v1_explicit_threads_unscoped" if codex_unscoped_threads > 0 else "disabled")
                     )
             else:
-                actor_projs = set(src.get("v1_actor_projects") or [])
+                actor_count = src.get("actor_count", 0)
+                auth_actor_count = (src.get("v1_actor_projects_counts") or {}).get(pid, 0)
+                actor_uniform = (actor_count <= 1 or auth_actor_count in (0, actor_count))
                 explicit_n = (src.get("v1_explicit_by_project") or {}).get(pid, 0)
-                if not src["enabled"] or pid not in actor_projs:
+                if not src["enabled"] or auth_actor_count == 0:
                     authorized = False
                     cell_grant = "disabled"
                 elif src["grant_mode"] == "v1_inherit_projects":
@@ -536,12 +658,17 @@ def main():
                 else:
                     authorized = bool(explicit_n > 0)
                     cell_grant = "v1_explicit_threads_only" if authorized else "disabled"
+                if authorized and not actor_uniform:
+                    grant_detail = f"v1_partial_actors:{auth_actor_count}/{actor_count}"
 
             item_digest = canonical_sha({
                 "project_id": pid,
                 "source_id": sid,
                 "authorized": authorized,
                 "grant_mode": cell_grant,
+                "grant_detail": grant_detail,
+                "authorized_actor_count": auth_actor_count,
+                "actor_count": actor_count,
                 "project_scope_digest": project_scope_digests[pid],
                 "source_scope_digest": src["source_scope_digest"],
                 "shared_security_digest": shared_security_digest,
@@ -549,7 +676,11 @@ def main():
             project_sources_out[pid][sid] = {
                 "authorized": authorized,
                 "grant_mode": cell_grant,
+                "grant_detail": grant_detail,
                 "explicit_thread_count": explicit_n,
+                "actor_count": actor_count,
+                "authorized_actor_count": auth_actor_count,
+                "actor_scope_uniform": actor_uniform,
                 "item_scope_digest": item_digest,
                 "mcp_probe": None,
             }
@@ -573,7 +704,6 @@ def main():
                     "unsupported_agent_types": list(rep.get("unsupported_agent_types") or []),
                 }
 
-    # Strip internal v1 helper maps from top-level sources_out before serializing
     clean_sources = {}
     for sid, s in sources_out.items():
         clean_sources[sid] = {k: v for k, v in s.items() if not k.startswith("v1_")}
@@ -581,24 +711,51 @@ def main():
     print(json.dumps({
         "ok": True,
         "port": ns.port,
+        "unrecognized_server_args_count": unrecognized_count,
         "policy": {
             "mode": mode,
-            "full_policy_digest": full_policy_digest,
-            "lint_findings": lint_findings,
+            "full_policy_digest": raw_policy_digest,
+            "v2_pointer_sha256": v2_pointer_sha256,
+            "v2_generation_content_sha256": v2_generation_content_sha256,
+            "host_security_boundary_digest": host_security_boundary_digest,
             "access_boundary_digest": access_boundary["digest"],
             "file_inspection_only": effective_inspection_only,
             "bundle_inspection_only": bool(BUNDLE_INSPECTION_ONLY),
+            "lint_findings": lint_findings,
         },
         "projects": projects_out,
+        "worktree_scopes": worktree_scopes,
         "sources": clean_sources,
         "project_sources": project_sources_out,
         "capabilities": capabilities_out,
-        "warnings": warnings,
     }, ensure_ascii=False))
 
 if __name__ == "__main__":
     main()
 """
+
+
+def _same_dir_identity(a: Path, b: Path) -> bool:
+    try:
+        ra = a.expanduser().resolve()
+        rb = b.expanduser().resolve()
+        if ra != rb:
+            return False
+        sa = ra.stat()
+        sb = rb.stat()
+        return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+    except OSError:
+        return False
+
+
+def _extract_entry_runtime_dir(argv: list[str], workdir: str | None = None) -> Path | None:
+    """Locate the actual runtime directory bound by ProgramArguments (e.g. parent of run_release.py)."""
+    for tok in argv:
+        if os.path.basename(tok) == "run_release.py":
+            return Path(tok).expanduser().resolve().parent
+    if workdir:
+        return Path(workdir).expanduser().resolve()
+    return None
 
 
 def _launchctl_pid(label: str) -> int | None:
@@ -637,6 +794,26 @@ def _ps_process_info(pid: int) -> tuple[str | None, str | None]:
     if started.returncode != 0 or args.returncode != 0:
         return None, None
     return started.stdout.strip() or None, args.stdout.strip() or None
+
+
+def _live_process_cwd(pid: int) -> Path | None:
+    """Inspect live process CWD on macOS via lsof (same-UID read-only)."""
+    lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else "lsof"
+    try:
+        res = subprocess.run(
+            [lsof_bin, "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        if line.startswith("n") and len(line) > 1:
+            return Path(line[1:]).resolve()
+    return None
 
 
 def _http_probe(host: str, port: int) -> int | None:
@@ -683,6 +860,8 @@ def inspect_host(
     direct_argv: list[str] | None = None,
     skip_live_service_checks: bool = False,
     write_snapshot: bool = True,
+    output_dir_override: Path | None = None,
+    return_worktree_scopes: bool = False,
 ) -> dict[str, Any]:
     """Inspect a host's live runtime, effective permissions, capabilities, and health."""
     host_id = validate_host_id(profile["host_id"])
@@ -690,23 +869,25 @@ def inspect_host(
     # Preserve .venv/bin/python symlink (never .resolve() a venv python binary!)
     python_bin = Path(os.path.abspath(os.path.expanduser(str(profile["python_bin"]))))
     state_dir = Path(profile["state_dir"]).expanduser().resolve()
-    output_dir = Path(profile["output_dir"]).expanduser().resolve() if profile.get("output_dir") else None
+    raw_out = output_dir_override if output_dir_override is not None else profile.get("output_dir")
+    output_dir = Path(raw_out).expanduser().resolve() if raw_out else None
 
     issues: list[str] = []
 
-    # 1. Verify runtime payload byte-for-byte
+    # 1. Verify runtime payload byte-for-byte BEFORE importing any code from runtime_dir
     runtime_manifest: dict[str, Any] = {}
     verified_clean = False
-    runtime_error = None
+    runtime_error_code = None
     try:
         runtime_manifest = verify_runtime_payload(runtime_dir, ignore_top=("work",))
         verified_clean = True
-    except Exception as exc:
-        runtime_error = str(exc)
+    except Exception:
+        runtime_error_code = "runtime_payload_unverified"
         issues.append("runtime_payload_unverified")
 
     # 2. Read LaunchAgent plist (or direct_argv for isolated testing)
     plist_argv: list[str] = []
+    plist_workdir: str | None = None
     launch_label = profile.get("origin_label")
     process_type = None
     if direct_argv is not None:
@@ -718,6 +899,7 @@ def inspect_host(
         else:
             plist_doc = plistlib.loads(plist_path.read_bytes())
             plist_argv = list(plist_doc.get("ProgramArguments") or [])
+            plist_workdir = plist_doc.get("WorkingDirectory")
             launch_label = launch_label or plist_doc.get("Label")
             process_type = plist_doc.get("ProcessType")
             if "-B" not in plist_argv:
@@ -725,11 +907,22 @@ def inspect_host(
     else:
         issues.append("origin_plist_not_configured")
 
-    # 3. Check live process, plist-vs-live parity, tunnel, and HTTP 401 gate
+    # 3. Cross-verify entry script runtime_dir & plist WorkingDirectory against profile.runtime_dir
+    entry_runtime_dir = _extract_entry_runtime_dir(plist_argv, plist_workdir)
+    entry_matches_profile = bool(entry_runtime_dir is not None and _same_dir_identity(entry_runtime_dir, runtime_dir))
+    if plist_argv and not entry_matches_profile:
+        issues.append("runtime_dir_entry_mismatch")
+    workdir_matches_profile = True
+    if plist_workdir is not None and not _same_dir_identity(Path(plist_workdir), runtime_dir):
+        workdir_matches_profile = False
+        issues.append("plist_workdir_runtime_mismatch")
+
+    # 4. Check live process, plist-vs-live parity, live CWD, tunnel, and HTTP 401 gate
     pid = None
     started_at = None
     live_args_str = None
     plist_matches_live = None
+    live_cwd_matches = None
     tunnel_label = profile.get("tunnel_label")
     tunnel_pid = None
     tunnel_alive = None
@@ -740,6 +933,7 @@ def inspect_host(
         if pid is None:
             issues.append("origin_service_down")
             plist_matches_live = False
+            live_cwd_matches = False
         else:
             started_at, live_args_str = _ps_process_info(pid)
             if plist_argv and live_args_str is not None:
@@ -747,15 +941,38 @@ def inspect_host(
                 plist_matches_live = (live_args_str == expected_str)
                 if not plist_matches_live:
                     issues.append("plist_live_args_drift")
+            live_cwd = _live_process_cwd(pid)
+            if live_cwd is None:
+                live_cwd_matches = False
+                issues.append("live_cwd_unverified")
+            else:
+                live_cwd_matches = _same_dir_identity(live_cwd, runtime_dir)
+                if not live_cwd_matches:
+                    issues.append("live_cwd_runtime_mismatch")
     if not skip_live_service_checks and tunnel_label:
         tunnel_pid = _launchctl_pid(tunnel_label)
         tunnel_alive = bool(tunnel_pid is not None and tunnel_pid > 0)
         if not tunnel_alive:
             issues.append("tunnel_service_down")
 
-    # 4. Run isolated read-only `-B` subprocess against host's live runtime/
+    runtime_binding_verified = bool(
+        verified_clean
+        and entry_matches_profile
+        and workdir_matches_profile
+        and (skip_live_service_checks or (plist_matches_live is True and live_cwd_matches is True))
+    )
+
+    # 5. Run isolated read-only `-B` subprocess ONLY when runtime payload & entry binding verified!
     probe_result: dict[str, Any] = {}
-    if plist_argv:
+    probe_error_code = None
+    local_probe_stderr = None
+    if not plist_argv:
+        issues.append("no_server_argv_to_probe")
+        probe_error_code = "no_server_argv_to_probe"
+    elif not verified_clean or not entry_matches_profile:
+        probe_error_code = "runtime_untrusted_for_probe"
+        issues.append("runtime_probe_skipped_unverified")
+    else:
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
@@ -775,12 +992,11 @@ def inspect_host(
             timeout=90 if probe_coverage else 25,
         )
         if proc.returncode != 0:
+            probe_error_code = "runtime_policy_probe_failed"
             issues.append("runtime_policy_probe_failed")
-            probe_result = {"error": (proc.stderr or proc.stdout).strip()[:800]}
+            local_probe_stderr = (proc.stderr or proc.stdout).strip()[:2000]
         else:
             probe_result = json.loads(proc.stdout)
-    else:
-        issues.append("no_server_argv_to_probe")
 
     port = probe_result.get("port") or profile.get("origin_port") or 8766
     if not skip_live_service_checks:
@@ -793,40 +1009,50 @@ def inspect_host(
     if policy_info.get("lint_findings"):
         issues.append("policy_lint_findings")
     for cap_id, cap in (probe_result.get("capabilities") or {}).items():
-        if cap.get("config_error"):
+        if cap.get("config_error_code"):
             issues.append(f"capability_config_error:{cap_id}")
-    for w in probe_result.get("warnings") or []:
-        issues.append(w)
+    if probe_result.get("unrecognized_server_args_count", 0) > 0:
+        issues.append(f"unrecognized_server_args_count:{probe_result['unrecognized_server_args_count']}")
 
     projects = probe_result.get("projects") or []
+    worktree_scopes = probe_result.get("worktree_scopes") or []
+    scope_verified = bool(probe_result.get("ok") is True)
 
-    # 5. CRITICAL SECURITY CHECK: state_dir / output_dir must NEVER overlap any authorized MCP project root
-    overlap_error = None
-    for proj in projects:
-        proot = Path(proj["root"])
-        if paths_overlap(state_dir, proot):
-            msg = f"state_dir_overlaps_authorized_project:{proj['id']}"
-            issues.append(msg)
-            overlap_error = msg
-        if output_dir is not None and paths_overlap(output_dir, proot):
-            # Allow local output_dir ONLY if explicitly excluded by project's own exclude rules; still warn if overlapping!
-            # Better: check if inside an excluded private subdir like private/ops-view vs unexcluded!
-            rel = None
-            try:
-                rel = output_dir.relative_to(proot).as_posix()
-            except ValueError:
-                rel = None
-            excluded_prefixes = [e for e in proj.get("exclude") or [] if not e.startswith("!")]
-            covered_by_exclude = bool(
-                rel and any(rel == ex or rel.startswith(ex.rstrip("/") + "/") for ex in excluded_prefixes)
+    # 6. CRITICAL SECURITY CHECK: verify state_dir & output_dir against ALL projects + valid worktrees!
+    state_boundary_ok = False
+    state_boundary_issues: list[str] = []
+    output_boundary_ok = None
+    output_boundary_issues: list[str] = []
+
+    if scope_verified:
+        state_boundary_ok, state_boundary_issues = check_target_boundary(
+            state_dir,
+            worktree_scopes,
+            allow_excluded_subdir=False,
+        )
+        for code in state_boundary_issues:
+            issues.append(f"state_dir_{code}")
+        if output_dir is not None:
+            output_boundary_ok, output_boundary_issues = check_target_boundary(
+                output_dir,
+                worktree_scopes,
+                allow_excluded_subdir=True,
+                forbid_overlap_with=state_dir,
             )
-            if not covered_by_exclude:
-                issues.append(f"output_dir_unexcluded_overlap:{proj['id']}")
+            for code in output_boundary_issues:
+                issues.append(f"output_dir_{code}")
+    else:
+        state_boundary_issues = ["scope_unavailable_cannot_verify_boundary"]
+        if output_dir is not None:
+            output_boundary_ok = False
+            output_boundary_issues = ["scope_unavailable_cannot_verify_boundary"]
 
+    total_wt_roots = sum(len(s.get("roots") or []) for s in worktree_scopes)
     snapshot_path = state_dir / "hosts" / host_id / "snapshot.json"
     seq = _next_snapshot_seq(snapshot_path)
     captured_at = utc_iso()
 
+    # Keep shared snapshot strictly minimal: opaque error codes only (zero raw stderr text!)
     snapshot = with_self_sha256({
         "schema_version": SCHEMA_VERSION,
         "acceptance_contract_version": ACCEPTANCE_CONTRACT_VERSION,
@@ -842,7 +1068,11 @@ def inspect_host(
             "source_content_fingerprint": runtime_manifest.get("source_content_fingerprint"),
             "file_count": len(runtime_manifest.get("files") or ()),
             "verified_clean": verified_clean,
-            "runtime_error": runtime_error,
+            "runtime_error_code": runtime_error_code,
+            "entry_runtime_dir_matches_profile": entry_matches_profile,
+            "plist_workdir_matches_profile": workdir_matches_profile,
+            "live_cwd_matches_runtime_dir": live_cwd_matches,
+            "runtime_binding_verified": runtime_binding_verified,
             "launch_label": launch_label,
             "process_type": process_type,
             "pid": pid,
@@ -857,28 +1087,122 @@ def inspect_host(
         "policy": {
             "mode": policy_info.get("mode"),
             "full_policy_digest": policy_info.get("full_policy_digest"),
+            "v2_pointer_sha256": policy_info.get("v2_pointer_sha256"),
+            "v2_generation_content_sha256": policy_info.get("v2_generation_content_sha256"),
+            "host_security_boundary_digest": policy_info.get("host_security_boundary_digest"),
             "access_boundary_digest": policy_info.get("access_boundary_digest"),
             "file_inspection_only": policy_info.get("file_inspection_only"),
             "lint_findings": policy_info.get("lint_findings") or [],
+        },
+        "boundary_check": {
+            "scope_verified": scope_verified,
+            "checked_project_roots_count": len(worktree_scopes),
+            "checked_worktree_roots_count": total_wt_roots,
+            "state_dir_outside_all_worktrees": state_boundary_ok,
+            "output_dir_protected_from_mcp": output_boundary_ok,
+            "output_dir_issues": output_boundary_issues,
         },
         "projects": projects,
         "sources": probe_result.get("sources") or {},
         "project_sources": probe_result.get("project_sources") or {},
         "capabilities": probe_result.get("capabilities") or {},
-        "probe_error": probe_result.get("error"),
+        "probe_error_code": probe_error_code,
         "health": {
             "ok": len(issues) == 0,
             "issues": sorted(set(issues)),
         },
     })
 
+    # Write local diagnostic error ONLY to safe local output_dir (never shared iCloud)
+    if local_probe_stderr and output_dir is not None and output_boundary_ok:
+        try:
+            atomic_write_bytes(output_dir / "last-inspect-error.local.txt", local_probe_stderr.encode("utf-8"), mode=0o600)
+        except OSError:
+            pass
+
     if write_snapshot:
-        if overlap_error:
+        if not scope_verified:
             raise RuntimeError(
-                f"Refusing to write shared snapshot into state_dir {state_dir}: {overlap_error}"
+                f"Refusing to publish snapshot to {state_dir}: unable to verify authorized project/worktree boundary "
+                f"(probe_error_code={probe_error_code or 'unknown'})"
+            )
+        if not state_boundary_ok:
+            raise RuntimeError(
+                f"Refusing to write shared snapshot into state_dir {state_dir}: {', '.join(state_boundary_issues)}"
             )
         snapshot_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(snapshot_path.parent, 0o700)
         atomic_write_json(snapshot_path, snapshot, mode=0o600)
 
+    if return_worktree_scopes:
+        return {"snapshot": snapshot, "worktree_scopes": worktree_scopes}
     return snapshot
+
+
+def verify_profile_write_boundaries(
+    profile: dict[str, Any],
+    *,
+    output_dir_override: Path | None = None,
+    check_state_dir: bool = True,
+    check_output_dir: bool = True,
+    direct_argv: list[str] | None = None,
+    skip_live_service_checks: bool = False,
+) -> dict[str, Any]:
+    """Verify state_dir and/or output_dir against live host project/worktree boundaries BEFORE writing."""
+    state_dir = Path(profile["state_dir"]).expanduser().resolve()
+    raw_out = output_dir_override if output_dir_override is not None else profile.get("output_dir")
+    output_dir = Path(raw_out).expanduser().resolve() if raw_out else None
+    if check_output_dir and output_dir is not None:
+        from .common import paths_overlap
+        if paths_overlap(output_dir, state_dir):
+            raise RuntimeError(f"Refusing write: output_dir {output_dir} overlaps shared state_dir {state_dir}")
+
+    # On any real host with origin_plist (or direct_argv), live runtime scope verification is mandatory.
+    if direct_argv is None and not profile.get("origin_plist"):
+        # Fallback for synthetic/offline profiles without a LaunchAgent plist: verify against
+        # any existing verified host snapshot's project roots + forbid state/output overlap.
+        snap_path = state_dir / "hosts" / validate_host_id(profile["host_id"]) / "snapshot.json"
+        if snap_path.is_file() and not snap_path.is_symlink():
+            snap = read_json_strict(snap_path)
+            scopes = [
+                {"project_id": p["id"], "exclude": list(p.get("exclude") or []), "roots": [p["root"]]}
+                for p in (snap.get("projects") or [])
+                if isinstance(p, dict) and p.get("root")
+            ]
+            if check_state_dir:
+                ok_s, iss_s = check_target_boundary(state_dir, scopes, allow_excluded_subdir=False)
+                if not ok_s:
+                    raise RuntimeError(f"Refusing write to state_dir: {', '.join(iss_s)}")
+            if check_output_dir and output_dir is not None:
+                ok_o, iss_o = check_target_boundary(
+                    output_dir, scopes, allow_excluded_subdir=True, forbid_overlap_with=state_dir
+                )
+                if not ok_o:
+                    raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
+        return {"snapshot": None, "worktree_scopes": []}
+
+    res = inspect_host(
+        profile,
+        probe_coverage=False,
+        direct_argv=direct_argv,
+        skip_live_service_checks=skip_live_service_checks,
+        write_snapshot=False,
+        output_dir_override=output_dir_override,
+        return_worktree_scopes=True,
+    )
+    snap = res["snapshot"]
+    bchk = snap["boundary_check"]
+    if not bchk["scope_verified"]:
+        raise RuntimeError(
+            f"Refusing write: cannot verify authorized project/worktree scope "
+            f"(probe_error_code={snap.get('probe_error_code') or 'unknown'})"
+        )
+    if check_state_dir and not bchk["state_dir_outside_all_worktrees"]:
+        raise RuntimeError(
+            f"Refusing write to state_dir: overlaps an authorized project or valid worktree ({snap['health']['issues']})"
+        )
+    if check_output_dir and bchk["output_dir_protected_from_mcp"] is False:
+        raise RuntimeError(
+            f"Refusing write to output_dir: exposed to MCP or overlaps state_dir ({bchk['output_dir_issues']})"
+        )
+    return res

@@ -3,11 +3,11 @@
 
 Commands:
   init-profile       Create local host-profile.local.json (0600, never commit to Git).
-  probe-sync         Write & read tiny iCloud Drive sync probes across hosts.
+  probe-sync         Write & read tiny iCloud Drive sync probes (with peer snapshot receipts).
   inspect            Inspect live host runtime/permissions/capabilities -> hosts/<host>/snapshot.json.
   record             Append an immutable acceptance event -> acceptance/<host>/<ts>_<id>.json.
   render             Compute 8-state matrix & render local offline dashboard.html + acceptance-targets.json.
-  refresh            Run `inspect` + `render` in one fast (~1-2s) command.
+  refresh            Run `inspect` + `render` in one fast (~1s) command with unified boundary guards.
   check-release      Compare live host snapshot against authoritative RELEASES.json.
   validate-releases  Verify RELEASES.json matches every frozen versions/*/BUILD_SPEC.json.
 """
@@ -21,18 +21,27 @@ from pathlib import Path
 import sys
 from typing import Any
 
-# Support running either as `python -B ops/mcp_ops.py` or `python -B -m ops.mcp_ops`
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ops import ACCEPTANCE_CONTRACT_VERSION
 from ops.acceptance import (
     compute_dashboard_model,
+    effective_security_digest,
     load_state_bundle,
     write_acceptance_record,
 )
-from ops.common import atomic_write_json, read_json_strict, utc_iso, validate_host_id
-from ops.inspect_host import inspect_host, load_host_profile
+from ops.common import (
+    atomic_write_json,
+    parse_utc,
+    paths_overlap,
+    read_json_strict,
+    utc_iso,
+    validate_host_id,
+    verify_self_sha256,
+    with_self_sha256,
+)
+from ops.inspect_host import inspect_host, load_host_profile, verify_profile_write_boundaries
 from ops.releases import check_host_release, load_releases, validate_releases_against_repo
 from ops.render_dashboard import write_dashboard_outputs
 
@@ -50,6 +59,10 @@ def _cmd_init_profile(args: argparse.Namespace) -> dict[str, Any]:
     out_path = Path(args.output).expanduser().resolve()
     if out_path.exists() and not args.overwrite:
         raise FileExistsError(f"Profile already exists (pass --overwrite to replace): {out_path}")
+    state_dir = Path(args.state_dir).expanduser().resolve()
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    if paths_overlap(state_dir, output_dir):
+        raise ValueError("Refusing init-profile: output_dir must not overlap shared state_dir")
     profile = {
         "schema_version": 1,
         "host_id": host_id,
@@ -64,8 +77,8 @@ def _cmd_init_profile(args: argparse.Namespace) -> dict[str, Any]:
         "origin_host": args.origin_host,
         "origin_port": args.origin_port,
         "expected_http_status": 401,
-        "state_dir": str(Path(args.state_dir).expanduser().resolve()),
-        "output_dir": str(Path(args.output_dir).expanduser().resolve()),
+        "state_dir": str(state_dir),
+        "output_dir": str(output_dir),
         "rollback_dir": str(Path(args.rollback_dir).expanduser().resolve()) if args.rollback_dir else None,
     }
     atomic_write_json(out_path, profile, mode=0o600)
@@ -73,30 +86,52 @@ def _cmd_init_profile(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_probe_sync(args: argparse.Namespace) -> dict[str, Any]:
-    if args.profile:
-        profile = load_host_profile(Path(args.profile))
+    profile = load_host_profile(Path(args.profile)) if args.profile else None
+    if profile is not None:
         state_dir = Path(profile["state_dir"]).expanduser().resolve()
         host_id = profile["host_id"]
     else:
         state_dir = Path(args.state_dir).expanduser().resolve()
         host_id = validate_host_id(args.host_id)
-    probe_dir = state_dir / "sync-probes"
-    probe_dir.mkdir(parents=True, exist_ok=True)
-    probe_path = probe_dir / f"{host_id}.json"
-    written = {
-        "schema_version": 1,
-        "host_id": host_id,
-        "probe_purpose": "icloud_drive_connectivity_check",
-        "written_at_utc": utc_iso(),
-        "note": args.note or "Dual-host iCloud Drive sync probe",
-    }
-    if not args.read_only:
-        atomic_write_json(probe_path, written, mode=0o600)
+
+    # Read current state first (NEVER mkdir in --read-only mode!)
     bundle = load_state_bundle(state_dir, materialize_icloud=not args.no_materialize)
+    observed_peers: dict[str, dict[str, Any]] = {}
+    for peer_id, snap in sorted(bundle["snapshots"].items()):
+        if peer_id == host_id:
+            continue
+        observed_peers[peer_id] = {
+            "snapshot_seq": snap.get("snapshot_seq"),
+            "captured_at_utc": snap.get("captured_at_utc"),
+            "self_sha256": snap.get("self_sha256"),
+        }
+
+    if not args.read_only:
+        if profile is not None:
+            verify_profile_write_boundaries(
+                profile,
+                check_state_dir=True,
+                check_output_dir=False,
+                skip_live_service_checks=True,
+            )
+        probe_dir = state_dir / "sync-probes"
+        probe_path = probe_dir / f"{host_id}.json"
+        written = with_self_sha256({
+            "schema_version": 1,
+            "host_id": host_id,
+            "probe_purpose": "icloud_drive_connectivity_check",
+            "written_at_utc": utc_iso(),
+            "observed_peer_snapshots": observed_peers,
+            "note": args.note or "Dual-host iCloud Drive sync probe",
+        })
+        atomic_write_json(probe_path, written, mode=0o600)
+        bundle = load_state_bundle(state_dir, materialize_icloud=not args.no_materialize)
+
     return {
         "ok": True,
         "state_dir": str(state_dir),
         "local_host_id": host_id,
+        "observed_peer_snapshots": observed_peers,
         "visible_probes": bundle["sync_probes"],
         "visible_host_snapshots": sorted(bundle["snapshots"].keys()),
         "global_warnings": bundle["global_warnings"],
@@ -117,25 +152,47 @@ def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
         "snapshot_seq": snap["snapshot_seq"],
         "captured_at_utc": snap["captured_at_utc"],
         "runtime_fingerprint": snap["runtime"]["content_fingerprint"],
+        "runtime_binding_verified": snap["runtime"]["runtime_binding_verified"],
         "policy_mode": snap["policy"]["mode"],
         "policy_digest": snap["policy"]["full_policy_digest"],
+        "security_boundary_digest": snap["policy"]["host_security_boundary_digest"],
         "project_count": len(snap["projects"]),
         "enabled_sources": [k for k, v in snap["sources"].items() if v.get("enabled")],
+        "boundary_check": snap["boundary_check"],
         "health": snap["health"],
         "written": not args.no_write,
     }
 
 
 def _cmd_render(args: argparse.Namespace) -> dict[str, Any]:
-    if args.profile:
-        profile = load_host_profile(Path(args.profile))
+    profile = load_host_profile(Path(args.profile)) if args.profile else None
+    if profile is not None:
         state_dir = Path(profile["state_dir"]).expanduser().resolve()
-        output_dir = Path(args.output_dir or profile.get("output_dir") or ".").expanduser().resolve()
+        output_dir = Path(args.output_dir or profile.get("output_dir") or "").expanduser().resolve()
+        if not str(output_dir):
+            raise ValueError("render requires output_dir in profile or --output-dir")
+        # Enforce live worktree & exclude boundary check before writing local dashboard!
+        verify_profile_write_boundaries(
+            profile,
+            output_dir_override=output_dir,
+            check_state_dir=False,
+            check_output_dir=True,
+            skip_live_service_checks=True,
+        )
     else:
         state_dir = Path(args.state_dir).expanduser().resolve()
         output_dir = Path(args.output_dir).expanduser().resolve()
+        if paths_overlap(output_dir, state_dir):
+            raise RuntimeError("Refusing render: output_dir must not overlap shared state_dir")
+
     releases_doc = load_releases(_resolve_releases_path(args))
-    bundle = load_state_bundle(state_dir, materialize_icloud=not args.no_materialize)
+    watermark_path = output_dir / ".observed-watermarks.json"
+    bundle = load_state_bundle(
+        state_dir,
+        materialize_icloud=not args.no_materialize,
+        watermark_path=watermark_path,
+        persist_watermarks=not args.no_watermarks,
+    )
     model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
     outputs = write_dashboard_outputs(model, output_dir)
     return {
@@ -149,11 +206,30 @@ def _cmd_render(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_refresh(args: argparse.Namespace) -> dict[str, Any]:
     profile = load_host_profile(Path(args.profile))
-    snap = inspect_host(profile, probe_coverage=args.probe_coverage, write_snapshot=True)
-    releases_doc = load_releases(_resolve_releases_path(args))
     state_dir = Path(profile["state_dir"]).expanduser().resolve()
     output_dir = Path(args.output_dir or profile["output_dir"]).expanduser().resolve()
-    bundle = load_state_bundle(state_dir, materialize_icloud=not args.no_materialize)
+
+    # Run inspect checking BOTH state_dir and ACTUAL output_dir (including --output-dir override!)
+    snap = inspect_host(
+        profile,
+        probe_coverage=args.probe_coverage,
+        write_snapshot=True,
+        output_dir_override=output_dir,
+    )
+    bchk = snap["boundary_check"]
+    if not bchk["scope_verified"] or bchk["output_dir_protected_from_mcp"] is False:
+        raise RuntimeError(
+            f"Refusing to render local outputs into unverified/exposed output_dir {output_dir}: {bchk['output_dir_issues']}"
+        )
+
+    releases_doc = load_releases(_resolve_releases_path(args))
+    watermark_path = output_dir / ".observed-watermarks.json"
+    bundle = load_state_bundle(
+        state_dir,
+        materialize_icloud=not args.no_materialize,
+        watermark_path=watermark_path,
+        persist_watermarks=True,
+    )
     model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
     outputs = write_dashboard_outputs(model, output_dir)
     return {
@@ -161,11 +237,56 @@ def _cmd_refresh(args: argparse.Namespace) -> dict[str, Any]:
         "host_id": snap["host_id"],
         "snapshot_seq": snap["snapshot_seq"],
         "runtime_fingerprint": snap["runtime"]["content_fingerprint"],
+        "runtime_binding_verified": snap["runtime"]["runtime_binding_verified"],
         "policy_mode": snap["policy"]["mode"],
+        "boundary_check": bchk,
         "health": snap["health"],
         "summary": model["summary"],
         "outputs": outputs,
     }
+
+
+def _lookup_target_in_file(target_file: Path, args: argparse.Namespace, host_id: str) -> dict[str, Any]:
+    doc = read_json_strict(target_file)
+    targets = doc.get("acceptance_targets")
+    if not isinstance(targets, list):
+        raise ValueError(f"Invalid acceptance-targets file: {target_file}")
+    matches = []
+    for t in targets:
+        if t.get("host_id") != host_id or t.get("target_type") != args.target_type:
+            continue
+        if args.target_type == "repo_agent":
+            if t.get("project_id") == args.project_id and t.get("source_id") == args.source_id:
+                matches.append(t)
+        elif args.target_type == "capability":
+            if t.get("capability_id") == args.capability_id:
+                matches.append(t)
+        else:
+            if t.get("check_id") == args.check_id:
+                matches.append(t)
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 matching target in {target_file} for host={host_id} type={args.target_type}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def _extract_digests_from_snapshot(snap: dict[str, Any], args: argparse.Namespace) -> tuple[str | None, str | None, str | None]:
+    rt_fp = (snap.get("runtime") or {}).get("content_fingerprint")
+    sec_fp = effective_security_digest(snap)
+    if args.target_type == "repo_agent":
+        cell = ((snap.get("project_sources") or {}).get(args.project_id or "") or {}).get(args.source_id or "")
+        if not cell:
+            raise ValueError(f"Target ({args.project_id}, {args.source_id}) not found in snapshot")
+        scope_fp = cell.get("item_scope_digest")
+    elif args.target_type == "capability":
+        cap = (snap.get("capabilities") or {}).get(args.capability_id or "")
+        if not cap:
+            raise ValueError(f"Capability {args.capability_id!r} not found in snapshot")
+        scope_fp = cap.get("capability_scope_digest")
+    else:
+        scope_fp = sec_fp
+    return rt_fp, sec_fp, scope_fp
 
 
 def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
@@ -173,28 +294,69 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
     state_dir = Path(args.state_dir or (profile["state_dir"] if profile else "")).expanduser().resolve()
     host_id = validate_host_id(args.host_id or (profile["host_id"] if profile else ""))
 
+    if profile is not None:
+        verify_profile_write_boundaries(
+            profile,
+            check_state_dir=True,
+            check_output_dir=bool(args.render),
+            skip_live_service_checks=True,
+        )
+
     rt_fp = args.runtime_fingerprint
     pol_fp = args.policy_digest
     scope_fp = args.scope_digest
+    bound_seq = args.expect_snapshot_seq
+    bound_sha = args.expect_snapshot_sha256
+    verified_at_str = args.verified_at or utc_iso()
+    verified_dt = parse_utc(verified_at_str)
 
-    if args.from_snapshot:
+    if args.target_file:
+        t_entry = _lookup_target_in_file(Path(args.target_file).expanduser().resolve(), args, host_id)
+        rt_fp = rt_fp or t_entry.get("expected_runtime_fingerprint")
+        pol_fp = pol_fp or t_entry.get("expected_policy_digest")
+        scope_fp = scope_fp or t_entry.get("expected_item_scope_digest")
+        bound_seq = bound_seq if bound_seq is not None else t_entry.get("snapshot_seq")
+        bound_sha = bound_sha or t_entry.get("snapshot_self_sha256")
+    elif args.snapshot_file:
+        snap = read_json_strict(Path(args.snapshot_file).expanduser().resolve())
+        if not verify_self_sha256(snap):
+            raise ValueError("Pinned --snapshot-file failed self_sha256 verification")
+        if snap.get("host_id") != host_id:
+            raise ValueError(f"--snapshot-file host_id mismatch: expected {host_id}, got {snap.get('host_id')!r}")
+        s_rt, s_pol, s_scope = _extract_digests_from_snapshot(snap, args)
+        rt_fp = rt_fp or s_rt
+        pol_fp = pol_fp or s_pol
+        scope_fp = scope_fp or s_scope
+        bound_seq = snap.get("snapshot_seq")
+        bound_sha = snap.get("self_sha256")
+    elif args.from_snapshot:
         snap_path = state_dir / "hosts" / host_id / "snapshot.json"
         snap = read_json_strict(snap_path)
-        rt_fp = rt_fp or (snap.get("runtime") or {}).get("content_fingerprint")
-        pol_fp = pol_fp or (snap.get("policy") or {}).get("full_policy_digest")
-        if not scope_fp:
-            if args.target_type == "repo_agent":
-                cell = ((snap.get("project_sources") or {}).get(args.project_id or "") or {}).get(args.source_id or "")
-                if not cell:
-                    raise ValueError(f"Target ({args.project_id}, {args.source_id}) not found in host snapshot")
-                scope_fp = cell.get("item_scope_digest")
-            elif args.target_type == "capability":
-                cap = (snap.get("capabilities") or {}).get(args.capability_id or "")
-                if not cap:
-                    raise ValueError(f"Capability {args.capability_id!r} not found in host snapshot")
-                scope_fp = cap.get("capability_scope_digest")
-            else:
-                scope_fp = pol_fp
+        if not verify_self_sha256(snap):
+            raise ValueError("Current snapshot.json failed self_sha256 verification")
+        snap_captured_dt = parse_utc(snap["captured_at_utc"])
+        # CRITICAL P1 #1 GUARD: refuse binding an earlier verification onto a newer snapshot!
+        if args.verified_at is not None and verified_dt < snap_captured_dt:
+            raise ValueError(
+                f"Refusing --from-snapshot: verified_at ({verified_at_str}) precedes current snapshot "
+                f"captured_at ({snap['captured_at_utc']}); bind against the pre-verification target/snapshot "
+                "using --target-file, --snapshot-file, or explicit digests."
+            )
+        if args.expect_snapshot_seq is not None and snap.get("snapshot_seq") != args.expect_snapshot_seq:
+            raise ValueError(
+                f"Refusing --from-snapshot: expected snapshot_seq={args.expect_snapshot_seq}, "
+                f"live snapshot has seq={snap.get('snapshot_seq')}"
+            )
+        if args.expect_snapshot_sha256 and snap.get("self_sha256") != args.expect_snapshot_sha256:
+            raise ValueError("Refusing --from-snapshot: live snapshot self_sha256 changed since acceptance started")
+        s_rt, s_pol, s_scope = _extract_digests_from_snapshot(snap, args)
+        if args.expect_scope_digest and s_scope != args.expect_scope_digest:
+            raise ValueError("Refusing --from-snapshot: live item_scope_digest changed since acceptance started")
+        rt_fp = rt_fp or s_rt
+        pol_fp = pol_fp or s_pol
+        scope_fp = scope_fp or s_scope
+        bound_seq = snap.get("snapshot_seq")
+        bound_sha = snap.get("self_sha256")
 
     rec = {
         "host_id": host_id,
@@ -208,11 +370,13 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
         "evidence_tier": args.evidence_tier,
         "verifier_role": args.verifier_role,
         "verified_by": args.verified_by,
-        "verified_at_utc": args.verified_at or utc_iso(),
+        "verified_at_utc": verified_at_str,
         "acceptance_contract_version": ACCEPTANCE_CONTRACT_VERSION,
         "verified_runtime_fingerprint": rt_fp,
         "verified_policy_digest": pol_fp,
         "verified_item_scope_digest": scope_fp,
+        "bound_snapshot_seq": bound_seq,
+        "bound_snapshot_sha256": bound_sha,
         "tested_projects": args.tested_project or ([args.project_id] if args.project_id else []),
         "sample_summary": args.sample_summary or "",
         "report_path": args.report_path or "",
@@ -226,12 +390,20 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
         "record_id": signed["record_id"],
         "verdict": signed["verdict"],
         "verifier_role": signed["verifier_role"],
+        "bound_snapshot_seq": signed.get("bound_snapshot_seq"),
+        "verified_item_scope_digest": signed.get("verified_item_scope_digest"),
     }
     if args.render and profile:
         releases_doc = load_releases(_resolve_releases_path(args))
-        bundle = load_state_bundle(state_dir, materialize_icloud=True)
+        output_dir = Path(profile["output_dir"]).expanduser().resolve()
+        bundle = load_state_bundle(
+            state_dir,
+            materialize_icloud=True,
+            watermark_path=output_dir / ".observed-watermarks.json",
+            persist_watermarks=True,
+        )
         model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
-        out["outputs"] = write_dashboard_outputs(model, Path(profile["output_dir"]).expanduser().resolve())
+        out["outputs"] = write_dashboard_outputs(model, output_dir)
     return out
 
 
@@ -281,7 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--rollback-dir")
     p_init.add_argument("--overwrite", action="store_true")
 
-    p_probe = sub.add_parser("probe-sync", help="Test dual-host iCloud Drive sync")
+    p_probe = sub.add_parser("probe-sync", help="Test dual-host iCloud Drive sync with peer receipts")
     p_probe.add_argument("--profile")
     p_probe.add_argument("--state-dir")
     p_probe.add_argument("--host-id")
@@ -301,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ren.add_argument("--releases")
     p_ren.add_argument("--stale-hours", type=float, default=24.0)
     p_ren.add_argument("--no-materialize", action="store_true")
+    p_ren.add_argument("--no-watermarks", action="store_true")
 
     p_ref = sub.add_parser("refresh", help="Run inspect + render in one command")
     p_ref.add_argument("--profile", required=True)
@@ -325,7 +498,12 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--verifier-role", required=True, choices=("independent", "developer_self_check"))
     p_rec.add_argument("--verified-by", required=True)
     p_rec.add_argument("--verified-at")
+    p_rec.add_argument("--target-file", help="Frozen acceptance-targets.json captured before verification started")
+    p_rec.add_argument("--snapshot-file", help="Frozen snapshot.json captured before verification started")
     p_rec.add_argument("--from-snapshot", action="store_true")
+    p_rec.add_argument("--expect-snapshot-seq", type=int)
+    p_rec.add_argument("--expect-snapshot-sha256")
+    p_rec.add_argument("--expect-scope-digest")
     p_rec.add_argument("--runtime-fingerprint")
     p_rec.add_argument("--policy-digest")
     p_rec.add_argument("--scope-digest")

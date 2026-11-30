@@ -58,28 +58,50 @@ def match_release_by_fingerprint(releases_doc: dict[str, Any], fingerprint: str 
 
 
 def check_host_release(releases_doc: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Compare a live host snapshot against RELEASES.json current_stable."""
+    """Compare a live host snapshot against RELEASES.json current_stable.
+
+    Refuses to declare up_to_date or recommend upgrade when runtime_binding_verified is False
+    (e.g. profile.runtime_dir disagrees with the live process entry or cwd).
+    """
     current_ver = releases_doc["current_stable"]
     target = releases_doc["releases"][current_ver]
     runtime = snapshot.get("runtime") or {}
-    live_fp = runtime.get("content_fingerprint")
+    health = snapshot.get("health") or {}
+    binding_ok = runtime.get("runtime_binding_verified") is True
+    verified_clean = runtime.get("verified_clean") is True
+    live_fp = runtime.get("content_fingerprint") if (binding_ok and verified_clean) else None
     live_match = match_release_by_fingerprint(releases_doc, live_fp)
-    live_version = live_match["version"] if live_match else "unknown_or_custom"
+    live_version = (
+        live_match["version"]
+        if live_match
+        else ("unverified_binding" if not binding_ok else "unknown_or_custom")
+    )
     up_to_date = bool(
-        live_fp == target["candidate_fingerprint"]
-        and runtime.get("verified_clean") is True
+        binding_ok
+        and verified_clean
+        and live_fp == target["candidate_fingerprint"]
         and runtime.get("bundle_mode") == "candidate"
     )
     rollback_ver = target.get("recommended_rollback_version")
     rollback_entry = releases_doc["releases"].get(rollback_ver) if rollback_ver else None
-    health = snapshot.get("health") or {}
+
+    if not binding_ok or not verified_clean:
+        action = "investigate_runtime_binding"
+    elif up_to_date and health.get("ok"):
+        action = "none"
+    elif up_to_date:
+        action = "investigate_health_issues"
+    else:
+        action = "upgrade_to_current_stable"
+
     return {
         "host_id": snapshot.get("host_id"),
         "display_name": snapshot.get("display_name"),
         "policy_mode": (snapshot.get("policy") or {}).get("mode"),
+        "runtime_binding_verified": binding_ok,
         "live_version": live_version,
-        "live_fingerprint": live_fp,
-        "live_verified_clean": bool(runtime.get("verified_clean")),
+        "live_fingerprint": runtime.get("content_fingerprint"),
+        "live_verified_clean": verified_clean,
         "live_health_ok": bool(health.get("ok")),
         "live_health_issues": list(health.get("issues") or []),
         "target_stable_version": target["version"],
@@ -91,8 +113,6 @@ def check_host_release(releases_doc: dict[str, Any], snapshot: dict[str, Any]) -
         "recommended_rollback_version": rollback_ver,
         "recommended_rollback_fingerprint": rollback_entry["candidate_fingerprint"] if rollback_entry else None,
         "up_to_date": up_to_date,
-        "action_required": "none" if (up_to_date and health.get("ok")) else (
-            "investigate_health_issues" if up_to_date else "upgrade_to_current_stable"
-        ),
+        "action_required": action,
         "runbook_ref": "MAINTAINING.md",
     }

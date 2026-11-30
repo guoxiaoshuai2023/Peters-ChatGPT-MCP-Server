@@ -1,21 +1,25 @@
-"""Append-only immutable acceptance ledger, iCloud fault detector, and deterministic 8-state engine.
+"""Append-only immutable acceptance ledger, iCloud fault & rollback detector, and deterministic 8-state engine.
 
 Concurrency & iCloud safety:
 - Every acceptance verdict is written as a brand-new immutable JSON file:
-    state_dir/acceptance/<host_id>/<YYYYMMDDTHHMMSSZ>_<8hex>.json
-  So Codex on Mac mini can write verdicts for BOTH mac-mini and macbook-pro without ever
-  colliding with writes from MacBook Pro.
-- Any evicted `.icloud` placeholder, iCloud conflict copy, or corrupt/tampered JSON is surfaced
-  explicitly as a sync warning and prevents false green lights.
+    state_dir/acceptance/<host_id>/<YYYYMMDDTHHMMSSffffffZ>_<8hex>.json
+  preserving microsecond precision and preventing write collisions across hosts.
+- Local per-viewer high-watermark tracking (`output_dir/.observed-watermarks.json`, 0600)
+  detects iCloud snapshot rollback (`seq` regression / `captured_at` regression) or same-seq
+  digest conflicts and degrades the affected host to `sync_degraded`, preventing old green
+  lights from ever reappearing silently.
+- Any evicted `.icloud` placeholder, iCloud conflict copy (including in `sync-probes/`), or
+  corrupt/tampered JSON is surfaced explicitly and prevents false green lights.
 
 Anti-fake-green invariants:
-- Only `verifier_role == "independent"` (e.g. codex, owner) can produce passed_real,
-  passed_controlled, or verified_no_sample. Developer self-checks are segregated as dev notes.
-- `passed_real` requires `evidence_tier == "real_chatgpt_business"`, non-empty `report_path` &
-  `sample_summary`, matching `runtime_fingerprint`, matching `item_scope_digest`, matching
-  `acceptance_contract_version`, healthy host, fresh snapshot, and clean sync state.
-- Zero MCP search hits NEVER automatically creates `verified_no_sample`; native confirmation by
-  an independent verifier is required.
+- Only `verifier_role == "independent"` can produce passed_real, passed_controlled, or
+  verified_no_sample. Developer self-checks are strictly segregated as dev notes.
+- File capabilities (`target_type == "capability"`) require non-empty `tested_projects`,
+  and every `tested_project` MUST remain in `live.capability.authorized_project_ids`.
+- Mandatory negative security checks reject `verified_no_sample` and bind to
+  `host_security_boundary_digest` (covering policy, Access audience/emails, and file capabilities).
+- Same-timestamp ordering uses conservative severity tie-breaking so `failed` ALWAYS overrides
+  a same-microsecond `passed_real` / `passed_controlled`.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 import secrets
 from typing import Any
 
@@ -86,6 +91,20 @@ VALID_FAILURE_REASONS = frozenset({
     "other",
 })
 
+# Higher rank wins when two independent events share the exact same microsecond timestamp!
+_CONSERVATIVE_VERDICT_RANK = {
+    "passed_real": 0,
+    "passed_controlled": 1,
+    "verified_no_sample": 2,
+    "coverage_unconfirmed": 3,
+    "failed": 4,
+}
+
+
+def effective_security_digest(snapshot: dict[str, Any]) -> str | None:
+    pol = snapshot.get("policy") or {}
+    return pol.get("host_security_boundary_digest") or pol.get("full_policy_digest")
+
 
 def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
     """Strict schema and provenance validation for an acceptance event."""
@@ -107,9 +126,9 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
     verified_by = record.get("verified_by")
     if not isinstance(verified_by, str) or not SAFE_ID_RE.fullmatch(verified_by):
         raise ValueError(f"Invalid verified_by: {verified_by!r}")
-    parse_utc(record.get("verified_at_utc", ""))
+    verified_dt = parse_utc(record.get("verified_at_utc", ""))
 
-    # Target-specific fields
+    # Target-specific fields & verdict restrictions
     project_id = record.get("project_id")
     source_id = record.get("source_id")
     capability_id = record.get("capability_id")
@@ -127,6 +146,8 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         valid_checks = {cid for cid, _ in NEGATIVE_SECURITY_CHECKS}
         if check_id not in valid_checks:
             raise ValueError(f"negative_security requires check_id in {sorted(valid_checks)}")
+        if verdict == "verified_no_sample":
+            raise ValueError("negative_security checks are mandatory and cannot use verdict='verified_no_sample'")
 
     # Cryptographic bindings
     rt_fp = record.get("verified_runtime_fingerprint")
@@ -164,8 +185,24 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
     tested_projects = record.get("tested_projects")
     if tested_projects is None:
         tested_projects = [project_id] if project_id else []
-    if not isinstance(tested_projects, list) or any(not isinstance(p, str) or not p for p in tested_projects):
-        raise ValueError("tested_projects must be a list of project IDs")
+    if not isinstance(tested_projects, list) or any(
+        not isinstance(p, str) or not SAFE_ID_RE.fullmatch(p) for p in tested_projects
+    ):
+        raise ValueError("tested_projects must be a list of valid project IDs")
+    tested_projects = sorted(set(tested_projects))
+
+    # File capabilities with positive verdict MUST explicitly name at least one tested project!
+    if target_type == "capability" and verdict in {"passed_real", "passed_controlled"} and not tested_projects:
+        raise ValueError(
+            "capability records with passed_real or passed_controlled strictly require at least one tested_projects entry"
+        )
+
+    bound_seq = record.get("bound_snapshot_seq")
+    if bound_seq is not None and (type(bound_seq) is not int or bound_seq < 1):
+        raise ValueError("bound_snapshot_seq must be a positive integer when provided")
+    bound_sha = record.get("bound_snapshot_sha256")
+    if bound_sha is not None and (not isinstance(bound_sha, str) or not SHA256_RE.fullmatch(bound_sha)):
+        raise ValueError("bound_snapshot_sha256 must be a 64-hex SHA-256 when provided")
 
     normalized = {
         "schema_version": SCHEMA_VERSION,
@@ -181,11 +218,13 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "evidence_tier": evidence_tier,
         "verifier_role": verifier_role,
         "verified_by": verified_by,
-        "verified_at_utc": utc_iso(parse_utc(record["verified_at_utc"])),
+        "verified_at_utc": utc_iso(verified_dt, subsecond=True),
         "acceptance_contract_version": record.get("acceptance_contract_version") or ACCEPTANCE_CONTRACT_VERSION,
         "verified_runtime_fingerprint": rt_fp,
         "verified_policy_digest": pol_fp,
         "verified_item_scope_digest": scope_fp if target_type != "negative_security" else pol_fp,
+        "bound_snapshot_seq": bound_seq,
+        "bound_snapshot_sha256": bound_sha,
         "tested_projects": tested_projects,
         "sample_summary": (record.get("sample_summary") or "").strip(),
         "report_path": (record.get("report_path") or "").strip(),
@@ -196,11 +235,11 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def write_acceptance_record(state_dir: Path, record: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
-    """Append a brand-new immutable acceptance event file (conflict-free under iCloud Drive)."""
+    """Append a brand-new immutable acceptance event file (microsecond precision, conflict-free)."""
     state_dir = state_dir.expanduser().resolve()
     normalized = validate_acceptance_record(record)
     dt = parse_utc(normalized["verified_at_utc"])
-    ts_slug = dt.strftime("%Y%m%dT%H%M%SZ")
+    ts_slug = dt.strftime("%Y%m%dT%H%M%S%fZ")
     if not normalized["record_id"]:
         normalized["record_id"] = f"{ts_slug}_{secrets.token_hex(4)}"
     signed = with_self_sha256(normalized)
@@ -209,7 +248,6 @@ def write_acceptance_record(state_dir: Path, record: dict[str, Any]) -> tuple[Pa
     os.chmod(host_dir, 0o700)
     dst = host_dir / f"{normalized['record_id']}.json"
     if dst.exists():
-        # Never overwrite an immutable acceptance event
         normalized["record_id"] = f"{ts_slug}_{secrets.token_hex(6)}"
         signed = with_self_sha256(normalized)
         dst = host_dir / f"{normalized['record_id']}.json"
@@ -217,8 +255,94 @@ def write_acceptance_record(state_dir: Path, record: dict[str, Any]) -> tuple[Pa
     return dst, signed
 
 
-def load_state_bundle(state_dir: Path, *, materialize_icloud: bool = True) -> dict[str, Any]:
-    """Read all host snapshots, acceptance records, sync probes, and detect iCloud/corruption faults."""
+def update_and_check_watermarks(
+    watermark_path: Path,
+    snapshots: dict[str, dict[str, Any]],
+    *,
+    persist: bool = True,
+) -> dict[str, list[dict[str, str]]]:
+    """Track locally observed per-host snapshot high-watermarks to detect iCloud rollback/replay."""
+    warnings_by_host: dict[str, list[dict[str, str]]] = {}
+    state: dict[str, Any] = {"schema_version": 1, "hosts": {}}
+    if watermark_path.is_file() and not watermark_path.is_symlink():
+        try:
+            loaded = read_json_strict(watermark_path)
+            if isinstance(loaded.get("hosts"), dict):
+                state = loaded
+        except Exception:
+            pass
+
+    hosts_wm = state.setdefault("hosts", {})
+    changed = False
+    for hid, snap in snapshots.items():
+        seq = snap.get("snapshot_seq")
+        cap_utc = snap.get("captured_at_utc")
+        sha = snap.get("self_sha256")
+        if not isinstance(seq, int) or not isinstance(cap_utc, str) or not isinstance(sha, str):
+            continue
+        rec = hosts_wm.get(hid)
+        if not isinstance(rec, dict):
+            hosts_wm[hid] = {
+                "max_seq": seq,
+                "max_captured_at_utc": cap_utc,
+                "seq_digests": {str(seq): sha},
+            }
+            changed = True
+            continue
+
+        prev_max_seq = int(rec.get("max_seq", 0))
+        prev_max_utc = rec.get("max_captured_at_utc") or ""
+        seq_digests = dict(rec.get("seq_digests") or {})
+        regressed = False
+
+        if seq < prev_max_seq:
+            warnings_by_host.setdefault(hid, []).append({
+                "code": "snapshot_sequence_regression",
+                "detail": f"Observed snapshot seq #{seq} after previously seeing seq #{prev_max_seq} (possible iCloud rollback)",
+            })
+            regressed = True
+        elif seq == prev_max_seq and str(seq) in seq_digests and seq_digests[str(seq)] != sha:
+            warnings_by_host.setdefault(hid, []).append({
+                "code": "snapshot_same_seq_conflict",
+                "detail": f"Snapshot seq #{seq} digest changed from {seq_digests[str(seq)][:12]} to {sha[:12]}",
+            })
+            regressed = True
+
+        if prev_max_utc:
+            try:
+                if parse_utc(cap_utc) < parse_utc(prev_max_utc):
+                    warnings_by_host.setdefault(hid, []).append({
+                        "code": "snapshot_timestamp_regression",
+                        "detail": f"Observed captured_at {cap_utc} earlier than previous watermark {prev_max_utc}",
+                    })
+                    regressed = True
+            except ValueError:
+                pass
+
+        if not regressed and (seq > prev_max_seq or str(seq) not in seq_digests):
+            rec["max_seq"] = max(prev_max_seq, seq)
+            rec["max_captured_at_utc"] = max(prev_max_utc, cap_utc) if prev_max_utc else cap_utc
+            seq_digests[str(seq)] = sha
+            # Retain recent 32 sequence hashes
+            if len(seq_digests) > 32:
+                keep = sorted(seq_digests.keys(), key=lambda x: int(x))[-32:]
+                seq_digests = {k: seq_digests[k] for k in keep}
+            rec["seq_digests"] = seq_digests
+            changed = True
+
+    if persist and changed:
+        atomic_write_json(watermark_path, state, mode=0o600)
+    return warnings_by_host
+
+
+def load_state_bundle(
+    state_dir: Path,
+    *,
+    materialize_icloud: bool = True,
+    watermark_path: Path | None = None,
+    persist_watermarks: bool = True,
+) -> dict[str, Any]:
+    """Read all host snapshots, acceptance records, sync probes, and detect iCloud/rollback/corruption faults."""
     state_dir = state_dir.expanduser().resolve()
     global_warnings: list[dict[str, str]] = []
     host_warnings: dict[str, list[dict[str, str]]] = {}
@@ -259,7 +383,6 @@ def load_state_bundle(state_dir: Path, *, materialize_icloud: bool = True) -> di
             except ValueError:
                 add_warn(None, "invalid_host_dir", f"hosts/{hid}")
                 continue
-            # Scan all entries inside hosts/<hid> to detect placeholders or iCloud conflict copies
             for child in sorted(entry.iterdir()):
                 cname = child.name
                 if cname.startswith(".ops-tmp-"):
@@ -335,7 +458,7 @@ def load_state_bundle(state_dir: Path, *, materialize_icloud: bool = True) -> di
                 except Exception as exc:
                     add_warn(hid, "corrupt_acceptance_file", f"acceptance/{hid}/{cname}: {exc}")
 
-    # 3. Load sync-probes/<host_id>.json
+    # 3. Load sync-probes/<host_id>.json (and flag conflict copies / corrupt probes!)
     probes_root = state_dir / "sync-probes"
     if probes_root.is_dir():
         for child in sorted(probes_root.iterdir()):
@@ -347,16 +470,37 @@ def load_state_bundle(state_dir: Path, *, materialize_icloud: bool = True) -> di
                     child = child.parent / icloud_placeholder_real_name(cname)
                     cname = child.name
                 else:
-                    add_warn(None, "icloud_placeholder_not_downloaded", f"sync-probes/{icloud_placeholder_real_name(cname)}")
+                    real_stem = Path(icloud_placeholder_real_name(cname)).stem
+                    target_hid = real_stem if real_stem and not ICLOUD_CONFLICT_RE.search(icloud_placeholder_real_name(cname)) else None
+                    add_warn(target_hid, "icloud_placeholder_not_downloaded", f"sync-probes/{icloud_placeholder_real_name(cname)}")
                     continue
-            if cname.endswith(".json") and not ICLOUD_CONFLICT_RE.search(cname):
+            if ICLOUD_CONFLICT_RE.search(cname):
+                # Attribute conflict copy to matching host prefix when identifiable
+                base_hid = re.split(r"[\s(]", cname, maxsplit=1)[0]
+                try:
+                    validate_host_id(base_hid)
+                    add_warn(base_hid, "icloud_conflict_copy", f"sync-probes/{cname}")
+                except ValueError:
+                    add_warn(None, "icloud_conflict_copy", f"sync-probes/{cname}")
+                continue
+            if cname.endswith(".json"):
                 try:
                     probe = read_json_strict(child)
                     phid = probe.get("host_id")
                     if isinstance(phid, str):
+                        validate_host_id(phid)
                         sync_probes[phid] = probe
+                    else:
+                        add_warn(None, "corrupt_sync_probe", f"sync-probes/{cname}: missing host_id")
                 except Exception as exc:
                     add_warn(None, "corrupt_sync_probe", f"sync-probes/{cname}: {exc}")
+
+    # 4. Local high-watermark regression check (detects iCloud reverting snapshot #2 -> #1)
+    if watermark_path is not None:
+        wm_warns = update_and_check_watermarks(watermark_path, snapshots, persist=persist_watermarks)
+        for hid, wlist in wm_warns.items():
+            for item in wlist:
+                add_warn(hid, item["code"], item["detail"])
 
     return {
         "state_dir": str(state_dir),
@@ -368,8 +512,13 @@ def load_state_bundle(state_dir: Path, *, materialize_icloud: bool = True) -> di
     }
 
 
-def _record_sort_key(rec: dict[str, Any]) -> tuple[str, str]:
-    return (rec["verified_at_utc"], rec.get("record_id") or "")
+def _record_sort_key(rec: dict[str, Any]) -> tuple[datetime, int, str]:
+    """Chronological UTC (microsecond precision), then conservative verdict rank so failed wins ties."""
+    return (
+        parse_utc(rec["verified_at_utc"]),
+        _CONSERVATIVE_VERDICT_RANK.get(rec.get("verdict", ""), 99),
+        rec.get("record_id") or "",
+    )
 
 
 def _evaluate_target_status(
@@ -377,7 +526,7 @@ def _evaluate_target_status(
     authorized: bool,
     live_rt_fp: str | None,
     live_scope_fp: str | None,
-    live_policy_fp: str | None,
+    live_security_fp: str | None,
     host_health_ok: bool,
     host_health_issues: list[str],
     snapshot_expired: bool,
@@ -387,6 +536,7 @@ def _evaluate_target_status(
     records: list[dict[str, Any]],
     mcp_probe: dict[str, Any] | None = None,
     is_negative_security: bool = False,
+    capability_authorized_projects: list[str] | None = None,
 ) -> dict[str, Any]:
     """Pure-function 8-state evaluator with strict anti-fake-green enforcement."""
     if not authorized:
@@ -403,7 +553,6 @@ def _evaluate_target_status(
     latest = indep[-1] if indep else None
 
     if latest is None:
-        # Check whether optional MCP probe reported incomplete coverage or unverified candidates
         if mcp_probe and (
             not mcp_probe.get("coverage_complete", True)
             or (mcp_probe.get("unverified_project_candidates") or 0) > 0
@@ -416,7 +565,6 @@ def _evaluate_target_status(
                 "developer_notes": dev_notes[-3:],
                 "mcp_probe": mcp_probe,
             }
-        # NEVER promote 0 MCP hits into verified_no_sample! Stay unverified until independently confirmed.
         return {
             "status": "unverified",
             "stale_reasons": [],
@@ -426,15 +574,14 @@ def _evaluate_target_status(
         }
 
     verdict = latest["verdict"]
-    # Evaluate match against current runtime & scope
     mismatch_reasons: list[str] = []
     if not live_rt_fp or latest["verified_runtime_fingerprint"] != live_rt_fp:
         mismatch_reasons.append(
             f"runtime_version_changed:verified={latest['verified_runtime_fingerprint'][:12]},live={(live_rt_fp or 'missing')[:12]}"
         )
     if is_negative_security:
-        if not live_policy_fp or latest["verified_policy_digest"] != live_policy_fp:
-            mismatch_reasons.append("host_policy_changed")
+        if not live_security_fp or latest["verified_policy_digest"] != live_security_fp:
+            mismatch_reasons.append("host_security_boundary_changed")
     else:
         if not live_scope_fp or latest["verified_item_scope_digest"] != live_scope_fp:
             mismatch_reasons.append("item_permission_or_scope_changed")
@@ -443,7 +590,17 @@ def _evaluate_target_status(
             f"acceptance_contract_changed:{latest.get('acceptance_contract_version')}->{ACCEPTANCE_CONTRACT_VERSION}"
         )
 
-    # A current failure ALWAYS stays failed (even if host health/snapshot is degraded)
+    # For capability targets: verify tested_projects is non-empty and ALL tested projects remain authorized!
+    if capability_authorized_projects is not None and verdict in {"passed_real", "passed_controlled"}:
+        tested = list(latest.get("tested_projects") or [])
+        auth_set = set(capability_authorized_projects)
+        if not tested:
+            mismatch_reasons.append("missing_tested_projects")
+        else:
+            revoked_tested = sorted(p for p in tested if p not in auth_set)
+            if revoked_tested:
+                mismatch_reasons.append(f"tested_project_no_longer_authorized:{','.join(revoked_tested)}")
+
     if verdict == "failed":
         if not mismatch_reasons:
             return {
@@ -454,7 +611,6 @@ def _evaluate_target_status(
                 "developer_notes": dev_notes[-3:],
                 "mcp_probe": mcp_probe,
             }
-        # Failure was on an OLD version/scope -> needs re-verification on current version/scope
         return {
             "status": "stale",
             "stale_reasons": ["previous_failure_on_old_version_or_scope", *mismatch_reasons],
@@ -480,8 +636,6 @@ def _evaluate_target_status(
             "mcp_probe": mcp_probe,
         }
 
-    # For positive verdicts (passed_real, passed_controlled, verified_no_sample):
-    # Check ALL staleness & degradation guards — ZERO fake green lights!
     if not host_health_ok:
         mismatch_reasons.append(f"host_health_degraded:{','.join(host_health_issues[:4])}")
     if snapshot_expired:
@@ -514,19 +668,22 @@ def compute_dashboard_model(
     now_utc: datetime | None = None,
     snapshot_stale_hours: float = 24.0,
 ) -> dict[str, Any]:
-    """Pure function combining live host snapshots + acceptance events + RELEASES.json."""
+    """Pure function combining live host snapshots + acceptance events + sync probes + RELEASES.json."""
     now = (now_utc or utc_now()).astimezone(timezone.utc)
-    now_str = utc_iso(now)
+    now_str = utc_iso(now, subsecond=True)
     snapshots = state_bundle["snapshots"]
     records_by_host = state_bundle["records_by_host"]
     host_warnings = state_bundle["host_warnings"]
+    sync_probes = state_bundle["sync_probes"]
     global_warnings = list(state_bundle["global_warnings"])
 
-    all_host_ids = sorted(set(snapshots) | set(records_by_host) | set(host_warnings))
+    # Include sync_probes so probe-only known hosts are NEVER silently dropped!
+    all_host_ids = sorted(set(snapshots) | set(records_by_host) | set(host_warnings) | set(sync_probes))
     hosts_out: list[dict[str, Any]] = []
     targets_out: list[dict[str, Any]] = []
 
     live_fingerprints: dict[str, str | None] = {}
+    any_host_missing_or_degraded = False
 
     for hid in all_host_ids:
         snap = snapshots.get(hid)
@@ -536,6 +693,9 @@ def compute_dashboard_model(
         h_records = records_by_host.get(hid) or []
 
         if snap is None:
+            any_host_missing_or_degraded = True
+            if not any(w["code"] == "missing_snapshot_file" for w in h_warns):
+                h_warns.append({"code": "missing_snapshot_file", "detail": f"Host {hid} known via probe/records but snapshot.json missing"})
             hosts_out.append({
                 "host_id": hid,
                 "display_name": hid,
@@ -556,12 +716,15 @@ def compute_dashboard_model(
         rt = snap.get("runtime") or {}
         pol = snap.get("policy") or {}
         health = snap.get("health") or {"ok": False, "issues": ["missing_health"]}
-        live_rt_fp = rt.get("content_fingerprint")
-        live_pol_fp = pol.get("full_policy_digest")
+        live_rt_fp = rt.get("content_fingerprint") if (rt.get("runtime_binding_verified") is True and rt.get("verified_clean") is True) else None
+        live_security_fp = effective_security_digest(snap)
+        snap_seq = snap.get("snapshot_seq")
+        snap_sha = snap.get("self_sha256")
         live_fingerprints[hid] = live_rt_fp
+        if sync_degraded or snapshot_expired or not health.get("ok") or not live_rt_fp:
+            any_host_missing_or_degraded = True
         rel_check = check_host_release(releases_doc, snap)
 
-        # Group records by target key
         repo_agent_recs: dict[tuple[str, str], list[dict[str, Any]]] = {}
         cap_recs: dict[str, list[dict[str, Any]]] = {}
         sec_recs: dict[str, list[dict[str, Any]]] = {}
@@ -597,7 +760,7 @@ def compute_dashboard_model(
                     authorized=bool(cell_live.get("authorized")),
                     live_rt_fp=live_rt_fp,
                     live_scope_fp=cell_live.get("item_scope_digest"),
-                    live_policy_fp=live_pol_fp,
+                    live_security_fp=live_security_fp,
                     host_health_ok=bool(health.get("ok")),
                     host_health_issues=list(health.get("issues") or []),
                     snapshot_expired=snapshot_expired,
@@ -608,7 +771,11 @@ def compute_dashboard_model(
                     mcp_probe=cell_live.get("mcp_probe"),
                 )
                 ev["grant_mode"] = cell_live.get("grant_mode")
+                ev["grant_detail"] = cell_live.get("grant_detail") or ""
                 ev["explicit_thread_count"] = cell_live.get("explicit_thread_count", 0)
+                ev["actor_count"] = cell_live.get("actor_count", 0)
+                ev["authorized_actor_count"] = cell_live.get("authorized_actor_count", 0)
+                ev["actor_scope_uniform"] = cell_live.get("actor_scope_uniform", True)
                 ev["item_scope_digest"] = cell_live.get("item_scope_digest")
                 matrix_out[pid][sid] = ev
                 counts[ev["status"]] = counts.get(ev["status"], 0) + 1
@@ -623,8 +790,11 @@ def compute_dashboard_model(
                         "source_id": sid,
                         "current_status": ev["status"],
                         "stale_reasons": ev["stale_reasons"],
+                        "snapshot_seq": snap_seq,
+                        "snapshot_self_sha256": snap_sha,
+                        "snapshot_captured_at_utc": snap["captured_at_utc"],
                         "expected_runtime_fingerprint": live_rt_fp,
-                        "expected_policy_digest": live_pol_fp,
+                        "expected_policy_digest": live_security_fp,
                         "expected_item_scope_digest": cell_live.get("item_scope_digest"),
                         "grant_mode": cell_live.get("grant_mode"),
                     })
@@ -634,11 +804,12 @@ def compute_dashboard_model(
         snap_caps = snap.get("capabilities") or {}
         for cid in CANONICAL_CAPABILITIES:
             cap_live = snap_caps.get(cid) or {"enabled": False, "mode": "disabled", "authorized_project_ids": []}
+            cap_auth_pids = list(cap_live.get("authorized_project_ids") or [])
             ev = _evaluate_target_status(
                 authorized=bool(cap_live.get("enabled")),
                 live_rt_fp=live_rt_fp,
                 live_scope_fp=cap_live.get("capability_scope_digest"),
-                live_policy_fp=live_pol_fp,
+                live_security_fp=live_security_fp,
                 host_health_ok=bool(health.get("ok")),
                 host_health_issues=list(health.get("issues") or []),
                 snapshot_expired=snapshot_expired,
@@ -646,6 +817,7 @@ def compute_dashboard_model(
                 host_sync_degraded=sync_degraded,
                 host_sync_codes=sync_codes,
                 records=cap_recs.get(cid, []),
+                capability_authorized_projects=cap_auth_pids,
             )
             latest_ev = ev.get("latest_evidence")
             tested_projects = list(latest_ev.get("tested_projects") or []) if latest_ev else []
@@ -653,7 +825,9 @@ def compute_dashboard_model(
                 "enabled": bool(cap_live.get("enabled")),
                 "mode": cap_live.get("mode"),
                 "detail": cap_live.get("detail") or "",
-                "authorized_project_ids": list(cap_live.get("authorized_project_ids") or []),
+                "registered_project_ids": list(cap_live.get("registered_project_ids") or cap_auth_pids),
+                "authorized_project_ids": cap_auth_pids,
+                "excluded_all_files_project_ids": list(cap_live.get("excluded_all_files_project_ids") or []),
                 "capability_scope_digest": cap_live.get("capability_scope_digest"),
                 "acceptance_status": ev["status"],
                 "stale_reasons": ev["stale_reasons"],
@@ -668,22 +842,25 @@ def compute_dashboard_model(
                     "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
                     "target_type": "capability",
                     "capability_id": cid,
-                    "authorized_project_ids": list(cap_live.get("authorized_project_ids") or []),
+                    "authorized_project_ids": cap_auth_pids,
                     "current_status": ev["status"],
                     "stale_reasons": ev["stale_reasons"],
+                    "snapshot_seq": snap_seq,
+                    "snapshot_self_sha256": snap_sha,
+                    "snapshot_captured_at_utc": snap["captured_at_utc"],
                     "expected_runtime_fingerprint": live_rt_fp,
-                    "expected_policy_digest": live_pol_fp,
+                    "expected_policy_digest": live_security_fp,
                     "expected_item_scope_digest": cap_live.get("capability_scope_digest"),
                 })
 
-        # 3. Evaluate Negative Security Baseline (bound to runtime_fp + full_policy_digest)
+        # 3. Evaluate Negative Security Baseline (bound to runtime_fp + host_security_boundary_digest)
         sec_out: list[dict[str, Any]] = []
         for check_id, label in NEGATIVE_SECURITY_CHECKS:
             ev = _evaluate_target_status(
                 authorized=True,
                 live_rt_fp=live_rt_fp,
-                live_scope_fp=live_pol_fp,
-                live_policy_fp=live_pol_fp,
+                live_scope_fp=live_security_fp,
+                live_security_fp=live_security_fp,
                 host_health_ok=bool(health.get("ok")),
                 host_health_issues=list(health.get("issues") or []),
                 snapshot_expired=snapshot_expired,
@@ -710,9 +887,12 @@ def compute_dashboard_model(
                     "label": label,
                     "current_status": ev["status"],
                     "stale_reasons": ev["stale_reasons"],
+                    "snapshot_seq": snap_seq,
+                    "snapshot_self_sha256": snap_sha,
+                    "snapshot_captured_at_utc": snap["captured_at_utc"],
                     "expected_runtime_fingerprint": live_rt_fp,
-                    "expected_policy_digest": live_pol_fp,
-                    "expected_item_scope_digest": live_pol_fp,
+                    "expected_policy_digest": live_security_fp,
+                    "expected_item_scope_digest": live_security_fp,
                 })
 
         hosts_out.append({
@@ -720,13 +900,15 @@ def compute_dashboard_model(
             "display_name": snap.get("display_name") or hid,
             "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
             "snapshot_missing": False,
-            "snapshot_seq": snap.get("snapshot_seq"),
+            "snapshot_seq": snap_seq,
+            "snapshot_self_sha256": snap_sha,
             "captured_at_utc": snap["captured_at_utc"],
             "snapshot_age_hours": round(age_hours, 2),
             "snapshot_expired": snapshot_expired,
             "snapshot_stale_threshold_hours": snapshot_stale_hours,
             "runtime": rt,
             "policy": pol,
+            "boundary_check": snap.get("boundary_check") or {},
             "health": health,
             "sync_warnings": h_warns,
             "sync_degraded": sync_degraded,
@@ -739,16 +921,23 @@ def compute_dashboard_model(
             "negative_security": sec_out,
         })
 
-    # Dual-host parity summary
-    present_fps = [fp for fp in live_fingerprints.values() if fp]
+    # Dual-host parity summary: MUST be False if ANY known host is missing, degraded, expired, or unbound!
     target_ver = releases_doc["current_stable"]
     target_fp = releases_doc["releases"][target_ver]["candidate_fingerprint"]
-    hosts_version_parity = len(set(present_fps)) <= 1 and len(present_fps) == len(live_fingerprints) and bool(present_fps)
-    all_hosts_match_stable = bool(present_fps) and all(fp == target_fp for fp in present_fps)
+    present_fps = [fp for fp in live_fingerprints.values() if fp]
+    all_known_present = (len(all_host_ids) > 0 and len(present_fps) == len(all_host_ids) and not any_host_missing_or_degraded)
+    hosts_version_parity = bool(all_known_present and len(set(present_fps)) == 1)
+    all_hosts_match_stable = bool(all_known_present and all(fp == target_fp for fp in present_fps))
 
-    # Sort acceptance targets by priority: failed > unverified > coverage_unconfirmed > stale
     prio = {"failed": 0, "unverified": 1, "coverage_unconfirmed": 2, "stale": 3}
-    targets_out.sort(key=lambda t: (prio.get(t["current_status"], 9), t["host_id"], t["target_type"], t.get("project_id") or t.get("capability_id") or t.get("check_id") or ""))
+    targets_out.sort(
+        key=lambda t: (
+            prio.get(t["current_status"], 9),
+            t["host_id"],
+            t["target_type"],
+            t.get("project_id") or t.get("capability_id") or t.get("check_id") or "",
+        )
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -758,13 +947,21 @@ def compute_dashboard_model(
         "current_stable": releases_doc["releases"][target_ver],
         "summary": {
             "host_count": len(hosts_out),
+            "known_healthy_host_count": sum(
+                1 for h in hosts_out
+                if not h.get("snapshot_missing")
+                and not h.get("sync_degraded")
+                and (h.get("health") or {}).get("ok")
+                and (h.get("runtime") or {}).get("runtime_binding_verified") is True
+                and not h.get("snapshot_expired")
+            ),
             "hosts_version_parity": hosts_version_parity,
             "all_hosts_match_stable": all_hosts_match_stable,
             "pending_target_count": len(targets_out),
             "global_warning_count": len(global_warnings),
         },
         "global_warnings": global_warnings,
-        "sync_probes": state_bundle["sync_probes"],
+        "sync_probes": sync_probes,
         "hosts": hosts_out,
         "acceptance_targets": targets_out,
     }

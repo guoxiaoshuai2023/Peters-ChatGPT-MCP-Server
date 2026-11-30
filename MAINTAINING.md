@@ -91,8 +91,18 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" check-release --profil
 
 ### Step 4：预检、受控原子切流与刷新看板
 1. **切流前只读预检**：
-   - `v2` 主机带 `--policy-descriptor <policy.json>`，`v1` 主机省略 `--policy-descriptor`；均传入 `--plist <origin-plist>` 核验 `-B`：
+   - **`v2` 主机**（必须传入 `--policy-descriptor` 以核验新旧包均可无损解码现网策略）与 **`v1` 主机**（省略 `--policy-descriptor`）；均传入 `--plist` 核验 `-B`：
    ```sh
+   # v2 主机示例（带 --policy-descriptor）
+   PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" preflight \
+     --candidate-dir "$OUT/candidate" \
+     --rollback-dir "$ROLLBACK_DIR" \
+     --runtime-dir "$BASE/runtime" \
+     --policy-descriptor "$POLICY_DESCRIPTOR" \
+     --python "$PY" \
+     --plist "$ORIGIN_PLIST"
+
+   # v1 主机示例（不传 --policy-descriptor）
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" preflight \
      --candidate-dir "$OUT/candidate" \
      --rollback-dir "$ROLLBACK_DIR" \

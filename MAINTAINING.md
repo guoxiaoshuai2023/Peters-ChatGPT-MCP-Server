@@ -78,7 +78,8 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" validate-releases
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" check-release --profile "$BASE/private/host-profile.local.json" --live
 ```
 - 若 `up_to_date == true` 且 `live_health_ok == true`：**无需重复部署或重启**，只需运行 `ops/mcp_ops.py refresh --profile ...` 刷新本机快照与看板并汇报即可。
-- 注意：`check-release` 不带 `--live` 时仅核对本机缓存快照；若缓存快照已超过时效阈值（默认 24 小时）或本机最近一次巡检失败，会明确返回 `up_to_date: false` 并提示刷新或执行 `--live` 实测。
+- 注意：`check-release` 不带 `--live` 时仅核对本机缓存快照与本地状态标记；若缓存快照超过时效阈值（默认 24 小时）、本机最近一次巡检失败、或本地状态标记损坏/摘要失配，均会返回 `up_to_date: false` 并提示排查或执行 `--live` 实测。
+- 若 `refresh` 巡检失败并拒绝向共享状态目录发布快照，对于已验证过边界的既有本地看板目录会自动将旧 `dashboard.html` 与 `acceptance-targets.json` 重绘为降级视图（`stale` + 失败横幅）后以非零退出码返回，避免旧绿灯误导；未经验证或存在边界疑问的目录仍严格拒写。
 - 若 `up_to_date == false`（且 `action_required == "upgrade_to_current_stable"`），继续执行 Step 2–4。
 
 ### Step 2：严格保护本机私有配置（严禁跨机照搬或强迁模式）

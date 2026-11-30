@@ -406,6 +406,9 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     } else {
       rows.push(["独立验收记录", "尚无有效独立验收记录"]);
     }
+    if (cell.historical_evidence && cell.historical_evidence.length > 0) {
+      rows.push(["旧作用域/旧版本历史验收记录（不遮盖当前作用域结论）", cell.historical_evidence.map(h => `${h.verified_at_utc} [${h.verified_by}] ${h.verdict} (scope=${(h.verified_item_scope_digest || "").slice(0, 12)}, contract=${h.acceptance_contract_version || "?"}): ${h.sample_summary || h.report_path}`).join("\n")]);
+    }
     if (cell.developer_notes && cell.developer_notes.length > 0) {
       rows.push(["开发方自验参考记录（不计入绿灯）", cell.developer_notes.map(n => `${n.verified_at_utc} [${n.verified_by}] ${n.verdict}: ${n.sample_summary || n.notes}`).join("\n")]);
     }
@@ -661,14 +664,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         const testedScope = (cap.tested_projects && cap.tested_projects.length > 0)
           ? cap.tested_projects.join(", ")
           : (cap.enabled ? "尚未登记代表性实测项目" : "—");
+        const actNote = cap.activation_model === "startup_frozen"
+          ? `启动冻结 (${cap.live_activation_status || cap.mode})`
+          : (cap.activation_model === "hot_reloaded" ? "热加载生效" : "");
         cBody.appendChild(el("tr", null,
           el("td", null, el("strong", null, label), el("div", { className: "small muted" }, cap.detail || "")),
-          el("td", { className: "mono" }, cap.enabled ? `✅ ${cap.mode}` : `⬛ ${cap.mode}`),
+          el("td", { className: "mono" },
+            el("div", null, cap.enabled ? `✅ ${cap.mode}` : `⬛ ${cap.mode}`),
+            actNote ? el("div", { className: "small muted" }, actNote) : null
+          ),
           el("td", { className: "small" }, authScope),
           el("td", null, makePill(cap.acceptance_status, true, () => openDrawer(
             `${h.display_name} · 能力：${label}`,
             buildDrawerRows(cap, [
               ["现网模式", cap.mode || "disabled"],
+              ["生效模型 / 状态", `${cap.activation_model || "unknown"} · ${cap.live_activation_status || "unknown"}`],
               ["实际开放项目数", String(authList.length)],
               ["现网能力作用域指纹", cap.capability_scope_digest || "N/A"]
             ]),

@@ -712,9 +712,15 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 "--python-bin", sys.executable,
                 "--state-dir", str(state_dir),
                 "--output-dir", str(out_dir),
+                "--allow-unverified-offline-bootstrap",
             ])
             self.assertEqual(rc, 0)
-            self.assertEqual(ops_cli_main(["probe-sync", "--profile", str(prof_path), "--no-materialize"]), 0)
+            self.assertEqual(
+                ops_cli_main([
+                    "probe-sync", "--profile", str(prof_path), "--no-materialize", "--allow-unverified-offline-bootstrap"
+                ]),
+                0,
+            )
             prof = json.loads(prof_path.read_text(encoding="utf-8"))
             snap_cli = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
             self.assertIn("ops_tool", snap_cli)
@@ -1904,10 +1910,11 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 "state_dir": str(state_dir), "output_dir": str(out_dir),
             }
             expected_args_str = " ".join(argv).strip()
+            valid_lstart = (datetime.now() + timedelta(seconds=5)).strftime("%a %b %d %H:%M:%S %Y")
 
             # A) Matched live binding -> scope_verified=True, health.ok=True, 2 projects
             with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
-                 mock.patch("ops.inspect_host._ps_process_info", return_value=("Sun Nov 29", expected_args_str)), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, expected_args_str)), \
                  mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
                  mock.patch("ops.inspect_host._http_probe", return_value=401):
                 s_ok = inspect_host(prof, write_snapshot=True)
@@ -1918,7 +1925,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # B) CWD drift -> scope_verified MUST be False, projects MUST be empty!
             with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
-                 mock.patch("ops.inspect_host._ps_process_info", return_value=("Sun Nov 29", expected_args_str)), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, expected_args_str)), \
                  mock.patch("ops.inspect_host._live_process_cwd", return_value=root), \
                  mock.patch("ops.inspect_host._http_probe", return_value=401):
                 s_cwd = inspect_host(prof, write_snapshot=False)
@@ -1931,7 +1938,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # C) PS args drift -> scope_verified MUST be False, projects MUST be empty!
             with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
-                 mock.patch("ops.inspect_host._ps_process_info", return_value=("Sun Nov 29", expected_args_str + " --extra")), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, expected_args_str + " --extra")), \
                  mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
                  mock.patch("ops.inspect_host._http_probe", return_value=401):
                 s_ps = inspect_host(prof, write_snapshot=False)
@@ -1957,7 +1964,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             prof_path = _write_json(root / "live-prof.json", prof)
             exposed_state = base / "workspaces" / "proj-b" / "evil-state"
             with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
-                 mock.patch("ops.inspect_host._ps_process_info", return_value=("Sun Nov 29", expected_args_str)), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, expected_args_str)), \
                  mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
                  mock.patch("ops.inspect_host._http_probe", return_value=401):
                 rc_evil_rec = ops_cli_main([
@@ -1986,13 +1993,536 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # G) Profile-based render MUST ALSO fail closed if live process CWD drifted from plist!
             with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
-                 mock.patch("ops.inspect_host._ps_process_info", return_value=("Sun Nov 29", expected_args_str)), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, expected_args_str)), \
                  mock.patch("ops.inspect_host._live_process_cwd", return_value=root), \
                  mock.patch("ops.inspect_host._http_probe", return_value=401):
                 rc_drift_render = ops_cli_main([
                     "render", "--profile", str(prof_path), "--output-dir", str(out_dir / "sub"), "--no-materialize",
                 ])
             self.assertEqual(rc_drift_render, 1)
+
+    def test_19_r4_mutable_canonical_paths_require_start_anchor_and_frozen_copies_work(self) -> None:
+        """Closes R3 Finding 1: mutable acceptance-targets.json and snapshot.json require start-of-run pin."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-mut-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            out_dir = root / "out"
+            base = root / "h1"
+            rt, desc_path, argv = self._build_v2_fixture(base)
+            prof = {
+                "host_id": "fixture", "display_name": "Fixture",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            snap_a = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            frozen_snap_a = root / "frozen-A-snapshot.json"
+            shutil.copy2(state_dir / "hosts" / "fixture" / "snapshot.json", frozen_snap_a)
+            m_a = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            write_dashboard_outputs(m_a, out_dir)
+            frozen_targets_a = root / "frozen-A-targets.json"
+            shutil.copy2(out_dir / "acceptance-targets.json", frozen_targets_a)
+
+            # Mutate to state B and overwrite canonical out/acceptance-targets.json & state/hosts/fixture/snapshot.json
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(rt)}
+            doc2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+                cwd=str(rt), env=env, text=True,
+            ))["document"]
+            for p in doc2["projects"]:
+                if p["id"] == "proj-a":
+                    p["exclude"] = ["private", "!private/repo", "mutated"]
+            cand2 = _write_json(base / "c2.json", doc2)
+            prev2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+                 "--descriptor", str(desc_path), "--document", str(cand2)],
+                cwd=str(rt), env=env, text=True,
+            ))
+            pp2 = _write_json(base / "p2.json", prev2)
+            subprocess.run(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate",
+                 "--descriptor", str(desc_path), "--preview", str(pp2), "--preview-sha256", prev2["sha256"]],
+                cwd=str(rt), env=env, check=True, capture_output=True, text=True,
+            )
+            snap_b = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            m_b = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            write_dashboard_outputs(m_b, out_dir)
+            t_end = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+            # 1) Unpinned mutable out/acceptance-targets.json with completion time MUST BE REFUSED!
+            rc1 = ops_cli_main([
+                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--target-file", str(out_dir / "acceptance-targets.json"),
+                "--verified-at", t_end,
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--sample-summary", "A evidence", "--report-path", "private/a.md",
+            ])
+            self.assertEqual(rc1, 1)
+
+            # 2) Unpinned mutable state/hosts/fixture/snapshot.json with completion time MUST BE REFUSED!
+            rc2 = ops_cli_main([
+                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--snapshot-file", str(state_dir / "hosts" / "fixture" / "snapshot.json"),
+                "--verified-at", t_end,
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--sample-summary", "A evidence", "--report-path", "private/a.md",
+            ])
+            self.assertEqual(rc2, 1)
+            self.assertFalse((state_dir / "acceptance" / "fixture").exists())
+
+            # 3) Frozen distinct copies with completion time SUCCEED and bind A -> evaluate stale under B!
+            rc3 = ops_cli_main([
+                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--target-file", str(frozen_targets_a),
+                "--verified-at", t_end,
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--sample-summary", "A evidence", "--report-path", "private/a.md",
+            ])
+            self.assertEqual(rc3, 0)
+            m_chk = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m_chk["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "stale")
+
+            # 4) Mutable canonical target WITH matching --expect-snapshot-sha256 B succeeds cleanly!
+            rc4 = ops_cli_main([
+                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
+                "--target-file", str(out_dir / "acceptance-targets.json"),
+                "--expect-snapshot-sha256", snap_b["self_sha256"],
+                "--verified-at", t_end,
+                "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--sample-summary", "B evidence", "--report-path", "private/b.md",
+            ])
+            self.assertEqual(rc4, 0)
+            m_chk2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
+            self.assertEqual(m_chk2["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "passed_real")
+
+    def test_20_r4_current_scope_failure_never_masked_by_later_finishing_old_scope_test(self) -> None:
+        """Closes R3 Finding 2: older-scope A record finishing later MUST NOT mask current-scope B failure."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-mask-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            base = root / "h1"
+            rt, desc_path, argv = self._build_v2_fixture(base)
+            prof = {
+                "host_id": "h-mask", "display_name": "Mask Test",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out"),
+            }
+            snap_a = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            scope_a = snap_a["project_sources"]["proj-a"]["codex"]["item_scope_digest"]
+            rt_fp = snap_a["runtime"]["content_fingerprint"]
+            sec_a = snap_a["policy"]["host_security_boundary_digest"]
+
+            # Mutate proj-a -> state B
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(rt)}
+            doc2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+                cwd=str(rt), env=env, text=True,
+            ))["document"]
+            for p in doc2["projects"]:
+                if p["id"] == "proj-a":
+                    p["exclude"] = ["private", "!private/repo", "delta"]
+            cand2 = _write_json(base / "c2.json", doc2)
+            prev2 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+                 "--descriptor", str(desc_path), "--document", str(cand2)],
+                cwd=str(rt), env=env, text=True,
+            ))
+            pp2 = _write_json(base / "p2.json", prev2)
+            subprocess.run(
+                [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate",
+                 "--descriptor", str(desc_path), "--preview", str(pp2), "--preview-sha256", prev2["sha256"]],
+                cwd=str(rt), env=env, check=True, capture_output=True, text=True,
+            )
+            snap_b = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            scope_b = snap_b["project_sources"]["proj-a"]["codex"]["item_scope_digest"]
+            sec_b = snap_b["policy"]["host_security_boundary_digest"]
+            now = datetime.now(timezone.utc)
+
+            # 1) Current scope B FAILS at t+1s
+            write_acceptance_record(state_dir, {
+                "host_id": "h-mask", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "failed", "failure_reason": "mcp_missing_native_session",
+                "evidence_tier": "real_chatgpt_business", "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": (now + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_b,
+                "verified_item_scope_digest": scope_b,
+                "sample_summary": "B failed", "report_path": "private/b-fail.md",
+            })
+            # 2) Older-scope A test finishes LATER at t+5s and records cleanly against A!
+            write_acceptance_record(state_dir, {
+                "host_id": "h-mask", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real",
+                "evidence_tier": "real_chatgpt_business", "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": (now + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": rt_fp, "verified_policy_digest": sec_a,
+                "verified_item_scope_digest": scope_a,
+                "sample_summary": "A finished late", "report_path": "private/a-pass.md",
+            })
+            m = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc, now_utc=now + timedelta(seconds=6))
+            cell = m["hosts"][0]["matrix"]["proj-a"]["codex"]
+            self.assertEqual(cell["status"], "failed")
+            self.assertEqual(cell["failure_reason"], "mcp_missing_native_session")
+            self.assertEqual(cell["latest_evidence"]["verified_item_scope_digest"], scope_b)
+            self.assertEqual(len(cell["historical_evidence"]), 1)
+            self.assertEqual(cell["historical_evidence"][0]["verified_item_scope_digest"], scope_a)
+
+    def test_21_r4_exact_exclude_allowlist_and_startup_frozen_config_drift(self) -> None:
+        """Closes R3 Finding 3: !allowlist candidate file, [a-z0-9]* exclude, and startup-frozen config drift."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-perm-") as td:
+            root = Path(td).resolve()
+            base = root / "v1"
+            rt = self._copy_runtime(base / "runtime")
+            p_allow = base / "ws" / "md-allow"
+            p_alpha = base / "ws" / "alpha-excl"
+            p_star_re = base / "ws" / "star-reexcl"
+            for d in (p_allow, p_alpha, p_star_re):
+                _init_git_repo(d)
+                (d / "docs" / "candidates" / "chatgpt").mkdir(parents=True, exist_ok=True)
+            proj_cfg = _write_json(base / "projects.json", {
+                "projects": [
+                    {
+                        "id": "md-allow", "name": "MD Approved Only", "root": str(p_allow.resolve()),
+                        "exclude": ["*.md", "!docs/candidates/chatgpt/approved.md"],
+                        "candidate_directory": "docs/candidates/chatgpt",
+                    },
+                    {
+                        "id": "alpha-excl", "name": "Alnum Excluded", "root": str(p_alpha.resolve()),
+                        "exclude": ["[a-z0-9]*"],
+                    },
+                    {
+                        "id": "star-reexcl", "name": "Star Re-excluded", "root": str(p_star_re.resolve()),
+                        "exclude": ["*", "!docs", "*"],
+                    },
+                ]
+            })
+            acc_cfg = self._make_access_config(base)
+            file_cfg, exp_cfg, chunk_cfg = self._make_file_configs(base, save_enabled=False, export_enabled=False, chunked_enabled=False)
+            argv = [
+                sys.executable, "-B", str(rt / "run_release.py"),
+                "--access-config", str(acc_cfg),
+                "--config", str(proj_cfg),
+                "--history-policy-mode", "v1",
+                "--file-config", str(file_cfg),
+                "--file-export-config", str(exp_cfg),
+                "--chunked-export-config", str(chunk_cfg),
+            ]
+            plist_path = root / "v1.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "Label": "com.syn.v1", "ProgramArguments": argv, "WorkingDirectory": str(rt),
+            }))
+            prof = {
+                "host_id": "v1-r4", "display_name": "V1 R4",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "origin_plist": str(plist_path), "origin_label": "com.syn.v1",
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }
+            args_str = " ".join(argv).strip()
+            # 1) Process started AFTER initial config write (all 3 disabled)
+            start_utc = (datetime.now(timezone.utc) + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            with mock.patch("ops.inspect_host._launchctl_pid", return_value=777), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(start_utc, args_str)), \
+                 mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                 mock.patch("ops.inspect_host._http_probe", return_value=401):
+                s1 = inspect_host(prof, write_snapshot=False)
+            self.assertTrue(s1["health"]["ok"], s1["health"])
+            # md-allow MUST be in candidate_markdown (approved.md is carved out!)
+            self.assertEqual(s1["capabilities"]["candidate_markdown"]["authorized_project_ids"], ["md-allow"])
+            p_md = next(p for p in s1["projects"] if p["id"] == "md-allow")
+            self.assertEqual(p_md["candidate_scope_mode"], "restricted_allowlist")
+            # alpha-excl ([a-z0-9]*) MUST stay file-accessible (e.g. _shared.md readable!) while star-reexcl is all_excluded!
+            self.assertEqual(s1["capabilities"]["project_files_read"]["authorized_project_ids"], ["alpha-excl", "md-allow"])
+            self.assertEqual(s1["capabilities"]["project_files_read"]["excluded_all_files_project_ids"], ["star-reexcl"])
+
+            # 2) Edit startup-frozen file configs to enabled=True AFTER process start time (without restart!)
+            earlier_start = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            for p in (file_cfg, exp_cfg, chunk_cfg):
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                doc["enabled"] = True
+                if p == file_cfg:
+                    doc["spool_roots"] = [str(base / "priv-infra" / "spool")]
+                    doc["sources"] = {"files.example.com": None}
+                _write_json(p, doc)
+            with mock.patch("ops.inspect_host._launchctl_pid", return_value=777), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(earlier_start, args_str)), \
+                 mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                 mock.patch("ops.inspect_host._http_probe", return_value=401):
+                s2 = inspect_host(prof, write_snapshot=False)
+            self.assertFalse(s2["health"]["ok"])
+            self.assertIn("startup_config_modified_after_process_start:file_config", s2["health"]["issues"])
+            for cid in ("native_file_save", "original_file_export", "chunked_file_export"):
+                self.assertEqual(s2["capabilities"][cid]["mode"], "disk_enabled_pending_restart")
+                self.assertEqual(s2["capabilities"][cid]["live_activation_status"], "pending_restart_config_modified_after_start")
+                self.assertFalse(s2["capabilities"][cid]["live_tool_registration_verified"])
+
+            # 3) Unparseable process start time ("synthetic") MUST NOT claim startup-frozen capabilities as live "enabled"!
+            with mock.patch("ops.inspect_host._launchctl_pid", return_value=777), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=("synthetic", args_str)), \
+                 mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                 mock.patch("ops.inspect_host._http_probe", return_value=401):
+                s3 = inspect_host(prof, write_snapshot=False)
+            for cid in ("native_file_save", "original_file_export", "chunked_file_export"):
+                self.assertEqual(s3["capabilities"][cid]["mode"], "disk_configured_unverified")
+                self.assertEqual(s3["capabilities"][cid]["live_activation_status"], "disk_configured_unverified_startup_time")
+
+    def test_22_r4_remembered_peer_watermark_survives_delayed_or_reverted_peer_probe(self) -> None:
+        """Closes R3 Finding 4: viewer remembers newer peer receipt even if probe vanishes or reverts."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-peerwm-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            wm = root / "out" / ".observed-watermarks.json"
+            rt_a, _, argv_a = self._build_v2_fixture(root / "ha")
+            rt_b, _, argv_b = self._build_v2_fixture(root / "hb")
+            prof_a = {
+                "host_id": "demo-a", "display_name": "Demo A",
+                "runtime_dir": str(rt_a), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out"),
+            }
+            prof_b = {
+                "host_id": "demo-b", "display_name": "Demo B",
+                "runtime_dir": str(rt_b), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out-b"),
+            }
+            snap_a1 = inspect_host(prof_a, direct_argv=argv_a, skip_live_service_checks=True)
+            inspect_host(prof_b, direct_argv=argv_b, skip_live_service_checks=True)
+            now = datetime.now(timezone.utc) + timedelta(seconds=1)
+            write_acceptance_record(state_dir, {
+                "host_id": "demo-a", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": snap_a1["runtime"]["content_fingerprint"],
+                "verified_policy_digest": snap_a1["policy"]["host_security_boundary_digest"],
+                "verified_item_scope_digest": snap_a1["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+                "sample_summary": "a1 ok", "report_path": "private/a1.md",
+            })
+
+            # Build newer demo-a #2 (revoking proj-a codex) NOT YET delivered locally
+            snap_a2 = json.loads(json.dumps(snap_a1))
+            snap_a2["snapshot_seq"] = 2
+            snap_a2["captured_at_utc"] = (now + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            snap_a2["project_sources"]["proj-a"]["codex"]["authorized"] = False
+            snap_a2["project_sources"]["proj-a"]["codex"]["item_scope_digest"] = "e" * 64
+            snap_a2 = with_self_sha256(snap_a2)
+
+            probe_b_path = state_dir / "sync-probes" / "demo-b.json"
+            def _write_probe(target_snap):
+                _write_json(probe_b_path, with_self_sha256({
+                    "schema_version": 1, "host_id": "demo-b",
+                    "written_at_utc": (now + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "observed_peer_snapshots": {
+                        "demo-a": {
+                            "snapshot_seq": target_snap["snapshot_seq"],
+                            "captured_at_utc": target_snap["captured_at_utc"],
+                            "self_sha256": target_snap["self_sha256"],
+                        }
+                    },
+                }))
+
+            # 1) Baseline: peer cites #1 -> green
+            _write_probe(snap_a1)
+            m1 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm), self.releases_doc, now_utc=now + timedelta(seconds=4))
+            self.assertEqual(next(h for h in m1["hosts"] if h["host_id"] == "demo-a")["matrix"]["proj-a"]["codex"]["status"], "passed_real")
+            self.assertTrue(m1["summary"]["all_hosts_match_stable"])
+
+            # 2) Peer cites #2 -> stale AND remembered max_seq becomes 2!
+            _write_probe(snap_a2)
+            m2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm), self.releases_doc, now_utc=now + timedelta(seconds=4))
+            self.assertEqual(next(h for h in m2["hosts"] if h["host_id"] == "demo-a")["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m2["summary"]["all_hosts_match_stable"])
+            self.assertEqual(json.loads(wm.read_text(encoding="utf-8"))["hosts"]["demo-a"]["max_seq"], 2)
+
+            # 3) Peer probe temporarily vanishes -> MUST STAY STALE (never flips back green!)
+            probe_b_path.unlink()
+            m3 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm), self.releases_doc, now_utc=now + timedelta(seconds=4))
+            ha3 = next(h for h in m3["hosts"] if h["host_id"] == "demo-a")
+            self.assertEqual(ha3["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m3["summary"]["all_hosts_match_stable"])
+            self.assertTrue(any(w["code"] == "remembered_peer_receipt_ahead_of_local_snapshot" for w in ha3["sync_warnings"]))
+
+            # 4) Peer probe reverts to older #1 -> MUST STILL STAY STALE!
+            _write_probe(snap_a1)
+            m4 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm), self.releases_doc, now_utc=now + timedelta(seconds=4))
+            self.assertEqual(next(h for h in m4["hosts"] if h["host_id"] == "demo-a")["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m4["summary"]["all_hosts_match_stable"])
+
+            # 5) Real demo-a #2 arrives -> resolves cleanly with 0 warnings!
+            _write_json(state_dir / "hosts" / "demo-a" / "snapshot.json", snap_a2)
+            _write_probe(snap_a2)
+            m5 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm), self.releases_doc, now_utc=now + timedelta(seconds=4))
+            ha5 = next(h for h in m5["hosts"] if h["host_id"] == "demo-a")
+            self.assertEqual(ha5["sync_warnings"], [])
+            self.assertEqual(ha5["matrix"]["proj-a"]["codex"]["status"], "not_authorized")
+            self.assertTrue(m5["summary"]["all_hosts_match_stable"])
+
+    def test_23_r4_failed_refresh_redraws_verified_dashboard_and_corrupt_local_marker_check_release(self) -> None:
+        """Closes R3 Finding 5: failed refresh updates verified HTML/targets to stale; corrupt local marker fails check-release."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-refresh-") as td:
+            root = Path(td).resolve()
+            base = root / "h1"
+            rt, argv = self._build_v1_fixture(base)
+            state_dir = root / "state"
+            out_dir = root / "private-view"
+            plist_path = root / "syn.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "Label": "com.syn.fix", "ProgramArguments": argv, "WorkingDirectory": str(rt), "ProcessType": "Background",
+            }))
+            prof_path = _write_json(root / "prof.json", {
+                "host_id": "fixture", "display_name": "Fixture",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "origin_plist": str(plist_path), "origin_label": "com.syn.fix",
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            })
+            args_str = " ".join(argv).strip()
+            valid_lstart = (datetime.now() + timedelta(seconds=5)).strftime("%a %b %d %H:%M:%S %Y")
+
+            with mock.patch("ops.inspect_host._launchctl_pid", return_value=4242), \
+                 mock.patch("ops.inspect_host._ps_process_info", return_value=(valid_lstart, args_str)), \
+                 mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                 mock.patch("ops.inspect_host._http_probe", return_value=401):
+                self.assertEqual(ops_cli_main(["refresh", "--profile", str(prof_path), "--no-materialize"]), 0)
+                snap = json.loads((state_dir / "hosts" / "fixture" / "snapshot.json").read_text(encoding="utf-8"))
+                write_acceptance_record(state_dir, {
+                    "host_id": "fixture", "target_type": "capability", "capability_id": "project_files_read",
+                    "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "verified_runtime_fingerprint": snap["runtime"]["content_fingerprint"],
+                    "verified_policy_digest": snap["policy"]["host_security_boundary_digest"],
+                    "verified_item_scope_digest": snap["capabilities"]["project_files_read"]["capability_scope_digest"],
+                    "tested_projects": ["proj-b"], "sample_summary": "ok", "report_path": "private/cap.md",
+                })
+                self.assertEqual(ops_cli_main(["render", "--profile", str(prof_path), "--no-materialize"]), 0)
+                before_targets = json.loads((out_dir / "acceptance-targets.json").read_text(encoding="utf-8"))
+                self.assertTrue(before_targets["summary"]["all_hosts_match_stable"])
+                self.assertFalse(any(t.get("capability_id") == "project_files_read" for t in before_targets["acceptance_targets"]))
+
+                # Pollute runtime -> failed refresh exits 1, does NOT overwrite shared snapshot, AND redraws verified local view to stale!
+                (rt / ".DS_Store").write_bytes(b"junk")
+                rc_fail = ops_cli_main(["refresh", "--profile", str(prof_path), "--no-materialize"])
+                self.assertEqual(rc_fail, 1)
+                after_targets = json.loads((out_dir / "acceptance-targets.json").read_text(encoding="utf-8"))
+                self.assertFalse(after_targets["summary"]["all_hosts_match_stable"])
+                self.assertTrue(any(t.get("capability_id") == "project_files_read" for t in after_targets["acceptance_targets"]))
+                self.assertFalse(after_targets["hosts"][0]["local_inspect_status"]["last_attempt_ok"])
+
+                # Unverified new output dir on failed refresh MUST NOT create any files!
+                brand_new_out = root / "unverified-out"
+                rc_fail2 = ops_cli_main(["refresh", "--profile", str(prof_path), "--output-dir", str(brand_new_out), "--no-materialize"])
+                self.assertEqual(rc_fail2, 1)
+                self.assertFalse(brand_new_out.exists())
+
+            # Tamper .local-inspect-status.json (valid JSON, wrong self_sha256!) -> cached check-release MUST fail closed!
+            st_path = out_dir / ".local-inspect-status.json"
+            damaged = json.loads(st_path.read_text(encoding="utf-8"))
+            damaged["last_error_codes"] = ["tampered"]
+            st_path.write_text(json.dumps(damaged), encoding="utf-8")
+            import io
+            from contextlib import redirect_stdout
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_chk = ops_cli_main(["check-release", "--profile", str(prof_path)])
+            self.assertEqual(rc_chk, 0)
+            chk_doc = json.loads(buf.getvalue())
+            self.assertFalse(chk_doc["up_to_date"])
+            self.assertTrue(chk_doc["recent_local_inspect_failed"])
+            self.assertEqual(chk_doc["action_required"], "investigate_recent_local_inspect_failure")
+            self.assertIn("corrupt_local_inspect_status", chk_doc["recent_local_inspect_error_codes"])
+
+    def test_24_r4_offline_write_boundaries_fail_closed_per_host_excludes_and_v057_compat(self) -> None:
+        """Closes R3 Finding 6 & v0.5.7 rollback probe compatibility."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-off-") as td:
+            root = Path(td).resolve()
+            # 1) Empty state_dir without --allow-unverified-offline-bootstrap MUST fail closed on offline render/probe!
+            empty_state = root / "empty-state"
+            empty_state.mkdir()
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(empty_state), "--output-dir", str(root / "out1"), "--no-materialize"]),
+                1,
+            )
+            self.assertFalse((root / "out1").exists())
+            self.assertEqual(
+                ops_cli_main(["probe-sync", "--state-dir", str(empty_state), "--host-id", "off-h", "--no-materialize"]),
+                1,
+            )
+            self.assertFalse((empty_state / "sync-probes").exists())
+
+            # 2) Per-host project_id isolation: host-x has proj "shared" with exclude=["private"],
+            #    host-y has proj "shared" at a DIFFERENT root with exclude=[].
+            #    Writing inside host-y's root/private MUST BE REFUSED (host-x exclude MUST NOT leak to host-y)!
+            st_multi = root / "multi-state"
+            root_x = root / "ws-x" / "shared"
+            root_y = root / "ws-y" / "shared"
+            root_x.mkdir(parents=True)
+            root_y.mkdir(parents=True)
+            for hid, proot, excl in (("host-x", root_x, ["private"]), ("host-y", root_y, [])):
+                snap = with_self_sha256({
+                    "schema_version": 1, "acceptance_contract_version": "v1", "snapshot_seq": 1,
+                    "captured_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "host_id": hid, "display_name": hid,
+                    "runtime": {"runtime_binding_verified": True, "verified_clean": True, "content_fingerprint": self.candidate_fp, "bundle_mode": "candidate"},
+                    "policy": {"mode": "v1", "full_policy_digest": "a" * 64, "host_security_boundary_digest": "a" * 64},
+                    "boundary_check": {"scope_verified": True, "state_dir_outside_all_worktrees": True, "output_dir_protected_from_mcp": True},
+                    "projects": [{"id": "shared", "name": "Shared", "root": str(proot), "exclude": excl}],
+                    "sources": {}, "project_sources": {}, "capabilities": {}, "health": {"ok": True, "issues": []},
+                })
+                _write_json(st_multi / "hosts" / hid / "snapshot.json", snap)
+            # host-y's private/ is NOT excluded -> render into root_y/private/view MUST BE REFUSED!
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root_y / "private" / "view"), "--no-materialize"]),
+                1,
+            )
+            self.assertFalse((root_y / "private" / "view").exists())
+            # host-x's private/ IS excluded -> render into root_x/private/view IS ALLOWED!
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root_x / "private" / "view"), "--no-materialize"]),
+                0,
+            )
+
+            # 3) Corrupt snapshot in state_dir MUST cause offline write boundary check to fail closed!
+            (st_multi / "hosts" / "host-y" / "snapshot.json").write_text("{broken", encoding="utf-8")
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root / "safe-out"), "--no-materialize"]),
+                1,
+            )
+
+            # 4) Official rollback package v0.5.7 compatibility check (built from frozen versions/0.5.7)
+            src057 = REPO_ROOT / "versions" / "0.5.7"
+            spec057 = json.loads((src057 / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+            out057 = root / "built-057"
+            cmd = [
+                sys.executable, "-B", str(src057 / "tools" / "build_file_release.py"),
+                "--source", str(src057), "--output", str(out057), "--snapshot-id", spec057["snapshot_id"],
+            ]
+            for item in spec057["include"]:
+                cmd.extend(["--include", item])
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            rt057 = out057 / "candidate"
+            p057 = root / "ws057" / "proj-a"
+            _init_git_repo(p057)
+            cfg057 = _write_json(root / "p057.json", {"projects": [{"id": "proj-a", "name": "P57", "root": str(p057), "exclude": ["private"]}]})
+            acc057 = self._make_access_config(root / "acc057")
+            argv057 = [
+                sys.executable, "-B", str(rt057 / "run_release.py"),
+                "--access-config", str(acc057), "--config", str(cfg057), "--history-policy-mode", "v1",
+            ]
+            snap57 = inspect_host({
+                "host_id": "h-057", "display_name": "Host 0.5.7",
+                "runtime_dir": str(rt057), "python_bin": sys.executable,
+                "state_dir": str(root / "state057"), "output_dir": str(root / "out057"),
+            }, direct_argv=argv057, skip_live_service_checks=True)
+            self.assertTrue(snap57["health"]["ok"], snap57["health"])
+            self.assertTrue(snap57["boundary_check"]["scope_verified"])
+            self.assertEqual(len(snap57["projects"]), 1)
+            rel57 = check_host_release(self.releases_doc, snap57, is_live_check=True)
+            self.assertEqual(rel57["live_version"], "0.5.7")
+            self.assertEqual(rel57["action_required"], "upgrade_to_current_stable")
 
 
 if __name__ == "__main__":

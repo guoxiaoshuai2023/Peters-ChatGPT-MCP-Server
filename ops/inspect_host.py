@@ -21,8 +21,10 @@ Design invariants:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -37,6 +39,7 @@ from .common import (
     atomic_write_json,
     check_target_boundary,
     compute_ops_tool_provenance,
+    parse_utc,
     paths_overlap,
     read_json_strict,
     utc_iso,
@@ -118,7 +121,51 @@ def main():
         }
 
     from peters_mcp.agent_history_policy import AgentPolicy
-    from peters_mcp.catalog import Catalog, path_excluded
+    from peters_mcp.catalog import Catalog
+    try:
+        from peters_mcp.catalog import path_excluded
+    except ImportError:
+        from fnmatch import fnmatchcase as _fnmatchcase
+        def path_excluded(parts, patterns, *, positive_only=False):
+            if not parts or not patterns:
+                return False
+            folded = tuple(part.casefold() for part in parts)
+            length = len(folded)
+            for depth in range(1, length + 1):
+                prefix = "/".join(folded[:depth])
+                name = folded[depth - 1]
+                matched = []
+                for pattern in patterns:
+                    if pattern.startswith("!"):
+                        if positive_only:
+                            continue
+                        allow = tuple(part.casefold() for part in pattern[1:].split("/") if part)
+                        allow_len = len(allow)
+                        if allow_len and length >= allow_len and folded[:allow_len] == allow:
+                            allow_prefix = "/".join(allow)
+                            matched = [pf for pf in matched if not (depth <= allow_len or _fnmatchcase(allow_prefix, pf))]
+                    else:
+                        pf = pattern.casefold()
+                        if _fnmatchcase(prefix, pf) or _fnmatchcase(name, pf):
+                            matched.append(pf)
+                if matched:
+                    return True
+            return False
+
+    # Collect mtime metadata for startup-frozen config files (never hot-reloaded without restart!)
+    startup_config_mtimes = {}
+    for cfg_key, cfg_path in (
+        ("access_config", ns.access_config),
+        ("file_config", ns.file_config),
+        ("file_export_config", ns.file_export_config),
+        ("chunked_export_config", ns.chunked_export_config),
+    ):
+        if cfg_path is not None:
+            try:
+                st = Path(cfg_path).stat()
+                startup_config_mtimes[cfg_key] = float(st.st_mtime)
+            except OSError:
+                startup_config_mtimes[cfg_key] = None
 
     mode = ns.history_policy_mode
     lint_findings = []
@@ -352,42 +399,103 @@ def main():
         invalid_wts = [w for w in wt_list if w.get("state") != "valid"]
         auth_kind = "repository" if proj.repository_id is not None else "directory"
 
-        # Match candidates.py lines 53-68 EXACTLY:
+        # Match candidates.py lines 53-76 and catalog.py path_excluded semantics EXACTLY:
         # v2 defaults None -> docs/candidates/chatgpt; v1 requires explicit candidate_directory!
         if mode == "v2":
             eff_cand_dir = proj.candidate_directory or "docs/candidates/chatgpt"
         else:
             eff_cand_dir = proj.candidate_directory
+
+        def _is_valid_candidate_filename(fname):
+            return bool(
+                fname.endswith(".md")
+                and len(fname.encode("utf-8")) <= 160
+                and len(fname) > 3
+                and all(c.isalnum() or c in "-_" for c in fname[:-3])
+                and fname.casefold() not in {"agents.md", "claude.md", "skill.md"}
+            )
+
+        candidate_scope_mode = "disabled"
         if eff_cand_dir is not None:
             cand_parts = tuple(p for p in eff_cand_dir.strip("/").split("/") if p)
-            cand_probe_files = ("example.md", "report-1.md", "a.md", "0.md")
-            cand_excluded = bool(
-                not cand_parts
-                or path_excluded(cand_parts, proj.exclude)
-                or all(path_excluded((*cand_parts, fn), proj.exclude) for fn in cand_probe_files)
-            )
-            candidate_enabled = not cand_excluded
+            if not cand_parts or path_excluded(cand_parts, proj.exclude):
+                candidate_enabled = False
+                candidate_scope_mode = "excluded_directory"
+            else:
+                cand_folded = tuple(p.casefold() for p in cand_parts)
+                cand_prefix = "/".join(cand_folded)
+                # Extract every concrete valid .md filename explicitly carved out via !allowlist directly under cand_parts
+                allowlist_cand_files = []
+                for pat in proj.exclude:
+                    if not pat.startswith("!"):
+                        continue
+                    aparts = tuple(p for p in pat[1:].strip("/").split("/") if p)
+                    if len(aparts) == len(cand_parts) + 1 and tuple(p.casefold() for p in aparts[:-1]) == cand_folded:
+                        if _is_valid_candidate_filename(aparts[-1]):
+                            allowlist_cand_files.append(aparts[-1])
+                base_cand_probes = ("example.md", "report-1.md", "a.md", "0.md", "_draft.md", "-draft.md", "z9.md")
+                all_cand_probes = tuple(dict.fromkeys([*allowlist_cand_files, *base_cand_probes]))
+                allowed_probes = [fn for fn in all_cand_probes if not path_excluded((*cand_parts, fn), proj.exclude)]
+                if allowed_probes:
+                    candidate_enabled = True
+                    if all(path_excluded((*cand_parts, fn), proj.exclude) for fn in base_cand_probes):
+                        candidate_scope_mode = "restricted_allowlist"
+                    elif any(path_excluded((*cand_parts, fn), proj.exclude) for fn in base_cand_probes):
+                        candidate_scope_mode = "partial_exclude"
+                    else:
+                        candidate_scope_mode = "full"
+                else:
+                    # Only declare candidate_markdown provably disabled if a blanket pattern excludes ALL .md files
+                    # under cand_parts (and zero !allowlist carve-outs survived above). Otherwise keep enabled as
+                    # partial_exclude_unverified so complex partial globs NEVER silently drop an acceptance target!
+                    blanket_md_pats = {
+                        "*", "**", "*.md", "*.*",
+                        f"{cand_prefix}/*", f"{cand_prefix}/**", f"{cand_prefix}/*.md", f"{cand_prefix}/*.*",
+                    }
+                    has_blanket_md = any(
+                        (not pat.startswith("!")) and (
+                            pat.casefold() in blanket_md_pats
+                            or (len(pat) > 0 and set(pat) == {"*"})
+                        )
+                        for pat in proj.exclude
+                    )
+                    if has_blanket_md:
+                        candidate_enabled = False
+                        candidate_scope_mode = "excluded_all_markdown"
+                    else:
+                        candidate_enabled = True
+                        candidate_scope_mode = "partial_exclude_unverified"
         else:
             candidate_enabled = False
+            candidate_scope_mode = "not_configured"
 
-        # Detect blanket all-files exclude (e.g. exclude: ["*"] or ["**"] with no !allowlist exceptions)
-        # using structurally diverse filenames so partial excludes like ["*.txt"] or ["_*.md"] stay accessible.
-        has_allow_rule = any(p.startswith("!") for p in proj.exclude)
-        all_excl_probes = (
-            ("README.md",),
-            ("alpha.json",),
-            ("beta.py",),
-            ("gamma.txt",),
-            ("Makefile",),
-            ("a",),
-            ("0",),
-            ("dir1", "file1.md"),
-            ("sub", "item.bin"),
-        )
-        files_all_excluded = bool(
-            not has_allow_rule
-            and all(path_excluded(parts, proj.exclude) for parts in all_excl_probes)
-        )
+        # Exact mathematical test for files_all_excluded under catalog.py path_excluded:
+        # ONLY a pure-"*" positive rule ("*", "**", ...) matches every valid UTF-8 filename.
+        # Even then, any surviving !allowlist carve-out keeps files accessible!
+        has_universal_star = any((not p.startswith("!")) and len(p) > 0 and set(p) == {"*"} for p in proj.exclude)
+        surviving_allowlist = False
+        if has_universal_star:
+            for pat in proj.exclude:
+                if not pat.startswith("!"):
+                    continue
+                aparts = tuple(p for p in pat[1:].strip("/").split("/") if p)
+                if aparts and (
+                    not path_excluded(aparts, proj.exclude)
+                    or not path_excluded((*aparts, "probe.md"), proj.exclude)
+                ):
+                    surviving_allowlist = True
+                    break
+        files_all_excluded = bool(has_universal_star and not surviving_allowlist)
+        if files_all_excluded:
+            files_scope_mode = "all_excluded"
+        elif proj.exclude:
+            common_file_probes = (("README.md",), ("notes.txt",), ("_shared.md",), ("-note.md",), ("Makefile",), ("0",))
+            if any(path_excluded(parts, proj.exclude) for parts in common_file_probes):
+                files_scope_mode = "partial_exclude_restricted"
+            else:
+                files_scope_mode = "partial_exclude"
+        else:
+            files_scope_mode = "full"
 
         # Collect ALL valid worktree roots + project root for boundary protection checks
         wt_roots = sorted({str(proj.root.resolve()), *(str(Path(w["root"]).resolve()) for w in valid_wts if w.get("root"))})
@@ -424,7 +532,9 @@ def main():
             "allow_hidden": list(proj.allow_hidden),
             "candidate_directory": eff_cand_dir,
             "candidate_enabled": candidate_enabled,
+            "candidate_scope_mode": candidate_scope_mode,
             "files_all_excluded": files_all_excluded,
+            "files_scope_mode": files_scope_mode,
             "valid_worktrees": valid_worktree_identities,
             "workspace_fingerprint": info.get("fingerprint"),
             "mode": mode,
@@ -440,7 +550,9 @@ def main():
             "allow_hidden": list(proj.allow_hidden),
             "candidate_directory": eff_cand_dir,
             "candidate_enabled": candidate_enabled,
+            "candidate_scope_mode": candidate_scope_mode,
             "files_all_excluded": files_all_excluded,
+            "files_scope_mode": files_scope_mode,
             "worktree_count": len(wt_list),
             "valid_worktree_count": len(valid_wts),
             "valid_worktree_ids": valid_worktree_ids,
@@ -762,6 +874,7 @@ def main():
         "ok": True,
         "port": ns.port,
         "unrecognized_server_args_count": unrecognized_count,
+        "startup_config_mtimes": startup_config_mtimes,
         "policy": {
             "mode": mode,
             "full_policy_digest": raw_policy_digest,
@@ -927,57 +1040,107 @@ def _best_effort_git_worktrees(repo_root: Path) -> list[str]:
         return []
 
 
-def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Collect known project/worktree scopes from existing snapshots & verified local status."""
-    by_pid: dict[str, dict[str, Any]] = {}
+def _parse_process_started_epoch(started_at: str | None) -> tuple[float | None, bool]:
+    """Parse macOS `ps -o lstart=` (1s precision) or ISO-8601 UTC timestamp -> (epoch, has_subsecond)."""
+    if not isinstance(started_at, str) or not started_at.strip():
+        return None, False
+    raw = started_at.strip()
+    # 1. Try ISO-8601 UTC (supports subsecond precision in tests/automation)
+    try:
+        dt = parse_utc(raw)
+        has_sub = "." in raw
+        return dt.timestamp(), has_sub
+    except ValueError:
+        pass
+    # 2. Try standard macOS `ps -ww -o lstart=` ctime format: "Sun Nov 29 04:36:11 2026"
+    try:
+        dt_local = datetime.strptime(raw, "%a %b %d %H:%M:%S %Y").astimezone()
+        return dt_local.timestamp(), False
+    except ValueError:
+        return None, False
 
-    def _merge(pid: str, exclude: list[str], roots: list[str]) -> None:
-        entry = by_pid.setdefault(pid, {"project_id": pid, "exclude": list(exclude), "roots": set()})
-        if exclude and not entry["exclude"]:
-            entry["exclude"] = list(exclude)
-        for r in roots:
-            if r:
-                entry["roots"].add(str(Path(r).expanduser().resolve()))
 
-    # 1. Previously verified local worktree scopes (if present and intact)
+def _config_modified_after_start(cfg_mtime: float | None, proc_start: float, has_subsecond: bool) -> bool:
+    if cfg_mtime is None:
+        return False
+    if has_subsecond:
+        return cfg_mtime > proc_start
+    # lstart truncates down to whole seconds; require a strictly later whole second to avoid same-second false positives
+    return math.floor(cfg_mtime) > math.floor(proc_start)
+
+
+def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect isolated per-(host, project) scopes from verified snapshots & local status.
+
+    Never merges different hosts' projects by project_id (preserving each host's exact exclude rules!),
+    and records explicit errors on corrupt/unverified snapshots so offline boundary checks fail closed.
+    """
+    scopes: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    # 1. Previously verified local worktree scopes (only if intact & self-signed)
     if output_dir is not None:
         local_st = output_dir / ".local-inspect-status.json"
         if local_st.is_file() and not local_st.is_symlink():
             try:
                 doc = read_json_strict(local_st)
-                if verify_self_sha256(doc) and isinstance(doc.get("worktree_scopes"), list):
+                if (
+                    verify_self_sha256(doc)
+                    and doc.get("verified_output_dir") == str(output_dir.expanduser().resolve())
+                    and isinstance(doc.get("worktree_scopes"), list)
+                ):
+                    lhid = str(doc.get("host_id") or "local")
                     for sc in doc["worktree_scopes"]:
-                        if isinstance(sc, dict) and sc.get("project_id"):
-                            _merge(str(sc["project_id"]), list(sc.get("exclude") or []), list(sc.get("roots") or []))
+                        if isinstance(sc, dict) and sc.get("project_id") and sc.get("roots"):
+                            roots = sorted({str(Path(r).expanduser().resolve()) for r in sc["roots"] if r})
+                            if roots:
+                                scopes.append({
+                                    "project_id": f"{lhid}:{sc['project_id']}",
+                                    "exclude": list(sc.get("exclude") or []),
+                                    "roots": roots,
+                                })
             except Exception:
                 pass
 
-    # 2. All valid host snapshots present in state_dir (plus best-effort linked git worktrees on this host)
+    # 2. All host snapshots present in state_dir (fail closed on corrupt/unverified snapshots!)
     hosts_root = state_dir / "hosts"
-    if hosts_root.is_dir() and not hosts_root.is_symlink():
-        for entry in sorted(hosts_root.iterdir()):
-            if entry.name.startswith(".") or not entry.is_dir() or entry.is_symlink():
-                continue
-            snap_path = entry / "snapshot.json"
-            if not snap_path.is_file() or snap_path.is_symlink():
-                continue
-            try:
-                snap = read_json_strict(snap_path)
-                if not verify_self_sha256(snap):
+    if os.path.lexists(hosts_root):
+        if not hosts_root.is_dir() or hosts_root.is_symlink():
+            errors.append("hosts_dir_invalid_or_symlink")
+        else:
+            for entry in sorted(hosts_root.iterdir()):
+                if entry.name.startswith("."):
                     continue
-                for p in snap.get("projects") or []:
-                    if not isinstance(p, dict) or not p.get("id") or not p.get("root"):
+                if not entry.is_dir() or entry.is_symlink():
+                    errors.append(f"host_entry_invalid:{entry.name}")
+                    continue
+                hid = entry.name
+                snap_path = entry / "snapshot.json"
+                if not os.path.lexists(snap_path):
+                    continue
+                try:
+                    snap = read_json_strict(snap_path)
+                    if not verify_self_sha256(snap):
+                        errors.append(f"corrupt_snapshot_digest:{hid}")
                         continue
-                    proot = Path(str(p["root"])).expanduser().resolve()
-                    roots = [str(proot), *_best_effort_git_worktrees(proot)]
-                    _merge(str(p["id"]), list(p.get("exclude") or []), roots)
-            except Exception:
-                continue
+                    bchk = snap.get("boundary_check") or {}
+                    if bchk.get("scope_verified") is not True:
+                        errors.append(f"unverified_snapshot_scope:{hid}")
+                        continue
+                    for p in snap.get("projects") or []:
+                        if not isinstance(p, dict) or not p.get("id") or not p.get("root"):
+                            continue
+                        proot = Path(str(p["root"])).expanduser().resolve()
+                        roots = sorted({str(proot), *_best_effort_git_worktrees(proot)})
+                        scopes.append({
+                            "project_id": f"{hid}:{p['id']}",
+                            "exclude": list(p.get("exclude") or []),
+                            "roots": roots,
+                        })
+                except Exception:
+                    errors.append(f"unreadable_snapshot:{hid}")
 
-    return [
-        {"project_id": pid, "exclude": info["exclude"], "roots": sorted(info["roots"])}
-        for pid, info in sorted(by_pid.items())
-    ]
+    return scopes, errors
 
 
 def verify_offline_write_boundaries(
@@ -987,8 +1150,13 @@ def verify_offline_write_boundaries(
     check_state_dir: bool = True,
     check_output_dir: bool = True,
     runtime_dir: Path | None = None,
+    allow_unverified_bootstrap: bool = False,
 ) -> dict[str, Any]:
-    """Verify state_dir and/or output_dir when running offline/synthetic without a LaunchAgent plist."""
+    """Verify state_dir and/or output_dir when running offline/synthetic without a LaunchAgent plist.
+
+    Fails closed when snapshots are corrupt/unverified OR when zero verifiable scope sources exist
+    (unless allow_unverified_bootstrap=True is explicitly requested for an isolated empty fixture).
+    """
     state_dir = state_dir.expanduser().resolve()
     out_resolved = output_dir.expanduser().resolve() if output_dir is not None else None
     rt_resolved = runtime_dir.expanduser().resolve() if runtime_dir is not None else None
@@ -1001,7 +1169,18 @@ def verify_offline_write_boundaries(
         if check_output_dir and out_resolved is not None and paths_overlap(out_resolved, rt_resolved):
             raise RuntimeError(f"Refusing write: output_dir {out_resolved} overlaps runtime_dir {rt_resolved}")
 
-    scopes = _collect_offline_scopes(state_dir, out_resolved)
+    scopes, scope_errors = _collect_offline_scopes(state_dir, out_resolved)
+    if scope_errors:
+        raise RuntimeError(
+            f"Refusing offline write: cannot trust host scope boundary in {state_dir} ({', '.join(scope_errors)})"
+        )
+    if not scopes and not allow_unverified_bootstrap:
+        raise RuntimeError(
+            f"Refusing offline write without verifiable host scope boundary: no valid verified host snapshots "
+            f"found in {state_dir}. Pass --profile with origin_plist for live verification, or pass "
+            "--allow-unverified-offline-bootstrap only inside an isolated synthetic workspace."
+        )
+
     if check_state_dir:
         ok_s, iss_s = check_target_boundary(
             state_dir,
@@ -1022,6 +1201,54 @@ def verify_offline_write_boundaries(
         if not ok_o:
             raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
     return {"snapshot": None, "worktree_scopes": scopes}
+
+
+def is_local_output_verified_for_degraded_redraw(
+    output_dir: Path | None,
+    state_dir: Path,
+    runtime_dir: Path,
+    host_id: str,
+) -> bool:
+    """Return True ONLY when output_dir already holds a previously verified local view for (host_id, output_dir).
+
+    Allows `refresh` to update an existing local dashboard/targets file into a degraded warning view
+    after a live inspect failure, while still strictly refusing to create files in unverified or
+    exposed directories.
+    """
+    if output_dir is None:
+        return False
+    out_resolved = output_dir.expanduser().resolve()
+    st_resolved = state_dir.expanduser().resolve()
+    rt_resolved = runtime_dir.expanduser().resolve()
+    if paths_overlap(out_resolved, st_resolved) or paths_overlap(out_resolved, rt_resolved):
+        return False
+    status_path = out_resolved / ".local-inspect-status.json"
+    html_path = out_resolved / "dashboard.html"
+    if not status_path.is_file() or status_path.is_symlink():
+        return False
+    if not html_path.is_file() or html_path.is_symlink():
+        return False
+    try:
+        doc = read_json_strict(status_path)
+        if not verify_self_sha256(doc):
+            return False
+        if doc.get("host_id") != host_id or doc.get("verified_output_dir") != str(out_resolved):
+            return False
+        if not isinstance(doc.get("worktree_scopes"), list) or not doc["worktree_scopes"]:
+            return False
+    except Exception:
+        return False
+    prior_scopes, scope_errors = _collect_offline_scopes(st_resolved, out_resolved)
+    if scope_errors or not prior_scopes:
+        return False
+    ok_o, _ = check_target_boundary(
+        out_resolved,
+        prior_scopes,
+        allow_excluded_subdir=True,
+        forbid_overlap_with=st_resolved,
+        probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+    )
+    return ok_o
 
 
 def _try_write_local_inspect_status(
@@ -1071,7 +1298,9 @@ def _try_write_local_inspect_status(
         # Unverified current scope: ONLY update an existing previously-verified local status file
         if prev_doc is None:
             return
-        prior_scopes = _collect_offline_scopes(state_dir, output_dir)
+        prior_scopes, scope_errors = _collect_offline_scopes(state_dir, output_dir)
+        if scope_errors or not prior_scopes:
+            return
         ok_o, _ = check_target_boundary(
             output_dir,
             prior_scopes,
@@ -1272,11 +1501,90 @@ def inspect_host(
     policy_info = probe_result.get("policy") or {}
     if policy_info.get("lint_findings"):
         issues.append("policy_lint_findings")
-    for cap_id, cap in (probe_result.get("capabilities") or {}).items():
+    capabilities_map = probe_result.get("capabilities") or {}
+    for cap_id, cap in capabilities_map.items():
         if cap.get("config_error_code"):
             issues.append(f"capability_config_error:{cap_id}")
     if probe_result.get("unrecognized_server_args_count", 0) > 0:
         issues.append(f"unrecognized_server_args_count:{probe_result['unrecognized_server_args_count']}")
+
+    # Annotate hot-reloaded vs startup-frozen capabilities & detect post-startup disk config drift!
+    proc_start_epoch, proc_start_has_subsec = _parse_process_started_epoch(started_at)
+    startup_mtimes = probe_result.get("startup_config_mtimes") or {}
+    startup_config_checks: dict[str, dict[str, Any]] = {}
+    for cfg_key, mtime_val in sorted(startup_mtimes.items()):
+        mtime_utc = (
+            utc_iso(datetime.fromtimestamp(mtime_val, tz=timezone.utc), subsecond=True)
+            if isinstance(mtime_val, (int, float))
+            else None
+        )
+        if skip_live_service_checks:
+            predates = None
+            status_label = "offline_disk_config"
+        elif proc_start_epoch is None:
+            predates = None
+            status_label = "process_start_time_unverified"
+        elif mtime_val is None:
+            predates = False
+            status_label = "config_mtime_unreadable"
+            issues.append(f"startup_config_mtime_unreadable:{cfg_key}")
+        elif _config_modified_after_start(mtime_val, proc_start_epoch, proc_start_has_subsec):
+            predates = False
+            status_label = "modified_after_process_start"
+            issues.append(f"startup_config_modified_after_process_start:{cfg_key}")
+        else:
+            predates = True
+            status_label = "predates_process_start"
+        startup_config_checks[cfg_key] = {
+            "mtime_utc": mtime_utc,
+            "predates_process_start": predates,
+            "status": status_label,
+        }
+
+    for cap_id in ("project_files_read", "candidate_markdown", "agent_history"):
+        cap = capabilities_map.get(cap_id)
+        if isinstance(cap, dict):
+            cap["activation_model"] = "hot_reloaded"
+            cap["live_activation_status"] = "hot_reloaded_active" if cap.get("enabled") else "disabled"
+
+    startup_cap_keys = {
+        "native_file_save": ("file_config",),
+        "original_file_export": ("file_export_config",),
+        "chunked_file_export": ("file_export_config", "chunked_export_config"),
+    }
+    for cap_id, req_keys in startup_cap_keys.items():
+        cap = capabilities_map.get(cap_id)
+        if not isinstance(cap, dict):
+            continue
+        cap["activation_model"] = "startup_frozen"
+        cap["live_tool_registration_verified"] = False
+        relevant = [startup_config_checks[k] for k in req_keys if k in startup_config_checks]
+        any_modified_after = any(c["status"] == "modified_after_process_start" for c in relevant)
+        any_unverified_start = any(c["status"] == "process_start_time_unverified" for c in relevant)
+        if skip_live_service_checks:
+            cap["live_activation_status"] = "offline_disk_config" if cap.get("enabled") else "disabled_on_disk"
+        elif any_modified_after:
+            cap["live_activation_status"] = "pending_restart_config_modified_after_start"
+            if cap.get("mode") == "enabled":
+                cap["mode"] = "disk_enabled_pending_restart"
+            elif cap.get("mode") == "disabled":
+                cap["mode"] = "disk_disabled_pending_restart"
+            elif cap.get("mode") == "inspection_only":
+                cap["mode"] = "inspection_only_pending_restart"
+            cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改晚于活进程启动时间，尚未重启生效"
+        elif any_unverified_start:
+            if cap.get("mode") == "enabled":
+                cap["mode"] = "disk_configured_unverified"
+                cap["live_activation_status"] = "disk_configured_unverified_startup_time"
+                cap["detail"] = (cap.get("detail") or "") + "（仅磁盘配置启用，未能解析进程启动时间或直连核验工具注册）"
+            else:
+                cap["live_activation_status"] = "disabled_on_disk"
+        else:
+            if cap.get("enabled"):
+                cap["live_activation_status"] = "disk_configured_predates_process_start"
+                cap["detail"] = (cap.get("detail") or "") + "（磁盘启动配置早于进程启动，未直连核验工具注册）"
+            else:
+                cap["live_activation_status"] = "disabled_on_disk"
 
     projects = probe_result.get("projects") or []
     worktree_scopes = probe_result.get("worktree_scopes") or []
@@ -1349,6 +1657,12 @@ def inspect_host(
             "process_type": process_type,
             "pid": pid,
             "process_started_at": started_at,
+            "process_started_at_utc": (
+                utc_iso(datetime.fromtimestamp(proc_start_epoch, tz=timezone.utc), subsecond=proc_start_has_subsec)
+                if proc_start_epoch is not None
+                else None
+            ),
+            "startup_config_checks": startup_config_checks,
             "plist_matches_live_process": plist_matches_live,
             "port": port,
             "http_status": http_status,
@@ -1465,6 +1779,7 @@ def verify_profile_write_boundaries(
     check_output_dir: bool = True,
     direct_argv: list[str] | None = None,
     skip_live_service_checks: bool = False,
+    allow_unverified_bootstrap: bool = False,
 ) -> dict[str, Any]:
     """Verify ACTUAL resolved state_dir and/or output_dir against live host boundaries BEFORE writing."""
     raw_state = state_dir_override if state_dir_override is not None else profile["state_dir"]
@@ -1488,6 +1803,7 @@ def verify_profile_write_boundaries(
             check_state_dir=check_state_dir,
             check_output_dir=check_output_dir,
             runtime_dir=runtime_dir,
+            allow_unverified_bootstrap=allow_unverified_bootstrap,
         )
 
     res = inspect_host(

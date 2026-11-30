@@ -52,10 +52,10 @@
 1. **版本变更**：`verified_runtime_fingerprint != live.runtime.content_fingerprint`；
 2. **权限/作用域变更**：`verified_item_scope_digest != live.item_scope_digest`（覆盖项目根目录、有效工作树增删/注销、身份钉住、排除规则、来源启用/别名/撤权、v1 授权列表与共享安全边界；正常新增对话或普通 Git 提交不会触发误失效）；
 3. **契约升级**：`acceptance_contract_version` 变更（旧契约历史输入原样保留其旧契约号，绝不静默改写为当前契约）；
-4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir` 任一项漂移或无法核实、`runtime/` 载荷校验失败、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）；
-5. **快照过期或 iCloud 同步退化**：主机快照超过时效阈值（默认 24 小时未刷新），或检测到已知对端主机缺失、对端回执领先于本地快照、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
+4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir` 任一项漂移或无法核实、`runtime/` 载荷校验失败、启动冻结型配置文件（`--file-config` / `--file-export-config` / `--chunked-export-config` / `--access-config`）修改时间晚于活进程启动时间、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）；
+5. **快照过期或 iCloud 同步退化**：主机快照超过时效阈值（默认 24 小时未刷新），或检测到已知对端主机缺失、对端回执领先于本地快照（含查看端已记住的较新对端水位）、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
 
-若当前版本与作用域下出现新的 `failed` 记录，状态立即翻红（🔴 `failed`），覆盖更早的通过记录。
+**当前作用域优先原则**：若当前版本与作用域下已存在新的有效独立记录（特别是当前作用域的 `failed` 🔴），较晚结束并按旧作用域副本回填的历史记录仅保留于 `historical_evidence` 供审计追溯，**绝不遮盖或将当前作用域的 `failed` 降级为 `stale`**。同一作用域下较晚的 `failed` 恒覆盖更早的通过记录。
 
 ---
 
@@ -70,8 +70,8 @@
 
 ### 独立验收方标准回写命令示例（强制绑定开始取证时的目标清单或冻结快照）
 
-- 推荐做法：开始验收前先保存当次的 `acceptance-targets.json`（或快照副本）并记录开始时的 `snapshot_seq` / `snapshot_self_sha256` / `item_scope_digest`，回写时传入 `--target-file <frozen-targets.json>`（或 `--snapshot-file`）并可附加 `--expect-snapshot-seq` / `--expect-snapshot-sha256` / `--expect-scope-digest` / `--expect-runtime-fingerprint` / `--expect-contract-version` 与 `--verification-started-at`。任意断言与所绑定文件/快照不一致、或 `--verified-at` 早于所绑定快照的 `captured_at_utc` 时，CLI 一律直接拒绝，绝不生成混拼事件。
-- 若使用 `--from-snapshot` 读取当前共享快照，**必须**提供验收开始前记录的 `--expect-snapshot-sha256`（或同时提供 `--expect-snapshot-seq` + `--expect-runtime-fingerprint` + `--expect-scope-digest`）；裸 `--from-snapshot` 一律拒绝。时间戳保留微秒精度，且同微秒并发冲突时按保守优先级由 `failed` 胜出。
+- 推荐做法：开始验收前先将 `acceptance-targets.json`（或快照）另存为**独立命名的冻结副本**（如 `run-A-targets.json`），回写时传入 `--target-file <run-A-targets.json>`（或 `--snapshot-file <run-A-snapshot.json>`）。
+- **可变规范路径防错绑**：直接将原地覆盖的规范文件名 `acceptance-targets.json` 或 `snapshot.json` 传给 `--target-file` / `--snapshot-file`，或使用 `--from-snapshot` 读取当前共享快照时，**必须**同时提供验收开始前记录的 `--expect-snapshot-sha256`（或同时锁定 `--expect-snapshot-seq` + `--expect-runtime-fingerprint` + `--expect-scope-digest`）；缺少开始锚点、任意断言与绑定源不一致、或 `--verified-at` / `--verification-started-at` 早于所绑定快照的 `captured_at_utc` 时，CLI 一律拒绝写入。时间戳保留微秒精度，且同微秒并发冲突时按保守优先级由 `failed` 胜出。
 - **旧契约/异常事件隔离说明**：正式账本文件一经写入保持不可变；若未来跨契约迁移时存在旧格式不合规文件触发 `corrupt_acceptance_file` 降级，应先经 Owner 批准将其完整移至本机私有归档目录保留审计证据，再以新契约重新独立复验，绝不静默丢弃或改写既有历史事件。
 
 ```sh

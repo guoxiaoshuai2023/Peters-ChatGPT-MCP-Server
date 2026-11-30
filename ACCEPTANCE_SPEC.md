@@ -52,8 +52,8 @@
 1. **版本变更**：`verified_runtime_fingerprint != live.runtime.content_fingerprint`；
 2. **权限/作用域变更**：`verified_item_scope_digest != live.item_scope_digest`（覆盖项目根目录、有效工作树增删/注销、身份钉住、排除规则、来源启用/别名/撤权、v1 授权列表与共享安全边界；正常新增对话或普通 Git 提交不会触发误失效）；
 3. **契约升级**：`acceptance_contract_version` 变更（旧契约历史输入原样保留其旧契约号，绝不静默改写为当前契约）；
-4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir` 任一项漂移或无法核实、`runtime/` 载荷校验失败、启动冻结型配置文件（`--file-config` / `--file-export-config` / `--chunked-export-config` / `--access-config`）修改时间晚于活进程启动时间、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）；
-5. **快照过期或 iCloud 同步退化**：主机快照超过时效阈值（默认 24 小时未刷新），或检测到已知对端主机缺失、对端回执领先于本地快照（含查看端已记住的较新对端水位）、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
+4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir` 任一项漂移或无法核实、`runtime/` 载荷校验失败、启动冻结型配置文件（`--file-config` / `--file-export-config` / `--chunked-export-config` / `--access-config`）修改时间晚于活进程启动时间或与 macOS 秒级启动时间处于同一秒（顺序不可判定）、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）。待重启或同秒先后不可判定的启动冻结能力不计入当前已开放 `acceptance_targets`，而是单列于 `unverified_capabilities`（无历史记录时呈 `coverage_unconfirmed`，有历史记录时恒降级为 `stale`，区分工具注册状态与运行期请求策略）；
+5. **快照过期或 iCloud 同步退化**：主机快照超过时效阈值（默认 24 小时未刷新），或检测到已知对端主机缺失、对端回执领先于本地快照（含查看端已记住的较新对端水位）、本机已观测到的未决同序不同摘要冲突（持久化于 `.observed-watermarks.json` 的 `unresolved_conflicts`，在探针暂缺或回退旧探针时仍保持降级，直至发送方产出严格更高序号的权威快照消歧）、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
 
 **当前作用域优先原则**：若当前版本与作用域下已存在新的有效独立记录（特别是当前作用域的 `failed` 🔴），较晚结束并按旧作用域副本回填的历史记录仅保留于 `historical_evidence` 供审计追溯，**绝不遮盖或将当前作用域的 `failed` 降级为 `stale`**。同一作用域下较晚的 `failed` 恒覆盖更早的通过记录。
 

@@ -657,29 +657,37 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         const cap = (h.capabilities || {})[cid] || { enabled: false, mode: "disabled", authorized_project_ids: [], acceptance_status: "not_authorized" };
         if (mode === "attention" && !isAttention(cap.acceptance_status)) continue;
         const authList = cap.authorized_project_ids || [];
+        const pendList = cap.pending_project_ids || [];
         const exclList = cap.excluded_all_files_project_ids || [];
+        const unvExclList = cap.unverified_exclude_project_ids || [];
+        const isUnverifiedStartup = !cap.enabled && isAttention(cap.acceptance_status);
         const authScope = cap.enabled
-          ? `${authList.length} 个项目：${authList.join(", ")}` + (exclList.length > 0 ? `（全排除不适用：${exclList.join(", ")}）` : "")
-          : "未开放";
+          ? `${authList.length} 个项目：${authList.join(", ")}`
+            + (exclList.length > 0 ? `（全排除不适用：${exclList.join(", ")}）` : "")
+            + (unvExclList.length > 0 ? `（复杂排除待核实：${unvExclList.join(", ")}）` : "")
+          : (isUnverifiedStartup
+            ? `生效范围未核实（待重启/核验，磁盘配置覆盖 ${pendList.length} 个项目：${pendList.join(", ") || "无"}）`
+            : "未开放");
         const testedScope = (cap.tested_projects && cap.tested_projects.length > 0)
           ? cap.tested_projects.join(", ")
-          : (cap.enabled ? "尚未登记代表性实测项目" : "—");
+          : (cap.enabled ? "尚未登记代表性实测项目" : (isUnverifiedStartup ? "待重启/核实生效状态后再验收" : "—"));
         const actNote = cap.activation_model === "startup_frozen"
-          ? `启动冻结 (${cap.live_activation_status || cap.mode})`
+          ? `启动冻结 (${cap.live_activation_status || cap.mode} · 注册=${cap.tool_registration_status || "unverified"} · 运行期=${cap.runtime_request_policy || "unknown"})`
           : (cap.activation_model === "hot_reloaded" ? "热加载生效" : "");
         cBody.appendChild(el("tr", null,
           el("td", null, el("strong", null, label), el("div", { className: "small muted" }, cap.detail || "")),
           el("td", { className: "mono" },
-            el("div", null, cap.enabled ? `✅ ${cap.mode}` : `⬛ ${cap.mode}`),
+            el("div", null, cap.enabled ? `✅ ${cap.mode}` : (isUnverifiedStartup ? `⚠️ ${cap.mode}` : `⬛ ${cap.mode}`)),
             actNote ? el("div", { className: "small muted" }, actNote) : null
           ),
           el("td", { className: "small" }, authScope),
           el("td", null, makePill(cap.acceptance_status, true, () => openDrawer(
             `${h.display_name} · 能力：${label}`,
             buildDrawerRows(cap, [
-              ["现网模式", cap.mode || "disabled"],
+              ["现网模式 / 磁盘开关", `${cap.mode || "disabled"} (disk_enabled=${String(Boolean(cap.disk_configured_enabled))})`],
               ["生效模型 / 状态", `${cap.activation_model || "unknown"} · ${cap.live_activation_status || "unknown"}`],
-              ["实际开放项目数", String(authList.length)],
+              ["工具注册 / 运行期策略", `${cap.tool_registration_status || "unknown"} · ${cap.runtime_request_policy || "unknown"}`],
+              ["实际已核实开放项目数", String(authList.length)],
               ["现网能力作用域指纹", cap.capability_scope_digest || "N/A"]
             ]),
             { kind: "cap", host_id: h.host_id, capability_id: cid }
@@ -693,9 +701,16 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       root.appendChild(sec);
     }
 
-    // 8. Pending Acceptance Targets Table
+    // 8. Pending Acceptance Targets Table (+ Unverified Pending-Restart Capabilities)
     const tRoot = document.getElementById("targets-section");
     tRoot.innerHTML = "";
+    const filteredUnverifiedCaps = (MODEL.unverified_capabilities || []).filter(u => selectedHost === "ALL" || u.host_id === selectedHost);
+    if (filteredUnverifiedCaps.length > 0) {
+      tRoot.appendChild(el("div", { className: "banner banner-warn" },
+        el("strong", null, `⚠️ 待重启 / 启动时序未核实能力（${filteredUnverifiedCaps.length} 项，未计入下方已开放验收清单）：`),
+        filteredUnverifiedCaps.map(u => `${u.display_name} · ${CAP_LABELS[u.capability_id] || u.capability_id} [${u.mode} / ${u.tool_registration_status} -> ${u.action_required}]`).join("；")
+      ));
+    }
     const filteredTargets = (MODEL.acceptance_targets || []).filter(t => selectedHost === "ALL" || t.host_id === selectedHost);
     if (filteredTargets.length === 0) {
       tRoot.appendChild(el("div", { className: "banner banner-ok" }, "当前筛选范围内无待验收项。"));
@@ -811,6 +826,7 @@ def write_dashboard_outputs(
             for h in model["hosts"]
         ],
         "acceptance_targets": model["acceptance_targets"],
+        "unverified_capabilities": model.get("unverified_capabilities") or [],
     }
     atomic_write_json(targets_path, targets_doc, mode=0o600)
     return {

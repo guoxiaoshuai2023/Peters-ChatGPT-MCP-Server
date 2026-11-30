@@ -152,7 +152,7 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 
 - **`v2` 主机**：使用 `peters_mcp.agent_history_admin preview` 生成预览与 `preview_sha256` -> Owner 确认 diff -> 执行 `activate` -> 立即运行 `ops/mcp_ops.py refresh`。
 - **`v1` 主机**：按既有受控流程审阅并更新对应私有配置 -> 使用 `--check` 校验 -> 如变更启动参数则按需 origin-only 重启 -> 立即运行 `ops/mcp_ops.py refresh`。
-- **另一台主机更新快照后**：在本机运行 `ops/mcp_ops.py render --profile "$BASE/private/host-profile.local.json"`（或 `refresh`），即可同步最新 iCloud 状态重绘双机看板。
+- **另一台主机更新快照后**：在本机运行 `ops/mcp_ops.py render --profile "$BASE/private/host-profile.local.json"`（或 `refresh`），即可同步最新 iCloud 状态重绘双机看板。正式机器的离线写操作必须提供本机 `--profile`、`--host-id`（匹配 `state_dir` 中已核验的本机快照）或已核验的本机输出目录，仅有对端快照不会放行未归属本机的离线写入。
 
 ---
 

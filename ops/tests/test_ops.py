@@ -2475,20 +2475,20 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 _write_json(st_multi / "hosts" / hid / "snapshot.json", snap)
             # host-y's private/ is NOT excluded -> render into root_y/private/view MUST BE REFUSED!
             self.assertEqual(
-                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root_y / "private" / "view"), "--no-materialize"]),
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--host-id", "host-x", "--output-dir", str(root_y / "private" / "view"), "--no-materialize"]),
                 1,
             )
             self.assertFalse((root_y / "private" / "view").exists())
-            # host-x's private/ IS excluded -> render into root_x/private/view IS ALLOWED!
+            # host-x's private/ IS excluded -> render into root_x/private/view with --host-id host-x IS ALLOWED!
             self.assertEqual(
-                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root_x / "private" / "view"), "--no-materialize"]),
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--host-id", "host-x", "--output-dir", str(root_x / "private" / "view"), "--no-materialize"]),
                 0,
             )
 
             # 3) Corrupt snapshot in state_dir MUST cause offline write boundary check to fail closed!
             (st_multi / "hosts" / "host-y" / "snapshot.json").write_text("{broken", encoding="utf-8")
             self.assertEqual(
-                ops_cli_main(["render", "--state-dir", str(st_multi), "--output-dir", str(root / "safe-out"), "--no-materialize"]),
+                ops_cli_main(["render", "--state-dir", str(st_multi), "--host-id", "host-x", "--output-dir", str(root / "safe-out"), "--no-materialize"]),
                 1,
             )
 
@@ -2523,6 +2523,394 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             rel57 = check_host_release(self.releases_doc, snap57, is_live_check=True)
             self.assertEqual(rel57["live_version"], "0.5.7")
             self.assertEqual(rel57["action_required"], "upgrade_to_current_stable")
+
+    def test_25_r5_same_sequence_digest_conflict_persists_until_higher_seq(self) -> None:
+        """Closes R4 Finding 1: same-seq digest conflict stays degraded when probe vanishes or reverts until seq advances."""
+        with tempfile.TemporaryDirectory(prefix="ops-r5-conflict-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            wm = root / "out" / ".observed-watermarks.json"
+            rt_a, _, argv_a = self._build_v2_fixture(root / "ha")
+            rt_b, _, argv_b = self._build_v2_fixture(root / "hb")
+            prof_a = {
+                "host_id": "demo-a", "display_name": "Demo A",
+                "runtime_dir": str(rt_a), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out"),
+            }
+            prof_b = {
+                "host_id": "demo-b", "display_name": "Demo B",
+                "runtime_dir": str(rt_b), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(root / "out-b"),
+            }
+            snap_a1 = inspect_host(prof_a, direct_argv=argv_a, skip_live_service_checks=True)
+            inspect_host(prof_b, direct_argv=argv_b, skip_live_service_checks=True)
+            now = datetime.now(timezone.utc) + timedelta(seconds=1)
+            write_acceptance_record(state_dir, {
+                "host_id": "demo-a", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": snap_a1["runtime"]["content_fingerprint"],
+                "verified_policy_digest": snap_a1["policy"]["host_security_boundary_digest"],
+                "verified_item_scope_digest": snap_a1["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+                "sample_summary": "a1 ok", "report_path": "private/a1.md",
+            })
+
+            # Conflicting same-seq (#1) fork with revoked scope & different self_sha256
+            fork_a1 = json.loads(json.dumps(snap_a1))
+            fork_a1["captured_at_utc"] = (now + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            fork_a1["project_sources"]["proj-a"]["codex"]["authorized"] = False
+            fork_a1["project_sources"]["proj-a"]["codex"]["item_scope_digest"] = "d" * 64
+            fork_a1 = with_self_sha256(fork_a1)
+            self.assertNotEqual(fork_a1["self_sha256"], snap_a1["self_sha256"])
+
+            # Authoritative seq #2 that resolves the seq #1 conflict
+            snap_a2 = json.loads(json.dumps(fork_a1))
+            snap_a2["snapshot_seq"] = 2
+            snap_a2["captured_at_utc"] = (now + timedelta(seconds=3)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            snap_a2 = with_self_sha256(snap_a2)
+
+            probe_b = state_dir / "sync-probes" / "demo-b.json"
+            def _write_probe(target):
+                _write_json(probe_b, with_self_sha256({
+                    "schema_version": 1, "host_id": "demo-b",
+                    "written_at_utc": (now + timedelta(seconds=4)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "observed_peer_snapshots": {
+                        "demo-a": {
+                            "snapshot_seq": target["snapshot_seq"],
+                            "captured_at_utc": target["captured_at_utc"],
+                            "self_sha256": target["self_sha256"],
+                        }
+                    },
+                }))
+
+            def _eval():
+                m = compute_dashboard_model(
+                    load_state_bundle(state_dir, materialize_icloud=False, watermark_path=wm),
+                    self.releases_doc,
+                    now_utc=now + timedelta(seconds=5),
+                )
+                ha = next(h for h in m["hosts"] if h["host_id"] == "demo-a")
+                return m, ha
+
+            # 1) Original consistent #1/D1 -> passed_real
+            _write_probe(snap_a1)
+            m1, ha1 = _eval()
+            self.assertEqual(ha1["matrix"]["proj-a"]["codex"]["status"], "passed_real")
+            self.assertTrue(m1["summary"]["all_hosts_match_stable"])
+
+            # 2) Same-seq conflicting #1/D2 -> stale & conflict persisted in watermark!
+            _write_probe(fork_a1)
+            m2, ha2 = _eval()
+            self.assertEqual(ha2["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m2["summary"]["all_hosts_match_stable"])
+            codes2 = [w["code"] for w in ha2["sync_warnings"]]
+            self.assertEqual(codes2.count("peer_receipt_digest_conflict"), 1)
+            wm_doc = json.loads(wm.read_text(encoding="utf-8"))
+            self.assertEqual(wm_doc["hosts"]["demo-a"]["unresolved_conflicts"]["1"], sorted([snap_a1["self_sha256"], fork_a1["self_sha256"]]))
+
+            # 3) Peer probe temporarily vanishes -> MUST STAY STALE!
+            probe_b.unlink()
+            m3, ha3 = _eval()
+            self.assertEqual(ha3["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m3["summary"]["all_hosts_match_stable"])
+            self.assertIn("remembered_same_seq_digest_conflict", [w["code"] for w in ha3["sync_warnings"]])
+
+            # 4) Older consistent #1/D1 probe returns -> MUST STILL STAY STALE!
+            _write_probe(snap_a1)
+            m4, ha4 = _eval()
+            self.assertEqual(ha4["matrix"]["proj-a"]["codex"]["status"], "stale")
+            self.assertFalse(m4["summary"]["all_hosts_match_stable"])
+            self.assertIn("remembered_same_seq_digest_conflict", [w["code"] for w in ha4["sync_warnings"]])
+
+            # 5) Authoritative seq #2 arrives -> resolves conflict cleanly!
+            _write_json(state_dir / "hosts" / "demo-a" / "snapshot.json", snap_a2)
+            _write_probe(snap_a2)
+            m5, ha5 = _eval()
+            self.assertEqual(ha5["matrix"]["proj-a"]["codex"]["status"], "not_authorized")
+            self.assertEqual(ha5["sync_warnings"], [])
+            self.assertTrue(m5["summary"]["all_hosts_match_stable"])
+            wm_doc5 = json.loads(wm.read_text(encoding="utf-8"))
+            self.assertEqual(wm_doc5["hosts"]["demo-a"]["max_seq"], 2)
+            self.assertNotIn("unresolved_conflicts", wm_doc5["hosts"]["demo-a"])
+
+    def test_26_r5_case_insensitive_candidate_allowlist_qstar_all_excluded_and_unverified_union(self) -> None:
+        """Closes R4 Finding 2: case-insensitive !Approved.MD allowlist, ?* universal exclude, and unverified union globs."""
+        with tempfile.TemporaryDirectory(prefix="ops-r5-excl-") as td:
+            root = Path(td).resolve()
+            base = root / "h1"
+            rt = self._copy_runtime(base / "runtime")
+            p_case = base / "ws" / "case-allow"
+            p_qstar = base / "ws" / "qstar-all"
+            p_qallow = base / "ws" / "qstar-allow"
+            p_union = base / "ws" / "union-unv"
+            for p in (p_case, p_qstar, p_qallow, p_union):
+                _init_git_repo(p)
+                (p / "docs" / "candidates" / "chatgpt").mkdir(parents=True, exist_ok=True)
+            proj_cfg = _write_json(base / "projects.json", {
+                "projects": [
+                    {
+                        "id": "case-allow", "name": "Case Allow", "root": str(p_case.resolve()),
+                        "exclude": ["*.md", "!docs/candidates/chatgpt/Approved.MD"],
+                        "candidate_directory": "docs/candidates/chatgpt",
+                    },
+                    {
+                        "id": "qstar-all", "name": "QStar All Excluded", "root": str(p_qstar.resolve()),
+                        "exclude": ["?*"],
+                    },
+                    {
+                        "id": "qstar-allow", "name": "QStar With Carveout", "root": str(p_qallow.resolve()),
+                        "exclude": ["?*", "!README.md"],
+                    },
+                    {
+                        "id": "union-unv", "name": "Union Unverified", "root": str(p_union.resolve()),
+                        "exclude": ["[a-z]*", "[!a-z]*"],
+                    },
+                ]
+            })
+            acc_cfg = self._make_access_config(base)
+            file_cfg, exp_cfg, chunk_cfg = self._make_file_configs(base, save_enabled=True, export_enabled=True, chunked_enabled=True)
+            argv = [
+                sys.executable, "-B", str(rt / "run_release.py"),
+                "--access-config", str(acc_cfg),
+                "--config", str(proj_cfg),
+                "--history-policy-mode", "v1",
+                "--file-config", str(file_cfg),
+                "--file-export-config", str(exp_cfg),
+                "--chunked-export-config", str(chunk_cfg),
+            ]
+            snap = inspect_host({
+                "host_id": "v1-r5-excl", "display_name": "V1 R5 Excl",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }, direct_argv=argv, skip_live_service_checks=True)
+            by_id = {p["id"]: p for p in snap["projects"]}
+            # 1) Case-insensitive !.../Approved.MD enables candidate_markdown (lowercase approved.md works natively!)
+            self.assertTrue(by_id["case-allow"]["candidate_enabled"])
+            self.assertEqual(by_id["case-allow"]["candidate_scope_mode"], "restricted_allowlist")
+            self.assertIn("case-allow", snap["capabilities"]["candidate_markdown"]["authorized_project_ids"])
+            # 2) ?* excludes ALL nonempty filenames across read/save/export/chunked!
+            self.assertTrue(by_id["qstar-all"]["files_all_excluded"])
+            self.assertEqual(by_id["qstar-all"]["files_scope_mode"], "all_excluded")
+            for cid in ("project_files_read", "native_file_save", "original_file_export", "chunked_file_export"):
+                self.assertNotIn("qstar-all", snap["capabilities"][cid]["authorized_project_ids"])
+                self.assertIn("qstar-all", snap["capabilities"][cid]["excluded_all_files_project_ids"])
+            # 3) ?* + !README.md remains file-accessible as restricted_allowlist
+            self.assertFalse(by_id["qstar-allow"]["files_all_excluded"])
+            self.assertEqual(by_id["qstar-allow"]["files_scope_mode"], "restricted_allowlist")
+            self.assertIn("qstar-allow", snap["capabilities"]["project_files_read"]["authorized_project_ids"])
+            # 4) Complex union ["[a-z]*", "[!a-z]*"] marks exclude_rules_unverified instead of claiming verified full scope!
+            self.assertEqual(by_id["union-unv"]["files_scope_mode"], "exclude_rules_unverified")
+            self.assertIn("union-unv", snap["capabilities"]["project_files_read"]["unverified_exclude_project_ids"])
+
+    def test_27_r5_startup_frozen_same_second_ambiguous_both_directions_and_unverified_queue(self) -> None:
+        """Closes R4 Finding 3: same-second ambiguity & both pending directions block fake greens & open-target listing."""
+        with tempfile.TemporaryDirectory(prefix="ops-r5-startup-") as td:
+            root = Path(td).resolve()
+            base = root / "h1"
+            rt, argv = self._build_v1_fixture(base)
+            plist_path = root / "unit.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "Label": "com.syn.r5", "ProgramArguments": argv, "WorkingDirectory": str(rt),
+            }))
+            prof = {
+                "host_id": "unit", "display_name": "Unit",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "origin_plist": str(plist_path), "origin_label": "com.syn.r5",
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }
+            args_str = " ".join(argv).strip()
+            flags = ("--file-config", "--file-export-config", "--chunked-export-config")
+            cfg_paths = [Path(argv[argv.index(f) + 1]) for f in flags]
+            acc_path = Path(argv[argv.index("--access-config") + 1])
+            caps = ("native_file_save", "original_file_export", "chunked_file_export")
+
+            epoch = int(datetime.now(timezone.utc).timestamp()) - 120
+            lstart = datetime.fromtimestamp(epoch).strftime("%a %b %d %H:%M:%S %Y")
+            os.utime(acc_path, (epoch - 5, epoch - 5))
+
+            def _set_enabled(val: bool, mtime: float) -> None:
+                for p in cfg_paths:
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                    doc["enabled"] = val
+                    p.write_text(json.dumps(doc), encoding="utf-8")
+                    os.utime(p, (mtime, mtime))
+
+            def _inspect_and_model(prior_records: list[dict[str, Any]]):
+                with mock.patch("ops.inspect_host._launchctl_pid", return_value=888), \
+                     mock.patch("ops.inspect_host._ps_process_info", return_value=(lstart, args_str)), \
+                     mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                     mock.patch("ops.inspect_host._http_probe", return_value=401):
+                    snap = inspect_host(prof, write_snapshot=False)
+                bundle = {"snapshots": {"unit": snap}, "records_by_host": {"unit": prior_records}, "host_warnings": {}, "sync_probes": {}, "global_warnings": []}
+                model = compute_dashboard_model(bundle, self.releases_doc)
+                return snap, model
+
+            # 1) Baseline enabled BEFORE startup (-2s) -> clean & passed_controlled works
+            _set_enabled(True, epoch - 2)
+            snap_open, _ = _inspect_and_model([])
+            self.assertTrue(snap_open["health"]["ok"])
+            prior_recs = [
+                validate_acceptance_record({
+                    "record_id": f"prior-{cid}", "host_id": "unit", "target_type": "capability", "capability_id": cid,
+                    "verdict": "passed_controlled", "evidence_tier": "real_chatgpt_controlled",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "acceptance_contract_version": snap_open["acceptance_contract_version"],
+                    "verified_runtime_fingerprint": snap_open["runtime"]["content_fingerprint"],
+                    "verified_policy_digest": snap_open["policy"]["host_security_boundary_digest"],
+                    "verified_item_scope_digest": snap_open["capabilities"][cid]["capability_scope_digest"],
+                    "tested_projects": ["proj-a"], "report_path": "fixture", "sample_summary": "prior controlled",
+                })
+                for cid in caps
+            ]
+            _, model_open = _inspect_and_model(prior_recs)
+            for cid in caps:
+                self.assertEqual(model_open["hosts"][0]["capabilities"][cid]["acceptance_status"], "passed_controlled")
+
+            # 2) Same-second edit (epoch + 0.7) with enabled=True (models False->True same-second!)
+            #    MUST NOT be healthy, MUST NOT revive passed_controlled, MUST NOT be in acceptance_targets!
+            _set_enabled(True, epoch + 0.7)
+            snap_ss_on, model_ss_on_empty = _inspect_and_model([])
+            _, model_ss_on_hist = _inspect_and_model(prior_recs)
+            self.assertFalse(snap_ss_on["health"]["ok"])
+            self.assertIn("startup_config_same_second_ambiguous:file_config", snap_ss_on["health"]["issues"])
+            queued_ss_on = {t["capability_id"] for t in model_ss_on_empty["acceptance_targets"] if t["target_type"] == "capability"}
+            unv_ss_on = {u["capability_id"] for u in model_ss_on_empty["unverified_capabilities"]}
+            for cid in caps:
+                self.assertNotIn(cid, queued_ss_on)
+                self.assertIn(cid, unv_ss_on)
+                self.assertFalse(model_ss_on_empty["hosts"][0]["capabilities"][cid]["enabled"])
+                self.assertEqual(model_ss_on_empty["hosts"][0]["capabilities"][cid]["acceptance_status"], "coverage_unconfirmed")
+                self.assertEqual(model_ss_on_hist["hosts"][0]["capabilities"][cid]["acceptance_status"], "stale")
+
+            # 3) Unambiguous +5s edit with enabled=True (False->True pending restart) -> NOT in acceptance_targets, IS in unverified_capabilities
+            _set_enabled(True, epoch + 5)
+            snap_lat_on, model_lat_on_empty = _inspect_and_model([])
+            _, model_lat_on_hist = _inspect_and_model(prior_recs)
+            self.assertFalse(snap_lat_on["health"]["ok"])
+            queued_lat_on = {t["capability_id"] for t in model_lat_on_empty["acceptance_targets"] if t["target_type"] == "capability"}
+            for cid in caps:
+                self.assertNotIn(cid, queued_lat_on)
+                self.assertEqual(model_lat_on_empty["hosts"][0]["capabilities"][cid]["mode"], "disk_enabled_pending_restart")
+                self.assertEqual(model_lat_on_empty["hosts"][0]["capabilities"][cid]["acceptance_status"], "coverage_unconfirmed")
+                self.assertEqual(model_lat_on_hist["hosts"][0]["capabilities"][cid]["acceptance_status"], "stale")
+
+            # 4) Reverse direction True->False (both same-second +0.7s and +5s):
+            #    MUST NOT silently become not_authorized; MUST surface in unverified_capabilities with distinct runtime policies!
+            for rel_sec, exp_mode in ((0.7, "disk_disabled_startup_order_ambiguous"), (5.0, "disk_disabled_pending_restart")):
+                _set_enabled(False, epoch + rel_sec)
+                snap_off, model_off_empty = _inspect_and_model([])
+                _, model_off_hist = _inspect_and_model(prior_recs)
+                self.assertFalse(snap_off["health"]["ok"])
+                unv_off = {u["capability_id"]: u for u in model_off_empty["unverified_capabilities"]}
+                for cid in caps:
+                    self.assertIn(cid, unv_off)
+                    self.assertEqual(model_off_empty["hosts"][0]["capabilities"][cid]["mode"], exp_mode)
+                    self.assertEqual(model_off_empty["hosts"][0]["capabilities"][cid]["acceptance_status"], "coverage_unconfirmed")
+                    self.assertEqual(model_off_hist["hosts"][0]["capabilities"][cid]["acceptance_status"], "stale")
+                self.assertEqual(unv_off["native_file_save"]["runtime_request_policy"], "startup_frozen_until_restart")
+                self.assertEqual(unv_off["original_file_export"]["runtime_request_policy"], "runtime_rereads_disk_disable")
+                self.assertEqual(unv_off["chunked_file_export"]["runtime_request_policy"], "runtime_rereads_disk_disable")
+
+            # 5) Clean disabled BEFORE startup (-2s) -> not_authorized & healthy
+            _set_enabled(False, epoch - 2)
+            snap_dis, model_dis = _inspect_and_model(prior_recs)
+            self.assertTrue(snap_dis["health"]["ok"])
+            self.assertEqual(model_dis["unverified_capabilities"], [])
+            for cid in caps:
+                self.assertEqual(model_dis["hosts"][0]["capabilities"][cid]["acceptance_status"], "not_authorized")
+
+    def test_28_r5_offline_write_local_host_attribution_and_missing_snapshot_fail_closed(self) -> None:
+        """Closes R4 Finding 4: peer-only snapshots cannot authorize local offline writes; missing snapshots fail closed."""
+        with tempfile.TemporaryDirectory(prefix="ops-r5-attr-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            peer_repo = root / "peer-ws" / "repo"
+            local_repo = root / "local-ws" / "repo"
+            peer_repo.mkdir(parents=True)
+            local_repo.mkdir(parents=True)
+            now_s = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+            def _mk_snap(hid: str, proot: Path) -> dict[str, Any]:
+                return with_self_sha256({
+                    "schema_version": 1, "acceptance_contract_version": "v1", "snapshot_seq": 1,
+                    "captured_at_utc": now_s, "host_id": hid, "display_name": hid,
+                    "runtime": {"runtime_binding_verified": True, "verified_clean": True, "content_fingerprint": self.candidate_fp, "bundle_mode": "candidate"},
+                    "policy": {"mode": "v1", "full_policy_digest": "a" * 64, "host_security_boundary_digest": "a" * 64},
+                    "boundary_check": {"scope_verified": True, "state_dir_outside_all_worktrees": True, "output_dir_protected_from_mcp": True},
+                    "projects": [{"id": "repo", "name": "Repo", "root": str(proot), "exclude": []}],
+                    "sources": {}, "project_sources": {}, "capabilities": {}, "health": {"ok": True, "issues": []},
+                })
+
+            # Only peer-host snapshot exists in state_dir (ZERO evidence for local-host!)
+            _write_json(state_dir / "hosts" / "peer-host" / "snapshot.json", _mk_snap("peer-host", peer_repo))
+
+            # 1) Offline probe-sync / record / init-profile / render for local-host (or unattributed) MUST ALL FAIL CLOSED!
+            self.assertEqual(ops_cli_main(["probe-sync", "--state-dir", str(state_dir), "--host-id", "local-host", "--no-materialize"]), 1)
+            self.assertFalse((state_dir / "sync-probes").exists())
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(root / "out-unattr"), "--no-materialize"]),
+                1,
+            )
+            self.assertFalse((root / "out-unattr").exists())
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--host-id", "local-host", "--output-dir", str(root / "out-local"), "--no-materialize"]),
+                1,
+            )
+            self.assertFalse((root / "out-local").exists())
+            self.assertEqual(
+                ops_cli_main([
+                    "record", "--state-dir", str(state_dir), "--host-id", "local-host",
+                    "--target-type", "capability", "--capability-id", "project_files_read",
+                    "--verdict", "coverage_unconfirmed", "--evidence-tier", "l4_isolated",
+                    "--verifier-role", "independent", "--verified-by", "codex",
+                    "--runtime-fingerprint", self.candidate_fp, "--policy-digest", "a" * 64, "--scope-digest", "b" * 64,
+                ]),
+                1,
+            )
+            self.assertFalse((state_dir / "acceptance").exists())
+
+            # 2) Valid local .local-inspect-status.json bound to out_verified ALLOWS offline render into out_verified!
+            out_verified = root / "out-verified"
+            out_verified.mkdir()
+            _write_json(out_verified / ".local-inspect-status.json", with_self_sha256({
+                "schema_version": 1, "host_id": "local-host", "verified_output_dir": str(out_verified),
+                "last_attempt_at_utc": now_s, "last_attempt_ok": True, "last_error_codes": [],
+                "worktree_scopes": [{"project_id": "repo", "roots": [str(local_repo)], "exclude": []}],
+            }))
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(out_verified), "--no-materialize"]),
+                0,
+            )
+
+            # 3) Missing snapshot.json inside a peer host dir (e.g. .snapshot.json.icloud placeholder) MUST FAIL CLOSED!
+            (state_dir / "hosts" / "missing-peer").mkdir(parents=True)
+            (state_dir / "hosts" / "missing-peer" / ".snapshot.json.icloud").write_text("placeholder", encoding="utf-8")
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(out_verified), "--no-materialize"]),
+                1,
+            )
+            shutil.rmtree(state_dir / "hosts" / "missing-peer")
+
+            # 4) Corrupt .local-inspect-status.json WITHOUT signed local watermark/snapshot MUST FAIL CLOSED!
+            (out_verified / ".local-inspect-status.json").write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(out_verified), "--no-materialize"]),
+                1,
+            )
+
+            # 5) Once local-host has a verified snapshot in state_dir AND signed local watermark in out_verified,
+            #    offline degraded redraw succeeds EVEN with corrupt .local-inspect-status.json (inspect_flow recovery)!
+            _write_json(state_dir / "hosts" / "local-host" / "snapshot.json", _mk_snap("local-host", local_repo))
+            _write_json(out_verified / ".observed-watermarks.json", with_self_sha256({
+                "schema_version": 1, "local_host_id": "local-host",
+                "hosts": {"local-host": {"max_seq": 1, "max_captured_at_utc": now_s, "seq_digests": {"1": json.loads((state_dir / "hosts" / "local-host" / "snapshot.json").read_text())["self_sha256"]}}},
+            }))
+            self.assertEqual(
+                ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(out_verified), "--no-materialize"]),
+                0,
+            )
 
 
 if __name__ == "__main__":

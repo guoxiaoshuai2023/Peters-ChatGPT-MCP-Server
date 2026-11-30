@@ -118,6 +118,7 @@ def _cmd_init_profile(args: argparse.Namespace) -> dict[str, Any]:
             check_output_dir=True,
             runtime_dir=runtime_dir,
             allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
+            local_host_id=host_id,
         )
         if res["worktree_scopes"]:
             ok_p, iss_p = check_target_boundary(
@@ -176,6 +177,7 @@ def _cmd_probe_sync(args: argparse.Namespace) -> dict[str, Any]:
                 check_state_dir=True,
                 check_output_dir=False,
                 allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
+                local_host_id=host_id,
             )
         probe_dir = state_dir / "sync-probes"
         probe_path = probe_dir / f"{host_id}.json"
@@ -241,6 +243,7 @@ def _cmd_render(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("render requires output_dir in profile or --output-dir")
     state_dir = Path(raw_state).expanduser().resolve()
     output_dir = Path(raw_out).expanduser().resolve()
+    local_host_id = validate_host_id(args.host_id) if args.host_id else (profile["host_id"] if profile else None)
 
     if profile is not None:
         # Enforce LIVE runtime + worktree + exclude boundary check against ACTUAL destinations!
@@ -260,6 +263,7 @@ def _cmd_render(args: argparse.Namespace) -> dict[str, Any]:
             check_state_dir=False,
             check_output_dir=True,
             allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
+            local_host_id=local_host_id,
         )
 
     releases_doc = load_releases(_resolve_releases_path(args))
@@ -271,6 +275,7 @@ def _cmd_render(args: argparse.Namespace) -> dict[str, Any]:
         watermark_path=watermark_path,
         persist_watermarks=not args.no_watermarks,
         local_status_path=local_status_path,
+        local_host_id=local_host_id,
     )
     model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
     outputs = write_dashboard_outputs(model, output_dir)
@@ -310,6 +315,7 @@ def _cmd_refresh(args: argparse.Namespace) -> dict[str, Any]:
                     watermark_path=output_dir / ".observed-watermarks.json",
                     persist_watermarks=True,
                     local_status_path=output_dir / ".local-inspect-status.json",
+                    local_host_id=profile["host_id"],
                 )
                 model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
                 write_dashboard_outputs(model, output_dir)
@@ -331,6 +337,7 @@ def _cmd_refresh(args: argparse.Namespace) -> dict[str, Any]:
         watermark_path=watermark_path,
         persist_watermarks=True,
         local_status_path=local_status_path,
+        local_host_id=profile["host_id"],
     )
     model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
     outputs = write_dashboard_outputs(model, output_dir)
@@ -433,6 +440,7 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
             check_state_dir=True,
             check_output_dir=bool(args.render),
             allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
+            local_host_id=host_id,
         )
 
     binding_modes = sum(bool(x) for x in (args.target_file, args.snapshot_file, args.from_snapshot))
@@ -636,6 +644,7 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
             watermark_path=render_output_dir / ".observed-watermarks.json",
             persist_watermarks=True,
             local_status_path=render_output_dir / ".local-inspect-status.json",
+            local_host_id=(profile["host_id"] if profile else host_id),
         )
         model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
         out["outputs"] = write_dashboard_outputs(model, render_output_dir)
@@ -741,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ren.add_argument("--profile")
     p_ren.add_argument("--state-dir")
     p_ren.add_argument("--output-dir")
+    p_ren.add_argument("--host-id")
     p_ren.add_argument("--releases")
     p_ren.add_argument("--stale-hours", type=float, default=24.0)
     p_ren.add_argument("--no-materialize", action="store_true")

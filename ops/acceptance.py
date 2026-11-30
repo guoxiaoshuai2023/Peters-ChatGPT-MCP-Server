@@ -297,6 +297,9 @@ def _validate_watermark_doc(doc: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Unsupported watermark schema_version: {doc.get('schema_version')!r}")
     if "self_sha256" in doc and not verify_self_sha256(doc):
         raise ValueError("Watermark file failed self_sha256 verification")
+    local_host_id = doc.get("local_host_id")
+    if local_host_id is not None:
+        local_host_id = validate_host_id(str(local_host_id))
     hosts = doc.get("hosts")
     if not isinstance(hosts, dict):
         raise ValueError("Watermark hosts field must be a JSON object")
@@ -328,8 +331,25 @@ def _validate_watermark_doc(doc: dict[str, Any]) -> dict[str, Any]:
             if type(peer_max) is not int or peer_max < 1:
                 raise ValueError(f"Invalid peer_observed_max_seq for {hid}")
             entry["peer_observed_max_seq"] = peer_max
+        raw_conflicts = rec.get("unresolved_conflicts")
+        if raw_conflicts is not None:
+            if not isinstance(raw_conflicts, dict):
+                raise ValueError(f"Invalid unresolved_conflicts for {hid}")
+            clean_conflicts: dict[str, list[str]] = {}
+            for ck, cv in raw_conflicts.items():
+                if not isinstance(ck, str) or not ck.isdigit() or not isinstance(cv, list):
+                    raise ValueError(f"Invalid unresolved_conflicts entry for {hid}")
+                digests = sorted({d for d in cv if isinstance(d, str) and SHA256_RE.fullmatch(d)})
+                if len(digests) != len(cv) or len(digests) < 2:
+                    raise ValueError(f"Invalid unresolved_conflicts digests for {hid}")
+                clean_conflicts[ck] = digests
+            if clean_conflicts:
+                entry["unresolved_conflicts"] = clean_conflicts
         clean_hosts[hid] = entry
-    return {"schema_version": 1, "hosts": clean_hosts}
+    out: dict[str, Any] = {"schema_version": 1, "hosts": clean_hosts}
+    if local_host_id is not None:
+        out["local_host_id"] = local_host_id
+    return out
 
 
 def update_and_check_watermarks(
@@ -338,13 +358,15 @@ def update_and_check_watermarks(
     *,
     peer_observations: dict[str, list[dict[str, Any]]] | None = None,
     persist: bool = True,
+    local_host_id: str | None = None,
 ) -> dict[str, Any]:
-    """Track locally observed AND peer-receipted per-host snapshot high-watermarks.
+    """Track locally observed AND peer-receipted per-host snapshot high-watermarks & unresolved conflicts.
 
     - Never silently swallows corrupt/tampered watermark files: returns explicit corrupt_detail
       without overwriting the damaged file so callers degrade all hosts conservatively.
-    - Persists verified peer-probe receipts into the local watermark so temporarily delayed or
-      reverted peer probes can never let an already-superseded local snapshot flip back green.
+    - Persists verified peer-probe receipts AND unresolved same-sequence digest conflicts into
+      the local watermark so temporarily missing or older peer probes can never let a conflicted
+      or superseded local snapshot flip back green until an authoritative higher sequence arrives.
     """
     warnings_by_host: dict[str, list[dict[str, str]]] = {}
     state: dict[str, Any] = {"schema_version": 1, "hosts": {}}
@@ -364,6 +386,21 @@ def update_and_check_watermarks(
 
     hosts_wm = state.setdefault("hosts", {})
     changed = had_existing_unsigned
+    if local_host_id is not None:
+        clean_lhid = validate_host_id(local_host_id)
+        if state.get("local_host_id") != clean_lhid:
+            state["local_host_id"] = clean_lhid
+            changed = True
+
+    def _record_conflict(rec: dict[str, Any], seq_num: int, *digests: str) -> None:
+        nonlocal changed
+        key = str(seq_num)
+        uc = dict(rec.get("unresolved_conflicts") or {})
+        merged = sorted({*(uc.get(key) or ()), *(d for d in digests if isinstance(d, str) and SHA256_RE.fullmatch(d))})
+        if len(merged) >= 2 and uc.get(key) != merged:
+            uc[key] = merged
+            rec["unresolved_conflicts"] = uc
+            changed = True
 
     # 1. Check & update from locally visible snapshots
     for hid, snap in snapshots.items():
@@ -386,6 +423,7 @@ def update_and_check_watermarks(
         prev_max_utc = rec.get("max_captured_at_utc") or ""
         prev_peer_max = int(rec.get("peer_observed_max_seq") or 0)
         seq_digests = dict(rec.get("seq_digests") or {})
+        unresolved = dict(rec.get("unresolved_conflicts") or {})
         regressed = False
 
         if seq < prev_max_seq:
@@ -401,9 +439,25 @@ def update_and_check_watermarks(
                 })
             regressed = True
         elif seq == prev_max_seq and str(seq) in seq_digests and seq_digests[str(seq)] != sha:
+            _record_conflict(rec, seq, seq_digests[str(seq)], sha)
+            unresolved = dict(rec.get("unresolved_conflicts") or {})
             warnings_by_host.setdefault(hid, []).append({
                 "code": "snapshot_same_seq_conflict",
                 "detail": f"Snapshot seq #{seq} digest changed from {seq_digests[str(seq)][:12]} to {sha[:12]}",
+            })
+            regressed = True
+
+        # Any remembered same-sequence conflict at or above local seq keeps host degraded
+        # until an authoritative strictly higher snapshot sequence arrives!
+        blocking_conflict_seqs = sorted(int(k) for k in unresolved if int(k) >= seq)
+        if blocking_conflict_seqs:
+            highest_c = blocking_conflict_seqs[-1]
+            warnings_by_host.setdefault(hid, []).append({
+                "code": "remembered_same_seq_digest_conflict",
+                "detail": (
+                    f"Previously observed conflicting digests at seq #{highest_c} for {hid} remain unresolved; "
+                    f"waiting for authoritative snapshot seq > #{highest_c}"
+                ),
             })
             regressed = True
 
@@ -427,9 +481,16 @@ def update_and_check_watermarks(
                 keep = sorted(seq_digests.keys(), key=lambda x: int(x))[-32:]
                 seq_digests = {k: seq_digests[k] for k in keep}
             rec["seq_digests"] = seq_digests
+            # Advancing to a strictly higher sequence resolves older same-seq conflicts!
+            if unresolved:
+                remaining = {k: v for k, v in unresolved.items() if int(k) >= seq}
+                if remaining:
+                    rec["unresolved_conflicts"] = remaining
+                else:
+                    rec.pop("unresolved_conflicts", None)
             changed = True
 
-    # 2. Persist verified peer-probe receipts so viewer NEVER forgets a newer peer-observed state!
+    # 2. Persist verified peer-probe receipts AND same-sequence digest conflicts!
     for hid, obs_list in sorted((peer_observations or {}).items()):
         for obs in obs_list:
             obs_seq = obs.get("snapshot_seq")
@@ -455,10 +516,13 @@ def update_and_check_watermarks(
             prev_max_utc = rec.get("max_captured_at_utc") or ""
             seq_digests = dict(rec.get("seq_digests") or {})
             if str(obs_seq) in seq_digests and seq_digests[str(obs_seq)] != obs_sha:
-                warnings_by_host.setdefault(hid, []).append({
-                    "code": "peer_receipt_digest_conflict",
-                    "detail": f"Peer probe observed digest {obs_sha[:12]} for {hid} seq #{obs_seq}, conflicting with watermark {seq_digests[str(obs_seq)][:12]}",
-                })
+                # Ignore stale probes referencing an already-superseded sequence strictly below max_seq
+                if obs_seq >= prev_max_seq:
+                    _record_conflict(rec, obs_seq, seq_digests[str(obs_seq)], obs_sha)
+                    warnings_by_host.setdefault(hid, []).append({
+                        "code": "peer_receipt_digest_conflict",
+                        "detail": f"Peer probe observed digest {obs_sha[:12]} for {hid} seq #{obs_seq}, conflicting with watermark {seq_digests[str(obs_seq)][:12]}",
+                    })
                 continue
             prev_dt = parse_utc(prev_max_utc) if prev_max_utc else None
             if obs_seq > prev_max_seq or (obs_seq == prev_max_seq and prev_dt is not None and obs_dt > prev_dt):
@@ -489,6 +553,7 @@ def load_state_bundle(
     watermark_path: Path | None = None,
     persist_watermarks: bool = True,
     local_status_path: Path | None = None,
+    local_host_id: str | None = None,
 ) -> dict[str, Any]:
     """Read all host snapshots, acceptance records, sync probes, and detect iCloud/rollback/corruption faults."""
     state_dir = state_dir.expanduser().resolve()
@@ -715,17 +780,22 @@ def load_state_bundle(
                 except ValueError:
                     pass
 
-    # 4. Local high-watermark regression check (detects iCloud rollback, vanished known peers, & corrupt watermarks)
+    # 4. Local high-watermark regression check (detects iCloud rollback, vanished known peers, unresolved conflicts & corrupt watermarks)
     if watermark_path is not None:
         wm_res = update_and_check_watermarks(
             watermark_path,
             snapshots,
             peer_observations=verified_peer_observations,
             persist=persist_watermarks,
+            local_host_id=local_host_id,
         )
         for hid, wlist in wm_res["warnings_by_host"].items():
+            existing_codes = {w["code"] for w in host_warnings.get(hid, [])}
             for item in wlist:
+                if item["code"] == "peer_receipt_digest_conflict" and "peer_receipt_digest_conflict" in existing_codes:
+                    continue
                 add_warn(hid, item["code"], item["detail"])
+                existing_codes.add(item["code"])
         for hid in wm_res["known_host_ids"]:
             known_peer_hosts.add(hid)
             if hid not in snapshots:
@@ -869,14 +939,32 @@ def _evaluate_target_status(
     is_negative_security: bool = False,
     capability_authorized_projects: list[str] | None = None,
     extra_stale_reasons: list[str] | None = None,
+    scope_unverified_reason: str | None = None,
 ) -> dict[str, Any]:
     """Pure-function 8-state evaluator with current-scope-first precedence and anti-fake-green rules.
 
     Records bound to the CURRENT live runtime/scope/contract ALWAYS govern the current state
     so an older-scope test finishing later can never mask a current-scope failure (or pass);
     all historical-scope records remain preserved in `historical_evidence` for auditability.
+    When `scope_unverified_reason` is set (e.g. startup-frozen config pending restart or same-second
+    ambiguous), the capability is explicitly surfaced as `coverage_unconfirmed` (no prior history)
+    or `stale` (with prior history) rather than falsely open OR silently `not_authorized`.
     """
-    if not authorized:
+    indep = sorted((r for r in records if r["verifier_role"] == "independent"), key=_record_sort_key)
+    dev_notes = sorted((r for r in records if r["verifier_role"] == "developer_self_check"), key=_record_sort_key)
+
+    if scope_unverified_reason:
+        if not indep:
+            return {
+                "status": "coverage_unconfirmed",
+                "stale_reasons": [scope_unverified_reason],
+                "latest_evidence": None,
+                "historical_evidence": [],
+                "developer_notes": dev_notes[-3:],
+                "mcp_probe": mcp_probe,
+            }
+        extra_stale_reasons = [*(extra_stale_reasons or ()), scope_unverified_reason]
+    elif not authorized:
         return {
             "status": "not_authorized",
             "stale_reasons": [],
@@ -885,9 +973,6 @@ def _evaluate_target_status(
             "developer_notes": [],
             "mcp_probe": mcp_probe,
         }
-
-    indep = sorted((r for r in records if r["verifier_role"] == "independent"), key=_record_sort_key)
-    dev_notes = sorted((r for r in records if r["verifier_role"] == "developer_self_check"), key=_record_sort_key)
 
     if not indep:
         if mcp_probe and (
@@ -1033,6 +1118,7 @@ def compute_dashboard_model(
     )
     hosts_out: list[dict[str, Any]] = []
     targets_out: list[dict[str, Any]] = []
+    unverified_caps_out: list[dict[str, Any]] = []
 
     live_fingerprints: dict[str, str | None] = {}
     any_host_missing_or_degraded = watermark_corrupt
@@ -1175,14 +1261,23 @@ def compute_dashboard_model(
 
         # 2. Evaluate Host-level Capabilities (explicit authorized scope + explicit tested scope)
         caps_out: dict[str, Any] = {}
+        host_unverified_caps: list[dict[str, Any]] = []
         snap_caps = snap.get("capabilities") or {}
         for cid in CANONICAL_CAPABILITIES:
             cap_live = snap_caps.get(cid) or {"enabled": False, "mode": "disabled", "authorized_project_ids": []}
             cap_auth_pids = list(cap_live.get("authorized_project_ids") or [])
+            cap_pending_pids = list(cap_live.get("pending_project_ids") or [])
+            cap_unverified_excl_pids = list(cap_live.get("unverified_exclude_project_ids") or [])
             cap_extra_stale: list[str] = []
             live_act = cap_live.get("live_activation_status")
-            if live_act in {"pending_restart_config_modified_after_start", "disk_configured_unverified_startup_time"}:
-                cap_extra_stale.append(f"startup_frozen_config:{live_act}")
+            is_startup_unverified = live_act in {
+                "pending_restart_config_modified_after_start",
+                "ambiguous_same_second_config_mtime",
+                "disk_configured_unverified_startup_time",
+            }
+            scope_unverified_reason = f"startup_frozen_config:{live_act}" if is_startup_unverified else None
+            if cap_unverified_excl_pids:
+                cap_extra_stale.append(f"exclude_rules_unverified:{','.join(cap_unverified_excl_pids)}")
             ev = _evaluate_target_status(
                 authorized=bool(cap_live.get("enabled")),
                 live_rt_fp=live_rt_fp,
@@ -1197,19 +1292,25 @@ def compute_dashboard_model(
                 records=cap_recs.get(cid, []),
                 capability_authorized_projects=cap_auth_pids,
                 extra_stale_reasons=cap_extra_stale,
+                scope_unverified_reason=scope_unverified_reason,
             )
             latest_ev = ev.get("latest_evidence")
             tested_projects = list(latest_ev.get("tested_projects") or []) if latest_ev else []
             caps_out[cid] = {
                 "enabled": bool(cap_live.get("enabled")),
+                "disk_configured_enabled": bool(cap_live.get("disk_configured_enabled", cap_live.get("enabled"))),
                 "mode": cap_live.get("mode"),
                 "activation_model": cap_live.get("activation_model"),
                 "live_activation_status": live_act,
+                "tool_registration_status": cap_live.get("tool_registration_status"),
+                "runtime_request_policy": cap_live.get("runtime_request_policy"),
                 "live_tool_registration_verified": cap_live.get("live_tool_registration_verified"),
                 "detail": cap_live.get("detail") or "",
                 "registered_project_ids": list(cap_live.get("registered_project_ids") or cap_auth_pids),
                 "authorized_project_ids": cap_auth_pids,
+                "pending_project_ids": cap_pending_pids,
                 "excluded_all_files_project_ids": list(cap_live.get("excluded_all_files_project_ids") or []),
+                "unverified_exclude_project_ids": cap_unverified_excl_pids,
                 "capability_scope_digest": cap_live.get("capability_scope_digest"),
                 "acceptance_status": ev["status"],
                 "stale_reasons": ev["stale_reasons"],
@@ -1218,7 +1319,28 @@ def compute_dashboard_model(
                 "historical_evidence": ev.get("historical_evidence") or [],
                 "developer_notes": ev["developer_notes"],
             }
-            if cid != "agent_history" and cap_live.get("enabled") and ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
+            if is_startup_unverified:
+                unverified_entry = {
+                    "host_id": hid,
+                    "display_name": snap.get("display_name") or hid,
+                    "capability_id": cid,
+                    "mode": cap_live.get("mode"),
+                    "disk_configured_enabled": bool(cap_live.get("disk_configured_enabled")),
+                    "live_activation_status": live_act,
+                    "tool_registration_status": cap_live.get("tool_registration_status"),
+                    "runtime_request_policy": cap_live.get("runtime_request_policy"),
+                    "pending_project_ids": cap_pending_pids,
+                    "acceptance_status": ev["status"],
+                    "stale_reasons": ev["stale_reasons"],
+                    "action_required": (
+                        "restart_origin_service_and_refresh"
+                        if live_act in {"pending_restart_config_modified_after_start", "ambiguous_same_second_config_mtime"}
+                        else "verify_process_start_time_or_restart"
+                    ),
+                }
+                host_unverified_caps.append(unverified_entry)
+                unverified_caps_out.append(unverified_entry)
+            elif cid != "agent_history" and cap_live.get("enabled") and ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
                 targets_out.append({
                     "host_id": hid,
                     "display_name": snap.get("display_name") or hid,
@@ -1317,6 +1439,7 @@ def compute_dashboard_model(
             "counts": counts,
             "matrix": matrix_out,
             "capabilities": caps_out,
+            "unverified_capabilities": host_unverified_caps,
             "negative_security": sec_out,
         })
 
@@ -1357,10 +1480,12 @@ def compute_dashboard_model(
             "hosts_version_parity": hosts_version_parity,
             "all_hosts_match_stable": all_hosts_match_stable,
             "pending_target_count": len(targets_out),
+            "unverified_capability_count": len(unverified_caps_out),
             "global_warning_count": len(global_warnings),
         },
         "global_warnings": global_warnings,
         "sync_probes": sync_probes,
         "hosts": hosts_out,
         "acceptance_targets": targets_out,
+        "unverified_capabilities": unverified_caps_out,
     }

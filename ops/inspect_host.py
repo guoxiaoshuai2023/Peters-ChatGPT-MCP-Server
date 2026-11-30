@@ -42,6 +42,7 @@ from .common import (
     parse_utc,
     paths_overlap,
     read_json_strict,
+    sha256_canonical,
     utc_iso,
     validate_host_id,
     verify_runtime_payload,
@@ -415,6 +416,36 @@ def main():
                 and fname.casefold() not in {"agents.md", "claude.md", "skill.md"}
             )
 
+        def _pattern_matches_all_nonempty(pat):
+            # Under catalog.py fnmatchcase(name, pat.casefold()), a single-segment pattern
+            # consisting solely of '*' and at most one '?' (with at least one '*') matches
+            # EVERY nonempty path segment (len >= 1): "*", "**", "?*", "*?", "*?*", etc.
+            if not pat or pat.startswith("!") or "/" in pat:
+                return False
+            return set(pat) <= {"*", "?"} and ("*" in pat) and pat.count("?") <= 1
+
+        def _pattern_matches_all_candidate_md(pat, cand_prefix):
+            if not pat or pat.startswith("!"):
+                return False
+            pf = pat.casefold()
+            if pf.startswith(cand_prefix + "/"):
+                leaf = pf[len(cand_prefix) + 1:]
+            elif "/" not in pf:
+                leaf = pf
+            else:
+                return False
+            if "/" in leaf:
+                return False
+            if _pattern_matches_all_nonempty(leaf):
+                return True
+            if set(leaf) <= {"*", "?"} and ("*" in leaf) and leaf.count("?") <= 4:
+                return True
+            if leaf.endswith(".md") and _pattern_matches_all_nonempty(leaf[:-3]):
+                return True
+            if leaf.endswith(".*") and _pattern_matches_all_nonempty(leaf[:-2]):
+                return True
+            return False
+
         candidate_scope_mode = "disabled"
         if eff_cand_dir is not None:
             cand_parts = tuple(p for p in eff_cand_dir.strip("/").split("/") if p)
@@ -424,15 +455,19 @@ def main():
             else:
                 cand_folded = tuple(p.casefold() for p in cand_parts)
                 cand_prefix = "/".join(cand_folded)
-                # Extract every concrete valid .md filename explicitly carved out via !allowlist directly under cand_parts
+                # Extract every concrete valid .md filename carved out via !allowlist directly under cand_parts
+                # Honor native catalog.py casefold matching (e.g. !.../Approved.MD allows lowercase approved.md!)
                 allowlist_cand_files = []
                 for pat in proj.exclude:
                     if not pat.startswith("!"):
                         continue
                     aparts = tuple(p for p in pat[1:].strip("/").split("/") if p)
                     if len(aparts) == len(cand_parts) + 1 and tuple(p.casefold() for p in aparts[:-1]) == cand_folded:
-                        if _is_valid_candidate_filename(aparts[-1]):
-                            allowlist_cand_files.append(aparts[-1])
+                        raw_leaf = aparts[-1]
+                        if len(raw_leaf) > 3 and raw_leaf.casefold().endswith(".md"):
+                            for cand_fn in (raw_leaf[:-3] + ".md", raw_leaf.casefold()):
+                                if _is_valid_candidate_filename(cand_fn):
+                                    allowlist_cand_files.append(cand_fn)
                 base_cand_probes = ("example.md", "report-1.md", "a.md", "0.md", "_draft.md", "-draft.md", "z9.md")
                 all_cand_probes = tuple(dict.fromkeys([*allowlist_cand_files, *base_cand_probes]))
                 allowed_probes = [fn for fn in all_cand_probes if not path_excluded((*cand_parts, fn), proj.exclude)]
@@ -446,19 +481,9 @@ def main():
                         candidate_scope_mode = "full"
                 else:
                     # Only declare candidate_markdown provably disabled if a blanket pattern excludes ALL .md files
-                    # under cand_parts (and zero !allowlist carve-outs survived above). Otherwise keep enabled as
-                    # partial_exclude_unverified so complex partial globs NEVER silently drop an acceptance target!
-                    blanket_md_pats = {
-                        "*", "**", "*.md", "*.*",
-                        f"{cand_prefix}/*", f"{cand_prefix}/**", f"{cand_prefix}/*.md", f"{cand_prefix}/*.*",
-                    }
-                    has_blanket_md = any(
-                        (not pat.startswith("!")) and (
-                            pat.casefold() in blanket_md_pats
-                            or (len(pat) > 0 and set(pat) == {"*"})
-                        )
-                        for pat in proj.exclude
-                    )
+                    # under cand_parts (and zero !allowlist carve-outs survived above). Otherwise mark
+                    # partial_exclude_unverified so complex partial/union globs are never overclaimed as fully open!
+                    has_blanket_md = any(_pattern_matches_all_candidate_md(pat, cand_prefix) for pat in proj.exclude)
                     if has_blanket_md:
                         candidate_enabled = False
                         candidate_scope_mode = "excluded_all_markdown"
@@ -470,30 +495,40 @@ def main():
             candidate_scope_mode = "not_configured"
 
         # Exact mathematical test for files_all_excluded under catalog.py path_excluded:
-        # ONLY a pure-"*" positive rule ("*", "**", ...) matches every valid UTF-8 filename.
+        # Single-segment universal patterns ("*", "**", "?*", "*?", ...) match every nonempty path segment.
         # Even then, any surviving !allowlist carve-out keeps files accessible!
-        has_universal_star = any((not p.startswith("!")) and len(p) > 0 and set(p) == {"*"} for p in proj.exclude)
+        has_universal_nonempty = any(_pattern_matches_all_nonempty(p) for p in proj.exclude)
         surviving_allowlist = False
-        if has_universal_star:
-            for pat in proj.exclude:
-                if not pat.startswith("!"):
-                    continue
-                aparts = tuple(p for p in pat[1:].strip("/").split("/") if p)
-                if aparts and (
-                    not path_excluded(aparts, proj.exclude)
-                    or not path_excluded((*aparts, "probe.md"), proj.exclude)
-                ):
-                    surviving_allowlist = True
-                    break
-        files_all_excluded = bool(has_universal_star and not surviving_allowlist)
+        for pat in proj.exclude:
+            if not pat.startswith("!"):
+                continue
+            aparts = tuple(p for p in pat[1:].strip("/").split("/") if p)
+            if aparts and (
+                not path_excluded(aparts, proj.exclude)
+                or not path_excluded((*aparts, "probe.md"), proj.exclude)
+            ):
+                surviving_allowlist = True
+                break
+        files_all_excluded = bool(has_universal_nonempty and not surviving_allowlist)
         if files_all_excluded:
             files_scope_mode = "all_excluded"
         elif proj.exclude:
-            common_file_probes = (("README.md",), ("notes.txt",), ("_shared.md",), ("-note.md",), ("Makefile",), ("0",))
-            if any(path_excluded(parts, proj.exclude) for parts in common_file_probes):
-                files_scope_mode = "partial_exclude_restricted"
+            common_file_probes = (
+                ("README.md",), ("notes.txt",), ("_shared.md",), ("-note.md",),
+                ("Makefile",), ("0",), ("a",), ("\u4e2d\u6587.md",),
+            )
+            allowed_file_probes = [parts for parts in common_file_probes if not path_excluded(parts, proj.exclude)]
+            if has_universal_nonempty and surviving_allowlist:
+                files_scope_mode = "restricted_allowlist"
+            elif allowed_file_probes or surviving_allowlist:
+                if len(allowed_file_probes) < len(common_file_probes):
+                    files_scope_mode = "partial_exclude_restricted"
+                else:
+                    files_scope_mode = "partial_exclude"
             else:
-                files_scope_mode = "partial_exclude"
+                # Zero probes survived under complex non-trivial positive rules (e.g. union globs like ["[a-z]*", "[!a-z]*"] or ["?", "??*"]):
+                # explicitly flag as unverified rather than claiming full effective file scope!
+                files_scope_mode = "exclude_rules_unverified"
         else:
             files_scope_mode = "full"
 
@@ -564,7 +599,9 @@ def main():
     all_pids = [p["id"] for p in projects_out]
     file_accessible_pids = [p["id"] for p in projects_out if not p["files_all_excluded"]]
     excluded_all_files_pids = [p["id"] for p in projects_out if p["files_all_excluded"]]
+    unverified_exclude_files_pids = [p["id"] for p in projects_out if p["files_scope_mode"] == "exclude_rules_unverified"]
     candidate_enabled_pids = [p["id"] for p in projects_out if p["candidate_enabled"]]
+    unverified_exclude_cand_pids = [p["id"] for p in projects_out if p["candidate_scope_mode"] == "partial_exclude_unverified"]
 
     file_save_cfg = None
     file_save_error_code = None
@@ -633,9 +670,11 @@ def main():
             "registered_project_ids": all_pids,
             "authorized_project_ids": file_accessible_pids,
             "excluded_all_files_project_ids": excluded_all_files_pids,
+            "unverified_exclude_project_ids": unverified_exclude_files_pids,
             "detail": (
                 f"UTF-8 文本读取/搜索与 Worktree 发现，文件可访问 {len(file_accessible_pids)}/{len(all_pids)} 个项目"
                 + (f"（全路径排除：{', '.join(excluded_all_files_pids)}）" if excluded_all_files_pids else "")
+                + (f"（复杂排除待核实：{', '.join(unverified_exclude_files_pids)}）" if unverified_exclude_files_pids else "")
             ),
             "capability_scope_digest": canonical_sha({
                 "cap": "project_files_read",
@@ -649,8 +688,12 @@ def main():
             "mode": "enabled" if candidate_enabled_pids else "disabled",
             "registered_project_ids": all_pids,
             "authorized_project_ids": candidate_enabled_pids,
+            "unverified_exclude_project_ids": unverified_exclude_cand_pids,
             "candidate_directories": {p["id"]: p["candidate_directory"] for p in projects_out if p["candidate_enabled"]},
-            "detail": f"新建候选 Markdown（需客户端写确认、不覆盖），实际启用 {len(candidate_enabled_pids)}/{len(all_pids)} 个项目",
+            "detail": (
+                f"新建候选 Markdown（需客户端写确认、不覆盖），实际启用 {len(candidate_enabled_pids)}/{len(all_pids)} 个项目"
+                + (f"（复杂排除待核实：{', '.join(unverified_exclude_cand_pids)}）" if unverified_exclude_cand_pids else "")
+            ),
             "capability_scope_digest": canonical_sha({
                 "cap": "candidate_markdown",
                 "dirs": {p["id"]: p["candidate_directory"] for p in projects_out if p["candidate_enabled"]},
@@ -690,6 +733,7 @@ def main():
             "registered_project_ids": all_pids,
             "authorized_project_ids": file_accessible_pids if native_save_enabled else [],
             "excluded_all_files_project_ids": excluded_all_files_pids if native_save_enabled else [],
+            "unverified_exclude_project_ids": unverified_exclude_files_pids if native_save_enabled else [],
             "allowed_source_hosts_count": len(normalized_save_sources),
             "special_exceptions_count": len(file_save_cfg.special_exceptions) if file_save_cfg else 0,
             "config_error_code": file_save_error_code,
@@ -721,6 +765,7 @@ def main():
             "registered_project_ids": all_pids,
             "authorized_project_ids": file_accessible_pids if orig_export_enabled else [],
             "excluded_all_files_project_ids": excluded_all_files_pids if orig_export_enabled else [],
+            "unverified_exclude_project_ids": unverified_exclude_files_pids if orig_export_enabled else [],
             "max_file_bytes": export_cfg.max_file_bytes if export_cfg else 0,
             "config_error_code": export_error_code,
             "detail": (
@@ -746,6 +791,7 @@ def main():
             "registered_project_ids": all_pids,
             "authorized_project_ids": file_accessible_pids if chunked_enabled else [],
             "excluded_all_files_project_ids": excluded_all_files_pids if chunked_enabled else [],
+            "unverified_exclude_project_ids": unverified_exclude_files_pids if chunked_enabled else [],
             "max_file_bytes": chunked_cfg.max_file_bytes if chunked_cfg else 0,
             "protocol_version": chunked_cfg.protocol_version if chunked_cfg else None,
             "config_error_code": chunked_error_code,
@@ -1060,49 +1106,91 @@ def _parse_process_started_epoch(started_at: str | None) -> tuple[float | None, 
         return None, False
 
 
-def _config_modified_after_start(cfg_mtime: float | None, proc_start: float, has_subsecond: bool) -> bool:
+def _compare_config_mtime_to_process_start(cfg_mtime: float | None, proc_start: float, has_subsecond: bool) -> str:
+    """Compare startup-frozen config mtime to process start time conservatively.
+
+    macOS `ps -o lstart=` truncates process start time down to whole seconds (`S = floor(start)`),
+    so any config edit within `[S, S+1)` has indeterminate ordering relative to startup and MUST
+    be treated as `same_second_ambiguous` rather than `predates`.
+    """
     if cfg_mtime is None:
-        return False
+        return "unreadable"
     if has_subsecond:
-        return cfg_mtime > proc_start
-    # lstart truncates down to whole seconds; require a strictly later whole second to avoid same-second false positives
-    return math.floor(cfg_mtime) > math.floor(proc_start)
+        if cfg_mtime < proc_start:
+            return "predates"
+        if cfg_mtime > proc_start:
+            return "after"
+        return "same_second_ambiguous"
+    cfg_sec = math.floor(cfg_mtime)
+    proc_sec = math.floor(proc_start)
+    if cfg_sec < proc_sec:
+        return "predates"
+    if cfg_sec > proc_sec:
+        return "after"
+    return "same_second_ambiguous"
 
 
-def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    """Collect isolated per-(host, project) scopes from verified snapshots & local status.
+def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> dict[str, Any]:
+    """Collect isolated per-(host, project) scopes AND local-host attribution evidence.
 
-    Never merges different hosts' projects by project_id (preserving each host's exact exclude rules!),
-    and records explicit errors on corrupt/unverified snapshots so offline boundary checks fail closed.
+    - Never merges different hosts' projects by project_id (preserving each host's exact exclude rules).
+    - Records explicit errors on missing, corrupt, symlinked, or unverified snapshots so offline boundary
+      checks fail closed.
+    - Tracks explicit local-machine scope attribution (verified local `.local-inspect-status.json` for
+      `output_dir`, signed `local_host_id` in `.observed-watermarks.json`, and valid `state_dir` host IDs)
+      so peer-only snapshots can never authorize unattributed writes on a different machine.
     """
     scopes: list[dict[str, Any]] = []
     errors: list[str] = []
+    valid_snapshot_hosts: set[str] = set()
+    local_status_host_id: str | None = None
+    local_status_corrupt = False
+    watermark_local_host_id: str | None = None
 
-    # 1. Previously verified local worktree scopes (only if intact & self-signed)
+    # 1. Previously verified strictly-local worktree scopes & watermark host attribution
     if output_dir is not None:
-        local_st = output_dir / ".local-inspect-status.json"
-        if local_st.is_file() and not local_st.is_symlink():
+        out_resolved = output_dir.expanduser().resolve()
+        local_st = out_resolved / ".local-inspect-status.json"
+        if os.path.lexists(local_st):
             try:
+                if not local_st.is_file() or local_st.is_symlink():
+                    raise ValueError("not a regular file")
                 doc = read_json_strict(local_st)
-                if (
-                    verify_self_sha256(doc)
-                    and doc.get("verified_output_dir") == str(output_dir.expanduser().resolve())
-                    and isinstance(doc.get("worktree_scopes"), list)
-                ):
-                    lhid = str(doc.get("host_id") or "local")
-                    for sc in doc["worktree_scopes"]:
-                        if isinstance(sc, dict) and sc.get("project_id") and sc.get("roots"):
-                            roots = sorted({str(Path(r).expanduser().resolve()) for r in sc["roots"] if r})
-                            if roots:
-                                scopes.append({
-                                    "project_id": f"{lhid}:{sc['project_id']}",
-                                    "exclude": list(sc.get("exclude") or []),
-                                    "roots": roots,
-                                })
+                if not verify_self_sha256(doc):
+                    raise ValueError("failed self_sha256")
+                if doc.get("verified_output_dir") != str(out_resolved):
+                    raise ValueError("verified_output_dir mismatch")
+                lhid = validate_host_id(str(doc.get("host_id") or ""))
+                raw_ws = doc.get("worktree_scopes")
+                if not isinstance(raw_ws, list) or not raw_ws:
+                    raise ValueError("empty worktree_scopes")
+                loaded_local_scopes = []
+                for sc in raw_ws:
+                    if isinstance(sc, dict) and sc.get("project_id") and sc.get("roots"):
+                        roots = sorted({str(Path(r).expanduser().resolve()) for r in sc["roots"] if r})
+                        if roots:
+                            loaded_local_scopes.append({
+                                "project_id": f"{lhid}:{sc['project_id']}",
+                                "exclude": list(sc.get("exclude") or []),
+                                "roots": roots,
+                            })
+                if not loaded_local_scopes:
+                    raise ValueError("no valid worktree_scopes")
+                scopes.extend(loaded_local_scopes)
+                local_status_host_id = lhid
+            except Exception:
+                local_status_corrupt = True
+
+        wm_path = out_resolved / ".observed-watermarks.json"
+        if wm_path.is_file() and not wm_path.is_symlink():
+            try:
+                wm_doc = read_json_strict(wm_path)
+                if verify_self_sha256(wm_doc) and wm_doc.get("local_host_id"):
+                    watermark_local_host_id = validate_host_id(str(wm_doc["local_host_id"]))
             except Exception:
                 pass
 
-    # 2. All host snapshots present in state_dir (fail closed on corrupt/unverified snapshots!)
+    # 2. All host snapshots present in state_dir (fail closed on missing, corrupt, or unverified snapshots!)
     hosts_root = state_dir / "hosts"
     if os.path.lexists(hosts_root):
         if not hosts_root.is_dir() or hosts_root.is_symlink():
@@ -1117,16 +1205,24 @@ def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> 
                 hid = entry.name
                 snap_path = entry / "snapshot.json"
                 if not os.path.lexists(snap_path):
+                    errors.append(f"missing_snapshot:{hid}")
                     continue
                 try:
+                    if not snap_path.is_file() or snap_path.is_symlink():
+                        errors.append(f"invalid_snapshot_file:{hid}")
+                        continue
                     snap = read_json_strict(snap_path)
                     if not verify_self_sha256(snap):
                         errors.append(f"corrupt_snapshot_digest:{hid}")
+                        continue
+                    if snap.get("host_id") != hid:
+                        errors.append(f"snapshot_host_id_mismatch:{hid}")
                         continue
                     bchk = snap.get("boundary_check") or {}
                     if bchk.get("scope_verified") is not True:
                         errors.append(f"unverified_snapshot_scope:{hid}")
                         continue
+                    valid_snapshot_hosts.add(hid)
                     for p in snap.get("projects") or []:
                         if not isinstance(p, dict) or not p.get("id") or not p.get("root"):
                             continue
@@ -1140,7 +1236,14 @@ def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> 
                 except Exception:
                     errors.append(f"unreadable_snapshot:{hid}")
 
-    return scopes, errors
+    return {
+        "scopes": scopes,
+        "errors": errors,
+        "valid_snapshot_hosts": valid_snapshot_hosts,
+        "local_status_host_id": local_status_host_id,
+        "local_status_corrupt": local_status_corrupt,
+        "watermark_local_host_id": watermark_local_host_id,
+    }
 
 
 def verify_offline_write_boundaries(
@@ -1151,15 +1254,20 @@ def verify_offline_write_boundaries(
     check_output_dir: bool = True,
     runtime_dir: Path | None = None,
     allow_unverified_bootstrap: bool = False,
+    local_host_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify state_dir and/or output_dir when running offline/synthetic without a LaunchAgent plist.
 
-    Fails closed when snapshots are corrupt/unverified OR when zero verifiable scope sources exist
-    (unless allow_unverified_bootstrap=True is explicitly requested for an isolated empty fixture).
+    Fails closed when:
+    - Any snapshot in state_dir is missing, corrupt, symlinked, or unverified (`scope_verified != True`).
+    - No verified LOCAL host scope evidence covers the writing machine (peer-only snapshots cannot
+      prove local machine project/worktree boundaries unless `allow_unverified_bootstrap=True` is
+      explicitly requested inside an isolated synthetic workspace).
     """
     state_dir = state_dir.expanduser().resolve()
     out_resolved = output_dir.expanduser().resolve() if output_dir is not None else None
     rt_resolved = runtime_dir.expanduser().resolve() if runtime_dir is not None else None
+    clean_local_hid = validate_host_id(local_host_id) if local_host_id else None
 
     if check_output_dir and out_resolved is not None and paths_overlap(out_resolved, state_dir):
         raise RuntimeError(f"Refusing write: output_dir {out_resolved} overlaps shared state_dir {state_dir}")
@@ -1169,17 +1277,57 @@ def verify_offline_write_boundaries(
         if check_output_dir and out_resolved is not None and paths_overlap(out_resolved, rt_resolved):
             raise RuntimeError(f"Refusing write: output_dir {out_resolved} overlaps runtime_dir {rt_resolved}")
 
-    scopes, scope_errors = _collect_offline_scopes(state_dir, out_resolved)
+    info = _collect_offline_scopes(state_dir, out_resolved)
+    scopes = info["scopes"]
+    scope_errors = info["errors"]
+    valid_hosts = info["valid_snapshot_hosts"]
+    local_st_hid = info["local_status_host_id"]
+    local_st_corrupt = info["local_status_corrupt"]
+    wm_local_hid = info["watermark_local_host_id"]
+
     if scope_errors:
         raise RuntimeError(
             f"Refusing offline write: cannot trust host scope boundary in {state_dir} ({', '.join(scope_errors)})"
         )
-    if not scopes and not allow_unverified_bootstrap:
-        raise RuntimeError(
-            f"Refusing offline write without verifiable host scope boundary: no valid verified host snapshots "
-            f"found in {state_dir}. Pass --profile with origin_plist for live verification, or pass "
-            "--allow-unverified-offline-bootstrap only inside an isolated synthetic workspace."
-        )
+
+    if not allow_unverified_bootstrap:
+        if clean_local_hid is not None:
+            if local_st_hid is not None and local_st_hid != clean_local_hid:
+                raise RuntimeError(
+                    f"Refusing offline write: local status host_id={local_st_hid!r} does not match requested host {clean_local_hid!r}"
+                )
+            has_local_evidence = (clean_local_hid in valid_hosts) or (local_st_hid == clean_local_hid)
+            if not has_local_evidence:
+                if local_st_corrupt:
+                    raise RuntimeError(
+                        f"Refusing offline write for {clean_local_hid!r}: local status file is corrupt and no verified snapshot for {clean_local_hid!r} exists in {state_dir}"
+                    )
+                raise RuntimeError(
+                    f"Refusing offline write: no verified local scope found for host {clean_local_hid!r} in {state_dir} "
+                    "(peer-only snapshots cannot prove local machine boundaries). Pass --profile with origin_plist, "
+                    "refresh this host first, or pass --allow-unverified-offline-bootstrap only in an isolated synthetic workspace."
+                )
+        else:
+            # Unattributed offline call (no --profile and no --host-id): require direct local-directory attribution!
+            has_direct_local_status = local_st_hid is not None
+            has_degraded_local_view = bool(
+                out_resolved is not None
+                and (out_resolved / "dashboard.html").is_file()
+                and not (out_resolved / "dashboard.html").is_symlink()
+                and wm_local_hid is not None
+                and wm_local_hid in valid_hosts
+            )
+            if not has_direct_local_status and not has_degraded_local_view:
+                if local_st_corrupt:
+                    raise RuntimeError(
+                        f"Refusing offline write: local status in {out_resolved} is corrupt and no signed local watermark/snapshot attribution exists"
+                    )
+                raise RuntimeError(
+                    f"Refusing offline write without verified local-host attribution in {state_dir}: "
+                    "peer-only snapshots cannot prove this machine's project/worktree boundaries. "
+                    "Pass --profile <host-profile.local.json>, pass --host-id <local-host-id> matching a verified snapshot, "
+                    "target an already-verified local output_dir, or pass --allow-unverified-offline-bootstrap only in an isolated synthetic workspace."
+                )
 
     if check_state_dir:
         ok_s, iss_s = check_target_boundary(
@@ -1228,18 +1376,11 @@ def is_local_output_verified_for_degraded_redraw(
         return False
     if not html_path.is_file() or html_path.is_symlink():
         return False
-    try:
-        doc = read_json_strict(status_path)
-        if not verify_self_sha256(doc):
-            return False
-        if doc.get("host_id") != host_id or doc.get("verified_output_dir") != str(out_resolved):
-            return False
-        if not isinstance(doc.get("worktree_scopes"), list) or not doc["worktree_scopes"]:
-            return False
-    except Exception:
+    info = _collect_offline_scopes(st_resolved, out_resolved)
+    if info["errors"] or info["local_status_corrupt"] or info["local_status_host_id"] != host_id:
         return False
-    prior_scopes, scope_errors = _collect_offline_scopes(st_resolved, out_resolved)
-    if scope_errors or not prior_scopes:
+    prior_scopes = info["scopes"]
+    if not prior_scopes:
         return False
     ok_o, _ = check_target_boundary(
         out_resolved,
@@ -1298,8 +1439,9 @@ def _try_write_local_inspect_status(
         # Unverified current scope: ONLY update an existing previously-verified local status file
         if prev_doc is None:
             return
-        prior_scopes, scope_errors = _collect_offline_scopes(state_dir, output_dir)
-        if scope_errors or not prior_scopes:
+        info = _collect_offline_scopes(state_dir, output_dir)
+        prior_scopes = info["scopes"]
+        if info["errors"] or info["local_status_corrupt"] or info["local_status_host_id"] != host_id or not prior_scopes:
             return
         ok_o, _ = check_target_boundary(
             output_dir,
@@ -1508,7 +1650,7 @@ def inspect_host(
     if probe_result.get("unrecognized_server_args_count", 0) > 0:
         issues.append(f"unrecognized_server_args_count:{probe_result['unrecognized_server_args_count']}")
 
-    # Annotate hot-reloaded vs startup-frozen capabilities & detect post-startup disk config drift!
+    # Annotate hot-reloaded vs startup-frozen capabilities & detect post-startup / same-second disk config drift!
     proc_start_epoch, proc_start_has_subsec = _parse_process_started_epoch(started_at)
     startup_mtimes = probe_result.get("startup_config_mtimes") or {}
     startup_config_checks: dict[str, dict[str, Any]] = {}
@@ -1524,69 +1666,143 @@ def inspect_host(
         elif proc_start_epoch is None:
             predates = None
             status_label = "process_start_time_unverified"
-        elif mtime_val is None:
-            predates = False
-            status_label = "config_mtime_unreadable"
-            issues.append(f"startup_config_mtime_unreadable:{cfg_key}")
-        elif _config_modified_after_start(mtime_val, proc_start_epoch, proc_start_has_subsec):
-            predates = False
-            status_label = "modified_after_process_start"
-            issues.append(f"startup_config_modified_after_process_start:{cfg_key}")
         else:
-            predates = True
-            status_label = "predates_process_start"
+            cmp_res = _compare_config_mtime_to_process_start(mtime_val, proc_start_epoch, proc_start_has_subsec)
+            if cmp_res == "unreadable":
+                predates = False
+                status_label = "config_mtime_unreadable"
+                issues.append(f"startup_config_mtime_unreadable:{cfg_key}")
+            elif cmp_res == "after":
+                predates = False
+                status_label = "modified_after_process_start"
+                issues.append(f"startup_config_modified_after_process_start:{cfg_key}")
+            elif cmp_res == "same_second_ambiguous":
+                predates = None
+                status_label = "same_second_ambiguous_with_process_start"
+                issues.append(f"startup_config_same_second_ambiguous:{cfg_key}")
+            else:
+                predates = True
+                status_label = "predates_process_start"
         startup_config_checks[cfg_key] = {
             "mtime_utc": mtime_utc,
             "predates_process_start": predates,
             "status": status_label,
         }
 
+    projects = probe_result.get("projects") or []
+    base_file_accessible_pids = [p["id"] for p in projects if not p.get("files_all_excluded")]
+
     for cap_id in ("project_files_read", "candidate_markdown", "agent_history"):
         cap = capabilities_map.get(cap_id)
         if isinstance(cap, dict):
             cap["activation_model"] = "hot_reloaded"
+            cap["disk_configured_enabled"] = bool(cap.get("enabled"))
             cap["live_activation_status"] = "hot_reloaded_active" if cap.get("enabled") else "disabled"
+            cap["tool_registration_status"] = "always_registered_core"
+            cap["runtime_request_policy"] = "hot_reloaded_policy"
 
     startup_cap_keys = {
         "native_file_save": ("file_config",),
         "original_file_export": ("file_export_config",),
         "chunked_file_export": ("file_export_config", "chunked_export_config"),
     }
+    any_startup_digest_resealed = False
     for cap_id, req_keys in startup_cap_keys.items():
         cap = capabilities_map.get(cap_id)
         if not isinstance(cap, dict):
             continue
+        disk_enabled = bool(cap.get("enabled"))
+        disk_mode = cap.get("mode") or "disabled"
         cap["activation_model"] = "startup_frozen"
+        cap["disk_configured_enabled"] = disk_enabled
         cap["live_tool_registration_verified"] = False
+        cap["runtime_request_policy"] = (
+            "startup_frozen_until_restart" if cap_id == "native_file_save" else "runtime_rereads_disk_disable"
+        )
         relevant = [startup_config_checks[k] for k in req_keys if k in startup_config_checks]
         any_modified_after = any(c["status"] == "modified_after_process_start" for c in relevant)
+        any_same_second = any(c["status"] == "same_second_ambiguous_with_process_start" for c in relevant)
+        any_unreadable = any(c["status"] == "config_mtime_unreadable" for c in relevant)
         any_unverified_start = any(c["status"] == "process_start_time_unverified" for c in relevant)
         if skip_live_service_checks:
-            cap["live_activation_status"] = "offline_disk_config" if cap.get("enabled") else "disabled_on_disk"
-        elif any_modified_after:
-            cap["live_activation_status"] = "pending_restart_config_modified_after_start"
-            if cap.get("mode") == "enabled":
-                cap["mode"] = "disk_enabled_pending_restart"
-            elif cap.get("mode") == "disabled":
-                cap["mode"] = "disk_disabled_pending_restart"
-            elif cap.get("mode") == "inspection_only":
-                cap["mode"] = "inspection_only_pending_restart"
-            cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改晚于活进程启动时间，尚未重启生效"
+            cap["live_activation_status"] = "offline_disk_config" if disk_enabled else "disabled_on_disk"
+            cap["tool_registration_status"] = "offline_not_checked"
+        elif not relevant:
+            cap["live_activation_status"] = "not_configured_in_launch_args"
+            cap["tool_registration_status"] = "not_registered_not_configured"
+        elif any_modified_after or any_same_second or any_unreadable:
+            # Never claim verified live open OR silently drop as not_authorized when startup state is unknown!
+            cap["enabled"] = False
+            cap["authorized_project_ids"] = []
+            cap["pending_project_ids"] = list(base_file_accessible_pids)
+            if any_modified_after or any_unreadable:
+                cap["live_activation_status"] = "pending_restart_config_modified_after_start"
+                cap["tool_registration_status"] = "unverified_pending_restart"
+                if disk_mode == "enabled":
+                    cap["mode"] = "disk_enabled_pending_restart"
+                elif disk_mode == "inspection_only":
+                    cap["mode"] = "inspection_only_pending_restart"
+                else:
+                    cap["mode"] = "disk_disabled_pending_restart"
+                cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改晚于活进程启动时间，实际工具注册/生效状态待重启后核实"
+            else:
+                cap["live_activation_status"] = "ambiguous_same_second_config_mtime"
+                cap["tool_registration_status"] = "unverified_same_second_startup"
+                if disk_mode == "enabled":
+                    cap["mode"] = "disk_enabled_startup_order_ambiguous"
+                elif disk_mode == "inspection_only":
+                    cap["mode"] = "inspection_only_startup_order_ambiguous"
+                else:
+                    cap["mode"] = "disk_disabled_startup_order_ambiguous"
+                cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改与进程秒级启动时间处于同一秒，先后顺序无法判定，需重启后核实"
+            cap["capability_scope_digest"] = sha256_canonical({
+                "base_scope_digest": cap.get("capability_scope_digest"),
+                "enabled": cap["enabled"],
+                "mode": cap["mode"],
+                "live_activation_status": cap["live_activation_status"],
+            })
+            any_startup_digest_resealed = True
         elif any_unverified_start:
-            if cap.get("mode") == "enabled":
+            if disk_enabled:
+                cap["enabled"] = False
+                cap["authorized_project_ids"] = []
+                cap["pending_project_ids"] = list(base_file_accessible_pids)
                 cap["mode"] = "disk_configured_unverified"
                 cap["live_activation_status"] = "disk_configured_unverified_startup_time"
+                cap["tool_registration_status"] = "unverified_startup_time"
                 cap["detail"] = (cap.get("detail") or "") + "（仅磁盘配置启用，未能解析进程启动时间或直连核验工具注册）"
+                cap["capability_scope_digest"] = sha256_canonical({
+                    "base_scope_digest": cap.get("capability_scope_digest"),
+                    "enabled": cap["enabled"],
+                    "mode": cap["mode"],
+                    "live_activation_status": cap["live_activation_status"],
+                })
+                any_startup_digest_resealed = True
             else:
                 cap["live_activation_status"] = "disabled_on_disk"
+                cap["tool_registration_status"] = "unverified_startup_time_disabled_on_disk"
         else:
-            if cap.get("enabled"):
+            if disk_enabled:
                 cap["live_activation_status"] = "disk_configured_predates_process_start"
+                cap["tool_registration_status"] = "inferred_from_pre_start_config"
                 cap["detail"] = (cap.get("detail") or "") + "（磁盘启动配置早于进程启动，未直连核验工具注册）"
             else:
                 cap["live_activation_status"] = "disabled_on_disk"
+                cap["tool_registration_status"] = "not_registered_pre_start_disabled"
 
-    projects = probe_result.get("projects") or []
+    if any_startup_digest_resealed and isinstance(policy_info, dict) and policy_info.get("host_security_boundary_digest"):
+        policy_info["host_security_boundary_digest"] = sha256_canonical({
+            "base_security_digest": policy_info["host_security_boundary_digest"],
+            "startup_capability_states": {
+                cid: {
+                    "mode": (capabilities_map.get(cid) or {}).get("mode"),
+                    "live_activation_status": (capabilities_map.get(cid) or {}).get("live_activation_status"),
+                    "capability_scope_digest": (capabilities_map.get(cid) or {}).get("capability_scope_digest"),
+                }
+                for cid in sorted(startup_cap_keys)
+            },
+        })
+
     worktree_scopes = probe_result.get("worktree_scopes") or []
     scope_verified = bool(runtime_binding_verified and probe_result.get("ok") is True)
 
@@ -1804,6 +2020,7 @@ def verify_profile_write_boundaries(
             check_output_dir=check_output_dir,
             runtime_dir=runtime_dir,
             allow_unverified_bootstrap=allow_unverified_bootstrap,
+            local_host_id=profile.get("host_id"),
         )
 
     res = inspect_host(

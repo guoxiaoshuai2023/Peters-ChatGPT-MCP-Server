@@ -985,17 +985,22 @@ def _launchctl_pid(label: str) -> int | None:
 
 
 def _ps_process_info(pid: int) -> tuple[str | None, str | None]:
+    ps_env = dict(os.environ)
+    ps_env["LC_ALL"] = "C"
+    ps_env["LANG"] = "C"
     try:
         started = subprocess.run(
             ["/bin/ps", "-ww", "-o", "lstart=", "-p", str(pid)],
             capture_output=True,
             text=True,
+            env=ps_env,
             timeout=5,
         )
         args = subprocess.run(
             ["/bin/ps", "-ww", "-o", "args=", "-p", str(pid)],
             capture_output=True,
             text=True,
+            env=ps_env,
             timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1323,10 +1328,10 @@ def verify_offline_write_boundaries(
                         f"Refusing offline write: local status in {out_resolved} is corrupt and no signed local watermark/snapshot attribution exists"
                     )
                 raise RuntimeError(
-                    f"Refusing offline write without verified local-host attribution in {state_dir}: "
-                    "peer-only snapshots cannot prove this machine's project/worktree boundaries. "
-                    "Pass --profile <host-profile.local.json>, pass --host-id <local-host-id> matching a verified snapshot, "
-                    "target an already-verified local output_dir, or pass --allow-unverified-offline-bootstrap only in an isolated synthetic workspace."
+                    f"Refusing offline write without verified local writer-host evidence in {state_dir}: "
+                    "a remote target or peer-only snapshot cannot prove this writing machine's project/worktree boundaries. "
+                    "Pass --profile <host-profile.local.json> for the local writing host, target an already-verified local output_dir, "
+                    "or pass --allow-unverified-offline-bootstrap only inside an isolated synthetic workspace."
                 )
 
     if check_state_dir:
@@ -1717,13 +1722,20 @@ def inspect_host(
         cap["disk_configured_enabled"] = disk_enabled
         cap["live_tool_registration_verified"] = False
         cap["runtime_request_policy"] = (
-            "startup_frozen_until_restart" if cap_id == "native_file_save" else "runtime_rereads_disk_disable"
+            "runtime_rereads_disk_policy_write_not_enabled"
+            if cap_id == "native_file_save"
+            else "runtime_rereads_disk_policy_export_disabled"
         )
         relevant = [startup_config_checks[k] for k in req_keys if k in startup_config_checks]
         any_modified_after = any(c["status"] == "modified_after_process_start" for c in relevant)
         any_same_second = any(c["status"] == "same_second_ambiguous_with_process_start" for c in relevant)
         any_unreadable = any(c["status"] == "config_mtime_unreadable" for c in relevant)
         any_unverified_start = any(c["status"] == "process_start_time_unverified" for c in relevant)
+        denial_note = (
+            "；新保存请求按磁盘策略即时拒绝 write_not_enabled"
+            if cap_id == "native_file_save"
+            else "；运行期导出能力查询按磁盘策略即时拒绝 export_disabled"
+        )
         if skip_live_service_checks:
             cap["live_activation_status"] = "offline_disk_config" if disk_enabled else "disabled_on_disk"
             cap["tool_registration_status"] = "offline_not_checked"
@@ -1740,21 +1752,25 @@ def inspect_host(
                 cap["tool_registration_status"] = "unverified_pending_restart"
                 if disk_mode == "enabled":
                     cap["mode"] = "disk_enabled_pending_restart"
+                    cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改晚于活进程启动时间，工具注册与生效状态待重启后核实"
                 elif disk_mode == "inspection_only":
                     cap["mode"] = "inspection_only_pending_restart"
+                    cap["detail"] = (cap.get("detail") or "") + f" ⚠️ 磁盘配置修改晚于活进程启动时间（工具注册待重启核实{denial_note}）"
                 else:
                     cap["mode"] = "disk_disabled_pending_restart"
-                cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改晚于活进程启动时间，实际工具注册/生效状态待重启后核实"
+                    cap["detail"] = (cap.get("detail") or "") + f" ⚠️ 磁盘配置修改晚于活进程启动时间（工具注册与旧元数据待重启核实{denial_note}）"
             else:
                 cap["live_activation_status"] = "ambiguous_same_second_config_mtime"
                 cap["tool_registration_status"] = "unverified_same_second_startup"
                 if disk_mode == "enabled":
                     cap["mode"] = "disk_enabled_startup_order_ambiguous"
+                    cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改与进程秒级启动时间处于同一秒，先后顺序无法判定，需重启后核实"
                 elif disk_mode == "inspection_only":
                     cap["mode"] = "inspection_only_startup_order_ambiguous"
+                    cap["detail"] = (cap.get("detail") or "") + f" ⚠️ 磁盘配置修改与进程秒级启动时间处于同一秒（工具注册待核实{denial_note}）"
                 else:
                     cap["mode"] = "disk_disabled_startup_order_ambiguous"
-                cap["detail"] = (cap.get("detail") or "") + " ⚠️ 磁盘配置修改与进程秒级启动时间处于同一秒，先后顺序无法判定，需重启后核实"
+                    cap["detail"] = (cap.get("detail") or "") + f" ⚠️ 磁盘配置修改与进程秒级启动时间处于同一秒（工具注册与旧元数据待核实{denial_note}）"
             cap["capability_scope_digest"] = sha256_canonical({
                 "base_scope_digest": cap.get("capability_scope_digest"),
                 "enabled": cap["enabled"],
@@ -1763,24 +1779,31 @@ def inspect_host(
             })
             any_startup_digest_resealed = True
         elif any_unverified_start:
+            # Startup time could not be verified: keep BOTH enabled and disabled configured capabilities
+            # conservatively in unverified_capabilities instead of claiming confirmed open OR confirmed closed!
+            cap["enabled"] = False
+            cap["authorized_project_ids"] = []
+            cap["pending_project_ids"] = list(base_file_accessible_pids)
+            cap["tool_registration_status"] = "unverified_startup_time"
             if disk_enabled:
-                cap["enabled"] = False
-                cap["authorized_project_ids"] = []
-                cap["pending_project_ids"] = list(base_file_accessible_pids)
                 cap["mode"] = "disk_configured_unverified"
                 cap["live_activation_status"] = "disk_configured_unverified_startup_time"
-                cap["tool_registration_status"] = "unverified_startup_time"
                 cap["detail"] = (cap.get("detail") or "") + "（仅磁盘配置启用，未能解析进程启动时间或直连核验工具注册）"
-                cap["capability_scope_digest"] = sha256_canonical({
-                    "base_scope_digest": cap.get("capability_scope_digest"),
-                    "enabled": cap["enabled"],
-                    "mode": cap["mode"],
-                    "live_activation_status": cap["live_activation_status"],
-                })
-                any_startup_digest_resealed = True
             else:
-                cap["live_activation_status"] = "disabled_on_disk"
-                cap["tool_registration_status"] = "unverified_startup_time_disabled_on_disk"
+                cap["mode"] = (
+                    "inspection_only_unverified_startup_time"
+                    if disk_mode == "inspection_only"
+                    else "disk_disabled_unverified_startup_time"
+                )
+                cap["live_activation_status"] = "disk_disabled_unverified_startup_time"
+                cap["detail"] = (cap.get("detail") or "") + f"（未能解析进程启动时间，工具注册与旧元数据待核实{denial_note}）"
+            cap["capability_scope_digest"] = sha256_canonical({
+                "base_scope_digest": cap.get("capability_scope_digest"),
+                "enabled": cap["enabled"],
+                "mode": cap["mode"],
+                "live_activation_status": cap["live_activation_status"],
+            })
+            any_startup_digest_resealed = True
         else:
             if disk_enabled:
                 cap["live_activation_status"] = "disk_configured_predates_process_start"

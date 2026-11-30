@@ -1481,10 +1481,11 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             self.assertNotEqual(scope_a, scope_b)
             m_b = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
             write_dashboard_outputs(m_b, out_dir)
+            prof_path = _write_json(root / "fixture-prof.json", prof)
 
             # 1) Overwritten --target-file with A's expectations MUST BE REJECTED (no Frankenstein event!)
             rc_frank = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(targets_same_path),
                 "--expect-snapshot-seq", "1",
@@ -1500,7 +1501,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 2) Frozen A --target-file + conflicting --scope-digest B MUST BE REJECTED!
             rc_mix = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(targets_a_frozen),
                 "--scope-digest", scope_b,
@@ -1513,7 +1514,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 3) Bare --from-snapshot (omitted verified-at OR end-of-run timestamp after B) MUST BE REJECTED!
             rc_bare_omit = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--from-snapshot",
                 "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
@@ -1524,7 +1525,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 4) --from-snapshot with ONLY --expect-scope-digest (missing sha256 or runtime fp) MUST BE REJECTED!
             rc_only_scope = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--from-snapshot", "--expect-scope-digest", scope_b,
                 "--verdict", "passed_real", "--evidence-tier", "real_chatgpt_business",
@@ -1535,7 +1536,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 5) Temporal guard on --target-file: Jan 2 timestamp against Nov 30 target MUST BE REJECTED!
             rc_past = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(targets_a_frozen),
                 "--verified-at", "2026-01-02T00:00:00Z",
@@ -1552,7 +1553,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 t["acceptance_contract_version"] = "v0"
             targets_v0_path = _write_json(root / "targets-v0.json", targets_v0_doc)
             rc_v0 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-b", "--source-id", "codex",
                 "--target-file", str(targets_v0_path),
                 "--verified-at", t_a,
@@ -1575,7 +1576,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap_v0_doc["acceptance_contract_version"] = "v0"
             snap_v0_path = _write_json(root / "snapshot-v0.json", with_self_sha256(snap_v0_doc))
             rc_sv0 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-b", "--source-id", "antigravity",
                 "--snapshot-file", str(snap_v0_path),
                 "--verified-at", t_a,
@@ -2046,11 +2047,12 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             snap_b = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
             m_b = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), self.releases_doc)
             write_dashboard_outputs(m_b, out_dir)
+            prof_path = _write_json(root / "fixture-prof.json", prof)
             t_end = (datetime.now(timezone.utc) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
             # 1) Unpinned mutable out/acceptance-targets.json with completion time MUST BE REFUSED!
             rc1 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(out_dir / "acceptance-targets.json"),
                 "--verified-at", t_end,
@@ -2062,7 +2064,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 2) Unpinned mutable state/hosts/fixture/snapshot.json with completion time MUST BE REFUSED!
             rc2 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--snapshot-file", str(state_dir / "hosts" / "fixture" / "snapshot.json"),
                 "--verified-at", t_end,
@@ -2075,7 +2077,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 3) Frozen distinct copies with completion time SUCCEED and bind A -> evaluate stale under B!
             rc3 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(frozen_targets_a),
                 "--verified-at", t_end,
@@ -2089,7 +2091,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
 
             # 4) Mutable canonical target WITH matching --expect-snapshot-sha256 B succeeds cleanly!
             rc4 = ops_cli_main([
-                "record", "--host-id", "fixture", "--state-dir", str(state_dir),
+                "record", "--profile", str(prof_path), "--host-id", "fixture", "--state-dir", str(state_dir),
                 "--target-type", "repo_agent", "--project-id", "proj-a", "--source-id", "codex",
                 "--target-file", str(out_dir / "acceptance-targets.json"),
                 "--expect-snapshot-sha256", snap_b["self_sha256"],
@@ -2809,9 +2811,9 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                     self.assertEqual(model_off_empty["hosts"][0]["capabilities"][cid]["mode"], exp_mode)
                     self.assertEqual(model_off_empty["hosts"][0]["capabilities"][cid]["acceptance_status"], "coverage_unconfirmed")
                     self.assertEqual(model_off_hist["hosts"][0]["capabilities"][cid]["acceptance_status"], "stale")
-                self.assertEqual(unv_off["native_file_save"]["runtime_request_policy"], "startup_frozen_until_restart")
-                self.assertEqual(unv_off["original_file_export"]["runtime_request_policy"], "runtime_rereads_disk_disable")
-                self.assertEqual(unv_off["chunked_file_export"]["runtime_request_policy"], "runtime_rereads_disk_disable")
+                self.assertEqual(unv_off["native_file_save"]["runtime_request_policy"], "runtime_rereads_disk_policy_write_not_enabled")
+                self.assertEqual(unv_off["original_file_export"]["runtime_request_policy"], "runtime_rereads_disk_policy_export_disabled")
+                self.assertEqual(unv_off["chunked_file_export"]["runtime_request_policy"], "runtime_rereads_disk_policy_export_disabled")
 
             # 5) Clean disabled BEFORE startup (-2s) -> not_authorized & healthy
             _set_enabled(False, epoch - 2)
@@ -2911,6 +2913,109 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 ops_cli_main(["render", "--state-dir", str(state_dir), "--output-dir", str(out_verified), "--no-materialize"]),
                 0,
             )
+
+    def test_29_r6_cross_host_record_writer_attribution_and_localized_or_unparseable_ps_startup(self) -> None:
+        """Closes R5 closeout items 1 & 2: remote record target != writer host, LC_ALL=C ps, & bidirectional unverified startup."""
+        with tempfile.TemporaryDirectory(prefix="ops-r6-closeout-") as td:
+            root = Path(td).resolve()
+            state_dir = root / "state"
+            peer_repo = root / "peer-repo"
+            writer_repo = root / "writer-repo"
+            peer_repo.mkdir()
+            writer_repo.mkdir()
+            now_s = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+            peer_snap = with_self_sha256({
+                "schema_version": 1, "acceptance_contract_version": "v1", "snapshot_seq": 1,
+                "captured_at_utc": now_s, "host_id": "peer-fixture", "display_name": "Peer",
+                "runtime": {"runtime_binding_verified": True, "verified_clean": True, "content_fingerprint": self.candidate_fp, "bundle_mode": "candidate"},
+                "policy": {"mode": "v1", "full_policy_digest": "a" * 64, "host_security_boundary_digest": "a" * 64},
+                "boundary_check": {"scope_verified": True, "state_dir_outside_all_worktrees": True, "output_dir_protected_from_mcp": True},
+                "projects": [{"id": "peer-proj", "name": "Peer Proj", "root": str(peer_repo), "exclude": []}],
+                "sources": {}, "project_sources": {}, "capabilities": {}, "health": {"ok": True, "issues": []},
+            })
+            _write_json(state_dir / "hosts" / "peer-fixture" / "snapshot.json", peer_snap)
+
+            rec_base = [
+                "record", "--state-dir", str(state_dir), "--host-id", "peer-fixture",
+                "--target-type", "negative_security", "--check-id", "private_exclude_isolation",
+                "--verdict", "coverage_unconfirmed", "--evidence-tier", "l4_isolated",
+                "--verifier-role", "independent", "--verified-by", "codex",
+                "--runtime-fingerprint", self.candidate_fp, "--policy-digest", "a" * 64, "--scope-digest", "a" * 64,
+            ]
+
+            # 1a) Peer-only offline `record --host-id peer-fixture` (NO --profile, NO verified local output) MUST FAIL CLOSED!
+            self.assertEqual(ops_cli_main(rec_base), 1)
+            self.assertFalse((state_dir / "acceptance").exists())
+
+            # 1b) Cross-host `record --host-id peer-fixture --render --output-dir <verified-local-out>` where local marker
+            #     belongs to `writer-fixture` MUST SUCCEED without misattributing watermark local_host_id to `peer-fixture`!
+            local_out = root / "verified-out"
+            local_out.mkdir()
+            _write_json(local_out / ".local-inspect-status.json", with_self_sha256({
+                "schema_version": 1, "host_id": "writer-fixture", "verified_output_dir": str(local_out),
+                "last_attempt_at_utc": now_s, "last_attempt_ok": True, "last_error_codes": [],
+                "worktree_scopes": [{"project_id": "writer-proj", "roots": [str(writer_repo)], "exclude": []}],
+            }))
+            self.assertEqual(ops_cli_main([*rec_base, "--render", "--output-dir", str(local_out)]), 0)
+            self.assertEqual(len(list((state_dir / "acceptance" / "peer-fixture").glob("*.json"))), 1)
+            wm_doc = json.loads((local_out / ".observed-watermarks.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(wm_doc.get("local_host_id"), "peer-fixture")
+
+            # 2a) Real `_ps_process_info(os.getpid())` under `LC_ALL=zh_CN.UTF-8` MUST still return parseable C-locale lstart!
+            from ops.inspect_host import _parse_process_started_epoch, _ps_process_info
+            with mock.patch.dict(os.environ, {"LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"}):
+                st_text, args_text = _ps_process_info(os.getpid())
+            self.assertIsNotNone(st_text)
+            self.assertIsNotNone(args_text)
+            parsed_epoch, _ = _parse_process_started_epoch(st_text)
+            self.assertIsNotNone(parsed_epoch, f"Failed to parse C-locale lstart under zh_CN.UTF-8: {st_text!r}")
+
+            # 2b) Even when startup time is unparseable (e.g. localized/unknown string), BOTH disk-enabled AND
+            #     disk-disabled startup-frozen capabilities MUST stay in unverified_capabilities (never silently not_authorized)
+            #     and distinguish registration from new-save `write_not_enabled` runtime policy!
+            base = root / "h-unp"
+            rt, argv = self._build_v1_fixture(base)
+            plist_path = root / "unp.plist"
+            plist_path.write_bytes(plistlib.dumps({
+                "Label": "com.syn.unp", "ProgramArguments": argv, "WorkingDirectory": str(rt),
+            }))
+            prof = {
+                "host_id": "unit-unp", "display_name": "Unit Unp",
+                "runtime_dir": str(rt), "python_bin": sys.executable,
+                "origin_plist": str(plist_path), "origin_label": "com.syn.unp",
+                "state_dir": str(root / "st-unp"), "output_dir": str(root / "out-unp"),
+            }
+            args_str = " ".join(argv).strip()
+            flags = ("--file-config", "--file-export-config", "--chunked-export-config")
+            cfg_paths = [Path(argv[argv.index(f) + 1]) for f in flags]
+            caps = ("native_file_save", "original_file_export", "chunked_file_export")
+
+            for disk_val in (False, True):
+                for p in cfg_paths:
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                    doc["enabled"] = disk_val
+                    p.write_text(json.dumps(doc), encoding="utf-8")
+                with mock.patch("ops.inspect_host._launchctl_pid", return_value=999), \
+                     mock.patch("ops.inspect_host._ps_process_info", return_value=("一 11/30 00:10:00 2026", args_str)), \
+                     mock.patch("ops.inspect_host._live_process_cwd", return_value=rt), \
+                     mock.patch("ops.inspect_host._http_probe", return_value=401):
+                    snap = inspect_host(prof, write_snapshot=False)
+                bundle = {"snapshots": {"unit-unp": snap}, "records_by_host": {}, "host_warnings": {}, "sync_probes": {}, "global_warnings": []}
+                model = compute_dashboard_model(bundle, self.releases_doc)
+                queued = {t["capability_id"] for t in model["acceptance_targets"] if t["target_type"] == "capability"}
+                unv = {u["capability_id"]: u for u in model["unverified_capabilities"]}
+                for cid in caps:
+                    self.assertNotIn(cid, queued)
+                    self.assertIn(cid, unv)
+                    cobj = model["hosts"][0]["capabilities"][cid]
+                    self.assertFalse(cobj["enabled"])
+                    self.assertEqual(cobj["authorized_project_ids"], [])
+                    self.assertEqual(cobj["acceptance_status"], "coverage_unconfirmed")
+                    self.assertEqual(cobj["tool_registration_status"], "unverified_startup_time")
+                self.assertEqual(unv["native_file_save"]["runtime_request_policy"], "runtime_rereads_disk_policy_write_not_enabled")
+                if not disk_val:
+                    self.assertIn("write_not_enabled", model["hosts"][0]["capabilities"]["native_file_save"]["detail"])
 
 
 if __name__ == "__main__":

@@ -434,13 +434,16 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
             allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
         )
     else:
+        # Target `--host-id` names the acceptance subject (possibly a remote peer), NEVER the writing machine!
+        # Require independent writer-host evidence (pass `--profile`, target a verified local `--output-dir`,
+        # or pass `--allow-unverified-offline-bootstrap` only inside an isolated synthetic workspace).
         verify_offline_write_boundaries(
             state_dir,
             render_output_dir,
             check_state_dir=True,
             check_output_dir=bool(args.render),
             allow_unverified_bootstrap=bool(args.allow_unverified_offline_bootstrap),
-            local_host_id=host_id,
+            local_host_id=None,
         )
 
     binding_modes = sum(bool(x) for x in (args.target_file, args.snapshot_file, args.from_snapshot))
@@ -644,7 +647,7 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
             watermark_path=render_output_dir / ".observed-watermarks.json",
             persist_watermarks=True,
             local_status_path=render_output_dir / ".local-inspect-status.json",
-            local_host_id=(profile["host_id"] if profile else host_id),
+            local_host_id=(profile["host_id"] if profile else None),
         )
         model = compute_dashboard_model(bundle, releases_doc, snapshot_stale_hours=args.stale_hours)
         out["outputs"] = write_dashboard_outputs(model, render_output_dir)

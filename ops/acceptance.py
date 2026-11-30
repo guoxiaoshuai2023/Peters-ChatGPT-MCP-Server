@@ -1274,6 +1274,7 @@ def compute_dashboard_model(
                 "pending_restart_config_modified_after_start",
                 "ambiguous_same_second_config_mtime",
                 "disk_configured_unverified_startup_time",
+                "disk_disabled_unverified_startup_time",
             }
             scope_unverified_reason = f"startup_frozen_config:{live_act}" if is_startup_unverified else None
             if cap_unverified_excl_pids:

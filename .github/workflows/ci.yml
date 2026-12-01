@@ -59,6 +59,11 @@ jobs:
           echo "Running ${#TARGETS[@]} deterministic unittest targets via python -m unittest..."
           PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
 
+      - name: Run independent ops layer tests & validate RELEASES.json
+        run: |
+          PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s ops/tests -v
+          PYTHONDONTWRITEBYTECODE=1 python -B ops/mcp_ops.py validate-releases
+
       - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5/v0.5.6/v0.5.7 frozen & v0.5.8 candidate)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
@@ -114,7 +119,7 @@ jobs:
           violations = []
           for rel in tracked:
               if rules[0][1].search(rel):
-                  violations.append((rel, "pycache", rel))
+                  violations.append((rel, "pycache"))
                   continue
               path = Path(rel)
               if not path.is_file():
@@ -130,10 +135,10 @@ jobs:
                           continue
                       if rel.endswith("test_file_release.py") and name == "private_key":
                           continue
-                      violations.append((rel, name, val[:60]))
+                      violations.append((rel, name))
           if violations:
-              for v in violations[:20]:
-                  print("VIOLATION:", v)
+              for rel, name in violations[:20]:
+                  print(f"VIOLATION: path={rel} rule={name}")
               raise SystemExit(1)
           print(f"PRIVACY_HYGIENE_SCAN: OK ({len(tracked)} tracked files, 0 violations)")
           PY

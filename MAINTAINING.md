@@ -1,107 +1,180 @@
-# Peters ChatGPT MCP Server — 长期维护与开发入口指南
+# Peters ChatGPT MCP Server — 长期维护与多机标准运维指南
 
-本文面向未来接手维护或按需修复的全新 Agent 与操作者，提供一页式权威基线、安全边界、测试、构建、部署与回滚指引。
+本文面向任意一台正式主机上的本地维护 Agent、独立验收方（Codex）与操作者，提供统一、可重复执行的版本基线、多机升级同步、权限调整、看板刷新、验收对接与安全回滚规范。
+
+> **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
+> **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
+> **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）
 
 ---
 
-## 1. 当前唯一正式稳定基线
+## 1. 当前正式稳定维护基线
 
-| 项 | 值 |
+以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.5.8`**：
+
+| 项 | 权威核定值 |
 | --- | --- |
-| 正式版本 / Tag | **`v0.5.5`**（冻结源码提交 `b20a5891e3b5047cd6fc261f28223004de84fee0`） |
-| 正式源码目录 | `versions/0.5.5/` |
-| `source_content_fingerprint` | `4e3c3373183594de9599035c128198a96d6899b252bef060f9d534e1b39e56c3` |
-| `candidate_fingerprint`（生产包） | `66d641052da882a1aa96f4b4dcbf476322336298416e0cbbd0cfc35d60f9ca9b` |
-| `rollback_fingerprint`（检查用） | `b20c3b5ff288d795f042a3ccab02839afe89a3182386ceefec0a25f56b17e739` |
-| 依赖锁定文件 | `versions/0.5.5/requirements.lock`（Python 3.12 / macOS arm64 验证） |
+| 正式版本 / Tag / Release | **`v0.5.8`**（`main` 合并提交 `5b79fc93e47df8694773b078b51c7df7ffffb257`，L4 PASS 冻结提交 `8da55c456779c1ed71cd9db4e0e0620b967ffd38`） |
+| 正式源码目录 | `versions/0.5.8/`（冻结只读） |
+| `source_content_fingerprint` | `f8b39ee4640a9ac5ecf552a77455723dab69d2c2c3c4185b3cb528b69bd2d01d` |
+| `candidate_fingerprint`（69 文件，生产包） | `e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8` |
+| `rollback_fingerprint`（69 文件，检查包） | `fb5bc06b7bf1c70c4e944105c1dd0230591b12ed66a8c066a22aa7cef11cf78b` |
+| 推荐安全回滚版本 | `0.5.7`（`candidate_fingerprint = 7ac3d3270f38c12c67d0a7837696dbcfefbc24471a8e64ad0cecfe14a149701c`） |
+| 依赖锁定文件 | `versions/0.5.8/requirements.lock`（Python 3.12 / macOS arm64） |
 | 历史实验线（勿用于生产） | 根目录 `peters_mcp/`（`0.6.0`）仅为早期独立实验线，保留供查阅 |
 
-> **冻结原则**：绝不原地修改已发布的 `versions/0.5.5/` 及其 `BUILD_SPEC.json` 内文件，以保证 Tag `v0.5.5` 与现网运行包指纹永久可复现。任何新版本修复须复制派生新版本目录（如 `versions/0.5.6/`）并通过独立分支 + PR 进入 `main`。
+> **冻结与分离原则**：
+> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.5.8/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
+> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号。
+> 3. **正式版本 ≠ 全机全项目已验收**：每台主机的实际部署指纹、生效权限及真实 ChatGPT 验收状态由本机运行态快照与独立验收账本分别追踪。
 
 ---
 
-## 2. 产品目标与核心安全边界
+## 2. 本机首次接入（每台主机一次性建立本地 Profile）
 
-1. **统一 `v2` 项目白名单**：新增一个目录或已校验 Git 仓库后，同一已认证客户端可访问该项目的文件浏览/搜索/读取、有效 worktree、候选 Markdown（需客户端写确认）以及所有已启用历史来源的归属可核实公开会话；撤销项目或添加 `denied_threads` 后立即全路径 fail-closed。
-2. **四来源只读会话核验**：
-   - **Codex**：支持普通 `paginated`/inline 分叉截断前文重建、附属会话与派生子 Agent 自身公开视图隔离、原生工具元数据多 Agent 通知过滤（完整保留字面 `<subagent_notification>` 文本）、`.jsonl.zst` 压缩日志；缺少可核实归属证据的旧会话默认隔离（fail-closed）。
-   - **Antigravity Desktop（2.32.1 / 2.33+）**：DB + `transcript_full.jsonl` 双轨核验、Checkpoint 压缩步骤恢复、子 Agent 同源隔离、协作式有界步骤让出（适配 macOS `ProcessType=Background` 后台 QoS）、四组物理戳绑定缓存与受控路径迁移。
-   - **Codeg 0.45.0**：支持已核验的 `codex` / `deepseek`（链接去重）及 Codeg 自有 ACP v1（`zcode`、`trae`、`command_code`、`minimax_code`、`custom:*`）；未支持的 `agent_type` 通过 `unsupported_agent_types` 诚实披露。
-   - **DeepSeek Harness**：只读公开消息投影与损坏头诚实降级。
-3. **文件写入与原件导出边界**：
-   - 候选 Markdown（`prepare_candidate` / `save_candidate`）仅新建不覆盖，且强制经过客户端写确认。
-   - 原生文件保存（`save_generated_file`）与原件/分片导出（`export_file`、`raw-parts-v1`）默认关闭，须按主机私有配置显式启用。当服务以 `--file-inspection-only` 且 `original-files` 配置中 `enabled=false` 运行时，`get_write_capabilities` 返回 `inspection_only=true, write_enabled=false, readiness_reason="file_writes_disabled"`（历史字段名 `mode="rollback_inspection_only"` 表示只读检视态，不代表运行回滚包），属预期安全边界。
-4. **公开仓库隐私红线**：
-   - 严禁向 Git 提交任何本机个人绝对路径、真实业务项目 ID/标题/会话正文、真实域名/隧道 ID、凭据/Token/私钥、`__pycache__` 或主机私有验收回执。
-   - 公开测试与 CI 一律只使用合成数据。
-
----
-
-## 3. 日常故障定位顺序
-
-1. **确认运行版本与监听状态**：使用操作主机上的 `release_cutover.py status` 核对 `runtime/manifest.json` 指纹、活跃进程 PID 与认证门 HTTP `401`，确认无 `__pycache__` 污染 `runtime/`。
-2. **确认统一策略与权限范围**：在只读条件下核查策略代际与 `agent_history_admin lint` / `preview-coverage`，排查是否为项目撤权、路径迁移未核准、物理身份变更或 `denied_threads` 导致的 fail-closed。
-3. **检查工作进程健康与审计日志**：查看主机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`，区分 `processing`（正常续查）、`processing_timeout` / `restart_required`（单步超时或进程重启，需发新请求不带旧游标）与 `unauthorized`。
-4. **隔离复现**：一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b` 复现后台 QoS 行为，不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。
-
----
-
-## 4. 回归测试、构建、独立验收与发布回滚
-
-### 4.1 运行全量合成回归测试
+每台正式主机在私有目录保存一份 `private/host-profile.local.json`（权限 `0600`，**永不提交到公开仓库**）。共享状态目录 `state_dir` 位于本机 iCloud Drive 下且**必须与所有已授权 MCP 项目根目录完全不重叠**：
 
 ```sh
-cd versions/0.5.5
-python3.12 -B -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" init-profile \
+  --output "$BASE/private/host-profile.local.json" \
+  --host-id <mac-mini|macbook-pro> \
+  --display-name "<Mac mini|MacBook Pro>" \
+  --chatgpt-plugin-name "<本机 ChatGPT 插件名>" \
+  --repo-dir "$REPO" \
+  --runtime-dir "$BASE/runtime" \
+  --python-bin "$PY" \
+  --origin-plist "$HOME/Library/LaunchAgents/<origin-label>.plist" \
+  --origin-label "<origin-label>" \
+  --tunnel-label "<tunnel-label>" \
+  --origin-port <8766> \
+  --state-dir "$HOME/Library/Mobile Documents/com~apple~CloudDocs/Peters-MCP-Ops-State" \
+  --output-dir "$BASE/private/ops-view" \
+  --rollback-dir "$BASE/private/<rollback-candidate-dir>"
 ```
 
-### 4.2 独立构建并核验固定包指纹
+接入后执行一次只读同步探针与首次看板刷新：
 
 ```sh
-cd versions/0.5.5
-python3.12 -B - <<'PY'
-import json, subprocess, sys
-from pathlib import Path
-
-spec = json.loads(Path("BUILD_SPEC.json").read_text(encoding="utf-8"))
-out = Path("/tmp/verify-v055-release")
-cmd = [
-    sys.executable, "-B", "tools/build_file_release.py",
-    "--source", ".", "--output", str(out), "--snapshot-id", spec["snapshot_id"],
-]
-for item in spec["include"]:
-    cmd.extend(["--include", item])
-built = json.loads(subprocess.check_output(cmd, text=True))
-assert built["candidate"] == spec["candidate_fingerprint"], built
-assert built["rollback"] == spec["rollback_fingerprint"], built
-for mode in ("candidate", "rollback"):
-    verified = json.loads(subprocess.check_output(
-        [sys.executable, "-B", "tools/build_file_release.py", "--verify", str(out / mode)],
-        text=True,
-    ))
-    assert verified["content_fingerprint"] == built[mode]
-print("VERIFIED:", built)
-PY
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" probe-sync --profile "$BASE/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$BASE/private/host-profile.local.json"
 ```
 
-### 4.3 变更、验收与发布流程
-
-1. **分支开发**：从最新 `main` 切出独立特性/修复分支，派生新版本目录（如 `versions/0.5.6/`），禁止直接强推 `main`。
-2. **自动化与独立复验**：
-   - 通过公开 CI（`.github/workflows/ci.yml`：单元测试 + `build_file_release.py` 指纹校验 + 隐私扫描）。
-   - 涉及历史读取、授权或切流逻辑变更时，先冻结源码与候选包，交由独立验收方（如 Codex）完成 L4 独立复验（含真实 macOS 后台 `taskpolicy -b` 场景与双 `git archive` 逐字节复构）。
-3. **受控部署与回滚**：
-   - 上线前先运行 `tools/release_cutover.py preflight` 同时验证新候选包与目标回滚包均可解码现网 `active.json`。
-   - 使用 `tools/release_cutover.py deploy --confirm-cutover` 原子替换 `runtime/` 并重启源站，确认存活 PID 与认证门 HTTP `401`。
-   - 任何异常时使用 `tools/release_cutover.py rollback --confirm-rollback` 恢复已验回滚包；该流程完整保留 `runtime/work/` 与现行授权/撤权状态。
+输出产物位于本机私有目录 `$BASE/private/ops-view/`：
+- `dashboard.html`：浏览器直开的离线双机权限与验收看板；
+- `acceptance-targets.json`：供 Codex 与 Owner 直接对齐的待验清单。
 
 ---
 
-## 5. 归档参考索引
+## 3. 多机标准维护与版本同步 SOP（一句指令自主执行）
+
+当 Owner 对任意一台机器的本地 Agent 发出类似 **“按仓库标准流程核对/同步最新正式版并刷新看板”** 的指令时，本机 Agent 按以下步骤自主完成，无需人工转发指纹或交接长文：
+
+### Step 1：同步公开仓库并核对目标版本
+```sh
+git -C "$REPO" fetch origin main --tags
+git -C "$REPO" checkout main
+git -C "$REPO" merge --ff-only origin/main
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" validate-releases
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" check-release --profile "$BASE/private/host-profile.local.json" --live
+```
+- 若 `up_to_date == true` 且 `live_health_ok == true`：**无需重复部署或重启**，只需运行 `ops/mcp_ops.py refresh --profile ...` 刷新本机快照与看板并汇报即可。
+- 注意：`check-release` 不带 `--live` 时仅核对本机缓存快照与本地状态标记；若缓存快照超过时效阈值（默认 24 小时）、本机最近一次巡检失败、或本地状态标记损坏/摘要失配，均会返回 `up_to_date: false` 并提示排查或执行 `--live` 实测。
+- 若 `refresh` 巡检失败并拒绝向共享状态目录发布快照，对于已验证过边界的既有本地看板目录会自动将旧 `dashboard.html` 与 `acceptance-targets.json` 重绘为降级视图（`stale` + 失败横幅）后以非零退出码返回，避免旧绿灯误导；未经验证或存在边界疑问的目录仍严格拒写。
+- 若 `up_to_date == false`（且 `action_required == "upgrade_to_current_stable"`），继续执行 Step 2–4。
+
+### Step 2：严格保护本机私有配置（严禁跨机照搬或强迁模式）
+- 保持本机既有权限模式（`v2` 保持 `v2`，`v1` 保持 `v1`，**不因升级强迁**）、已授权项目、文件保存/原件导出策略、Access 凭据、`runtime/work/` 与 Cloudflare 隧道完全不变。
+- 严禁调用 `deployment/manage_services.py install/stop`（会触动隧道）；所有命令全程带 `-B` / `PYTHONDONTWRITEBYTECODE=1`。
+
+### Step 3：从冻结 `version_dir` 干净构建并逐字节核对指纹
+从 `RELEASES.json` 读取 `target_version_dir`、`target_source_content_fingerprint`、`target_candidate_fingerprint` 与 `recommended_rollback_version`：
+1. 确认本机已有经过 `--verify` 核验的不可变回滚包目录（对应当前运行版或 `recommended_rollback_version`）。
+2. 在新建私有隔离目录按 `<target_version_dir>/BUILD_SPEC.json` 执行 `tools/build_file_release.py` 构建并 `--verify`，确认 `source_content_fingerprint` 与 `candidate_fingerprint` 与 `RELEASES.json` 完全一致；任一字节不符立即停止。
+
+### Step 4：预检、受控原子切流与刷新看板
+1. **切流前只读预检**：
+   - **`v2` 主机**（必须传入 `--policy-descriptor` 以核验新旧包均可无损解码现网策略）与 **`v1` 主机**（省略 `--policy-descriptor`）；均传入 `--plist` 核验 `-B`：
+   ```sh
+   # v2 主机示例（带 --policy-descriptor）
+   PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" preflight \
+     --candidate-dir "$OUT/candidate" \
+     --rollback-dir "$ROLLBACK_DIR" \
+     --runtime-dir "$BASE/runtime" \
+     --policy-descriptor "$POLICY_DESCRIPTOR" \
+     --python "$PY" \
+     --plist "$ORIGIN_PLIST"
+
+   # v1 主机示例（不传 --policy-descriptor）
+   PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" preflight \
+     --candidate-dir "$OUT/candidate" \
+     --rollback-dir "$ROLLBACK_DIR" \
+     --runtime-dir "$BASE/runtime" \
+     --python "$PY" \
+     --plist "$ORIGIN_PLIST"
+   ```
+   - 同时以 `$OUT/candidate/run_release.py` 附带 plist 全部原参数 + `--check` 确认零报错退出。
+2. **原子切换载荷并仅重启 origin**：
+   ```sh
+   PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" deploy \
+     --candidate-dir "$OUT/candidate" \
+     --runtime-dir "$BASE/runtime" \
+     --python "$PY" \
+     --launch-label "$ORIGIN_LABEL" \
+     --port "$ORIGIN_PORT" \
+     --receipt "$BASE/private/deploy-receipt.json" \
+     --confirm-cutover
+   ```
+   （切流前若 macOS Finder 在 `runtime/` 生成了 `.DS_Store`，核实为普通文件后仅清理 `.DS_Store`。）
+3. **立即刷新状态快照与看板**：
+   ```sh
+   PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$BASE/private/host-profile.local.json"
+   ```
+   看板会自动反映新版本指纹，并将该主机既有旧版本绿灯自动转为 🟡 `需重验`，生成最新 `acceptance-targets.json` 交由 Codex 独立复验。
+
+### Step 5：一键安全回滚（仅在异常且获批时执行）
+```sh
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cutover.py" rollback \
+  --rollback-dir "$ROLLBACK_DIR" \
+  --runtime-dir "$BASE/runtime" \
+  --python "$PY" \
+  --launch-label "$ORIGIN_LABEL" \
+  --port "$ORIGIN_PORT" \
+  --receipt "$BASE/private/rollback-receipt.json" \
+  --confirm-rollback
+```
+回滚绝不触动 `runtime/work/`、既有授权/撤权状态或 Cloudflare 隧道；回滚后同样执行一次 `ops/mcp_ops.py refresh`。
+
+---
+
+## 4. 日常权限调整与看板刷新闭环
+
+本产品不提供图形化写权接口，继续沿用经过安全审计的既有受控机制：
+
+- **`v2` 主机**：使用 `peters_mcp.agent_history_admin preview` 生成预览与 `preview_sha256` -> Owner 确认 diff -> 执行 `activate` -> 立即运行 `ops/mcp_ops.py refresh`。
+- **`v1` 主机**：按既有受控流程审阅并更新对应私有配置 -> 使用 `--check` 校验 -> 如变更启动参数则按需 origin-only 重启 -> 立即运行 `ops/mcp_ops.py refresh`。
+- **另一台主机更新快照后**：在本机运行 `ops/mcp_ops.py render --profile "$BASE/private/host-profile.local.json"`（或 `refresh`），即可同步最新 iCloud 状态重绘双机看板。正式机器的离线写操作与跨机 `record` 必须提供执行主机的 `--profile`（或已核验的本机输出目录，跨机目标 `--host-id` 绝不充当写入机边界证明），仅有对端快照不会放行未归属本机的写入。
+
+---
+
+## 5. 开发、回归测试与公开仓库红线
+
+1. **全量本地验证**：
+   ```sh
+   # 1) 独立运维层单元测试与 RELEASES.json 一致性校验
+   PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s ops/tests -v
+   PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
+
+   # 2) 当前稳定运行包全量合成回归测试
+   cd versions/0.5.8 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
+   ```
+2. **日常故障定位顺序**：先看 `dashboard.html`（区分未授权 / 无样本 / 需重验 / 健康或同步异常 / 绿灯退化）-> 再用 `ops/mcp_ops.py inspect --profile ... --no-write` 检查活进程 PID、HTTP `401`、plist 漂移与 `lint` -> 必要时查看本机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`。隔离复现一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b`，绝不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。
+3. **公开仓库隐私红线**：严禁向 Git 提交任何本机个人绝对路径、真实业务项目 ID/标题/会话正文、真实域名/隧道 ID、凭据/Token/私钥、`__pycache__` 或主机私有验收回执；所有公开测试一律仅使用合成数据。
+
+---
+
+## 6. 归档参考索引
 
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
-- 已归档历史分支 Tag：
-  - `v0.5.5`：正式稳定发布基线（`b20a5891e3b5047cd6fc261f28223004de84fee0`）
-  - `archive/pr5-agent-shared-project-read-20261126`：Draft PR #5 独立认证 Agent 共享文件只读探索原型（`versions/0.4.4-progressive.10`）
-  - `archive/codex-unify-project-history-20261126`：`0.4.4-progressive.4` 压缩合并前分支历史
-  - `archive/history-stage1-20261030` / `archive/large-200mb-20261030`：早期阶段归档
+- 权威版本注册表：[RELEASES.json](RELEASES.json)
+- 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
+- 正式发布 Tag：`v0.5.8`（当前稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（历史稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

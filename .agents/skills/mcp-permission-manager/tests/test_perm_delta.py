@@ -461,6 +461,7 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         self.assertEqual(narrow[0]["capability_id"], "candidate_markdown")
         self.assertEqual(narrow[0]["narrowed_project_ids"], ["proj-b"])
         self.assertIn("单项目候选目录收窄核验", plan_cand["chatgpt_web_prompt"])
+        self.assertIn("preview_only", plan_cand["chatgpt_web_prompt"])
         self.assertIn("proj-b", plan_cand["chatgpt_web_prompt"])
 
         # 2) B keeps `restricted` excluded and revokes `!restricted/allowed` -> explicit refusal check on restricted/allowed!
@@ -812,6 +813,166 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertFalse(res["independent_native_proof"])
         self.assertIn("MUST NEVER be used alone", res["warning"])
+
+    # ------------------------------------------------------------------
+    # 5. Pre-apply candidate-scope boundary protection (v1 & v2, isolated)
+    # ------------------------------------------------------------------
+    def test_candidate_scope_boundary_guards_for_v1_and_v2(self) -> None:
+        env = self._make_env()
+        # Outer workspace containing a `private` subdir holding profile, perm-runs, and ops-view
+        outer = env["root"] / "outer-ws"
+        outer_priv = outer / "private"
+        outer_ops = outer_priv / "ops-view"
+        outer_runs = outer_priv / "perm-runs" / "r1"
+        for d in (outer, outer_priv, outer_ops, outer_runs):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        (outer / "README.md").write_text("# outer\n", encoding="utf-8")
+
+        pa_safe = {"id": "outer-proj", "name": "Outer", "root": str(outer), "exclude": ["private"]}
+        pa_unsafe = {"id": "outer-proj", "name": "Outer", "root": str(outer), "exclude": []}
+        pc_add = {"id": "proj-c", "name": "C", "root": str(env["proj_c"])}
+        p_state_overlap = {"id": "bad-state", "name": "BadState", "root": str(env["state_dir"])}
+
+        # --- v1 candidate boundary checks ---
+        cfg_dir = env["priv_dir"] / "cfg-cand-bnd"
+        cfg_dir.mkdir(exist_ok=True)
+        os.chmod(cfg_dir, 0o700)
+        projects_p = _write_json(cfg_dir / "projects.json", {"projects": [pa_safe]})
+        argv = [
+            sys.executable, "-B", str(self.runtime_dir / "run_release.py"),
+            "--access-config", str(env["access_cfg"]),
+            "--config", str(projects_p),
+            "--file-config", str(env["file_cfg"]),
+            "--file-export-config", str(env["export_cfg"]),
+            "--chunked-export-config", str(env["chunked_cfg"]),
+            "--port", "8766",
+            "--history-policy-mode", "v1",
+        ]
+        plist_p = _write_plist(cfg_dir / "origin.plist", argv, self.runtime_dir)
+        prof_v1 = _write_json(outer_priv / "host-profile.local.json", {
+            "schema_version": 1,
+            "host_id": "syn-host",
+            "display_name": "Synthetic Host",
+            "chatgpt_plugin_name": "Synthetic MCP Plugin",
+            "repo_dir": str(REPO_ROOT),
+            "runtime_dir": str(self.runtime_dir),
+            "python_bin": sys.executable,
+            "origin_plist": str(plist_p),
+            "origin_label": "com.example.synthetic.origin",
+            "tunnel_label": "com.example.synthetic.tunnel",
+            "origin_host": "127.0.0.1",
+            "origin_port": 8766,
+            "expected_http_status": 401,
+            "state_dir": str(env["state_dir"]),
+            "output_dir": str(outer_ops),
+        })
+
+        # 5a) v1 candidate removing `exclude: ["private"]` exposes output_dir & perm-runs -> REJECTED at prepare!
+        cand_expose_priv = _write_json(outer_runs / "cand-expose-priv.json", {"projects": [pa_unsafe]})
+        app_bad_priv = outer_runs / "app-bad-priv.json"
+        with self.assertRaises(PermissionError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_v1), file_pair=[f"{projects_p}={cand_expose_priv}"],
+                out=str(app_bad_priv), overwrite=False, _skip_live_service_checks=True,
+            ))
+        self.assertFalse(app_bad_priv.exists())
+
+        # 5b) v1 candidate adding state_dir as project -> REJECTED at prepare!
+        cand_expose_state = _write_json(outer_runs / "cand-expose-state.json", {"projects": [pa_safe, p_state_overlap]})
+        app_bad_state = outer_runs / "app-bad-state.json"
+        with self.assertRaises(PermissionError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_v1), file_pair=[f"{projects_p}={cand_expose_state}"],
+                out=str(app_bad_state), overwrite=False, _skip_live_service_checks=True,
+            ))
+        self.assertFalse(app_bad_state.exists())
+
+        # 5c) v1 safe candidate passes prepare; if apply tries to put backup_dir inside newly-added proj-c -> ABORTED before write!
+        cand_add_c = _write_json(outer_runs / "cand-add-c.json", {"projects": [pa_safe, pc_add]})
+        app_add_c = outer_runs / "app-add-c.json"
+        res_ok, rc_ok = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof_v1), file_pair=[f"{projects_p}={cand_add_c}"],
+            out=str(app_add_c), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_ok, 0, res_ok)
+
+        orig_proj_bytes = projects_p.read_bytes()
+        bad_bkp_in_c = env["proj_c"] / "backup-would-be-exposed"
+        res_abort, rc_abort = perm_delta.cmd_v1_apply_approval(argparse.Namespace(
+            profile=str(prof_v1), approval=str(app_add_c),
+            approval_sha256=res_ok["approval_sha256"],
+            backup_dir=str(bad_bkp_in_c),
+            receipt=str(outer_runs / "rec-aborted.json"),
+            overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertNotEqual(rc_abort, 0)
+        self.assertEqual(res_abort["status"], "aborted_before_write_due_to_candidate_boundary")
+        self.assertFalse(bad_bkp_in_c.exists())
+        self.assertEqual(projects_p.read_bytes(), orig_proj_bytes)
+
+        # --- v2 candidate boundary checks (`v2-check-candidate-boundaries`) ---
+        prof_v2_base, _ = self._make_v2_profile_and_snap(
+            env, projects=[pa_safe], sources_enabled={"codex": True, "antigravity": True, "codeg": True}, tag="v2-bnd",
+        )
+        # Point a dedicated v2 profile at outer_priv/ops-view and outer_priv/host-profile.local.json
+        prof_v2_doc = json.loads(prof_v2_base.read_text(encoding="utf-8"))
+        prof_v2_doc["output_dir"] = str(outer_ops)
+        prof_v2 = _write_json(outer_priv / "host-profile.v2.local.json", prof_v2_doc)
+
+        v2_desc = perm_delta.parse_plist_flags(Path(prof_v2_doc["origin_plist"]))["flags"]["--agent-history-config"]
+        py_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(self.runtime_dir))
+        cur_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", v2_desc],
+            env=py_env, text=True,
+        ))["document"]
+
+        # 5d) Positive v2 candidate (keeps exclude: ["private"] + adds proj-c) -> PASSES!
+        doc_safe = json.loads(json.dumps(cur_doc))
+        doc_safe["projects"].append(pc_add)
+        doc_safe_p = _write_json(outer_runs / "v2-doc-safe.json", doc_safe)
+        prev_safe = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+             "--descriptor", v2_desc, "--document", str(doc_safe_p)],
+            env=py_env, text=True,
+        ))
+        prev_safe_p = _write_json(outer_runs / "v2-prev-safe.json", prev_safe)
+        rc_s, res_s = self._run_cli([
+            "v2-check-candidate-boundaries", "--profile", str(prof_v2),
+            "--preview", str(prev_safe_p), "--run-dir", str(outer_runs),
+        ])
+        self.assertEqual(rc_s, 0, res_s)
+        self.assertTrue(res_s["candidate_boundary_verified"])
+
+        # 5e) Negative v2 candidate (drops `private` exclude on outer-proj) -> BLOCKED before activate!
+        doc_bad_priv = json.loads(json.dumps(cur_doc))
+        doc_bad_priv["projects"][0]["exclude"] = []
+        doc_bad_priv_p = _write_json(outer_runs / "v2-doc-bad-priv.json", doc_bad_priv)
+        prev_bad_priv = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview",
+             "--descriptor", v2_desc, "--document", str(doc_bad_priv_p)],
+            env=py_env, text=True,
+        ))
+        prev_bad_priv_p = _write_json(outer_runs / "v2-prev-bad-priv.json", prev_bad_priv)
+        rc_bp, res_bp = self._run_cli([
+            "v2-check-candidate-boundaries", "--profile", str(prof_v2),
+            "--preview", str(prev_bad_priv_p), "--run-dir", str(outer_runs),
+        ])
+        self.assertNotEqual(rc_bp, 0)
+        self.assertFalse(res_bp["candidate_boundary_verified"])
+        self.assertTrue(any("output_dir" in v or "perm_runs_root" in v for v in res_bp["violations"]))
+
+        # 5f) Negative v2 candidate (adds state_dir as project) -> BLOCKED before activate!
+        doc_bad_state = json.loads(json.dumps(cur_doc))
+        doc_bad_state["projects"].append(p_state_overlap)
+        doc_bad_state_p = _write_json(outer_runs / "v2-doc-bad-state.json", doc_bad_state)
+        rc_bs, res_bs = self._run_cli([
+            "v2-check-candidate-boundaries", "--profile", str(prof_v2),
+            "--document", str(doc_bad_state_p), "--run-dir", str(outer_runs),
+        ])
+        self.assertNotEqual(rc_bs, 0)
+        self.assertFalse(res_bs["candidate_boundary_verified"])
+        self.assertTrue(any("state_dir" in v for v in res_bs["violations"]))
 
 
 if __name__ == "__main__":

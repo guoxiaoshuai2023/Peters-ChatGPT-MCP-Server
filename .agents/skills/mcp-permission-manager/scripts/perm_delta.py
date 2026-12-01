@@ -1557,11 +1557,11 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 rem_desc = "、".join(f"`{p}`" for p in removed_cap_pids)
                 if cid == "candidate_markdown":
                     prompt_lines.append(
-                        f"{step_no}. 单项目候选目录收窄核验（零副作用）：调用 `list_projects` 核对项目 {rem_desc} 的 `candidate_directory` 已为空/未启用（且保留项目未受影响）；如需进一步拒绝实证，仅在 Owner 明确同意后对 {rem_desc} 做只读/拒绝核验（绝不写入任何文件）。"
+                        f"{step_no}. 单项目候选目录收窄核验（零落盘）：对项目 {rem_desc} 发起无落盘候选预览（`preview_only`，绝不确认写入），确认服务端明确拒绝（而非返回 `preview_only`，零文件落盘）；若本次不希望调用候选工具，请按诚实覆盖缺口登记，不可仅以普通文件正向读取代替。"
                     )
                 else:
                     prompt_lines.append(
-                        f"{step_no}. 单项目能力收窄核验：能力 `{cid}` 已从项目 {rem_desc} 移出（其余保留项目维持原状）；请通过只读元数据或无副作用拒绝检查确认 {rem_desc} 不再具备 `{cid}` 权限，不可仅以普通文件正向读取代替覆盖。"
+                        f"{step_no}. 单项目能力收窄核验：能力 `{cid}` 已从项目 {rem_desc} 移出（其余保留项目维持原状）；请通过无副作用拒绝检查确认 {rem_desc} 不再具备 `{cid}` 权限，不可仅以普通文件正向读取代替覆盖。"
                     )
                 step_no += 1
                 required_checks.append({
@@ -1570,9 +1570,10 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     "narrowed_project_ids": removed_cap_pids,
                     "zero_side_effect_required": True,
                     "ledger_mapping_note": (
-                        "Verify narrowing on the exact removed project(s) via read-only metadata (`list_projects`) "
-                        "or zero-side-effect refusal; if refusal cannot be exercised without write/delivery risk, "
-                        "document the explicit coverage gap honestly rather than substituting positive file reads."
+                        "For `candidate_markdown`, `list_projects` only returns id/name in v0.5.8; verify narrowing "
+                        "via a no-write candidate preview (`preview_only` when allowed, explicit rejection when revoked) "
+                        "without confirming any file write, or document the explicit coverage gap honestly rather than "
+                        "substituting positive `project_files_read`."
                     ),
                 })
             if added_cap_pids or not removed_cap_pids:
@@ -1884,6 +1885,319 @@ def _detect_v1_restart_required(
     return bool(reasons), sorted(set(reasons))
 
 
+def _check_private_paths_against_candidate_scopes(
+    profile: dict[str, Any],
+    profile_path: Path,
+    worktree_scopes: list[dict[str, Any]] | None,
+    extra_private_paths: list[tuple[str, Path, bool]],
+    *,
+    boundary_check: dict[str, Any] | None = None,
+    probe_error_code: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify R6 state_dir, output_dir, and Skill private materials stay protected under CANDIDATE scopes.
+
+    `extra_private_paths` items are `(label, path, is_dir)`.
+    Fails closed if candidate scope is unverified or ANY private/R6 path would become exposed.
+    """
+    violations: list[str] = []
+    if probe_error_code:
+        violations.append(f"candidate_probe_error_code:{probe_error_code}")
+    if boundary_check is not None:
+        if boundary_check.get("scope_verified") is not True:
+            violations.append("candidate_scope_not_verified")
+        if boundary_check.get("state_dir_outside_all_worktrees") is not True:
+            violations.append("candidate_exposes_state_dir")
+        if boundary_check.get("output_dir_protected_from_mcp") is not True:
+            violations.append(f"candidate_exposes_output_dir:{boundary_check.get('output_dir_issues') or []}")
+        elif boundary_check.get("output_dir_issues"):
+            violations.append(f"candidate_output_dir_issues:{boundary_check.get('output_dir_issues')}")
+    if worktree_scopes is None:
+        violations.append("candidate_worktree_scopes_unavailable")
+        return False, sorted(set(violations))
+
+    state_dir = Path(profile["state_dir"]).expanduser().resolve()
+    output_dir = Path(profile["output_dir"]).expanduser().resolve()
+    runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
+    perm_runs_dir = (profile_path.expanduser().resolve().parent / "perm-runs").resolve()
+
+    targets: list[dict[str, Any]] = [
+        {
+            "label": "state_dir",
+            "kind": "dir",
+            "path": str(state_dir),
+            "allow_excluded_subdir": False,
+            "forbid_overlap_with": None,
+            "probe_filenames": ["snapshot.json"],
+        },
+        {
+            "label": "output_dir",
+            "kind": "dir",
+            "path": str(output_dir),
+            "allow_excluded_subdir": True,
+            "forbid_overlap_with": str(state_dir),
+            "probe_filenames": ["dashboard.html", "acceptance-targets.json", ".observed-watermarks.json", ".local-inspect-status.json"],
+        },
+        {
+            "label": "host_profile",
+            "kind": "file",
+            "path": str(profile_path.expanduser().resolve()),
+            "allow_excluded_subdir": True,
+            "forbid_overlap_with": str(state_dir),
+            "probe_filenames": [],
+        },
+        {
+            "label": "perm_runs_root",
+            "kind": "dir",
+            "path": str(perm_runs_dir),
+            "allow_excluded_subdir": True,
+            "forbid_overlap_with": str(state_dir),
+            "probe_filenames": ["delta-plan.json", "v1-approval.json", "v1-apply-receipt.json", "REPORT.md", "before-snapshot.json"],
+        },
+    ]
+
+    for label, raw_path, is_dir in extra_private_paths:
+        res_p = raw_path.expanduser().resolve()
+        if _paths_overlap(res_p, state_dir):
+            violations.append(f"{label}:overlaps_state_dir")
+        if _paths_overlap(res_p, runtime_dir):
+            violations.append(f"{label}:overlaps_runtime_dir")
+        probes = (
+            ["delta-plan.json", "v1-approval.json", "v1-apply-receipt.json", "REPORT.md", "00_backup.bak"]
+            if is_dir
+            else []
+        )
+        targets.append({
+            "label": label,
+            "kind": "dir" if is_dir else "file",
+            "path": str(res_p),
+            "allow_excluded_subdir": True,
+            "forbid_overlap_with": str(state_dir),
+            "probe_filenames": probes,
+        })
+
+    bridge = r"""
+import json, sys
+from pathlib import Path
+from ops.common import catalog_path_excluded, check_target_boundary, paths_overlap
+
+req = json.loads(sys.stdin.read())
+scopes = req["worktree_scopes"]
+out = []
+for item in req["targets"]:
+    forbid = Path(item["forbid_overlap_with"]) if item.get("forbid_overlap_with") else None
+    p = Path(item["path"]).expanduser().resolve()
+    if item["kind"] == "dir":
+        ok, issues = check_target_boundary(
+            p,
+            scopes,
+            allow_excluded_subdir=bool(item["allow_excluded_subdir"]),
+            forbid_overlap_with=forbid,
+            probe_filenames=tuple(item["probe_filenames"]),
+        )
+        if not ok:
+            out.append(f"{item['label']}:{','.join(issues)}")
+    else:
+        issues = []
+        if forbid is not None and paths_overlap(p, forbid):
+            issues.append("target_overlaps_forbidden_boundary")
+        for scope in scopes:
+            pid = scope.get("project_id") or "unknown"
+            patterns = list(scope.get("exclude") or [])
+            for raw_root in list(scope.get("roots") or []):
+                wroot = Path(raw_root).expanduser().resolve()
+                if not paths_overlap(p, wroot):
+                    continue
+                if p == wroot or wroot.is_relative_to(p):
+                    issues.append(f"overlaps_authorized_worktree_root:{pid}")
+                    continue
+                rel_file = p.relative_to(wroot).as_posix()
+                if not catalog_path_excluded(rel_file, patterns):
+                    issues.append(f"unexcluded_file_in_worktree:{pid}")
+        if issues:
+            out.append(f"{item['label']}:{','.join(sorted(set(issues)))}")
+print(json.dumps({"violations": out}, ensure_ascii=False))
+"""
+    chk = _run_ops_bridge(profile, bridge, {"worktree_scopes": worktree_scopes, "targets": targets})
+    violations.extend(chk.get("violations") or [])
+    return len(violations) == 0, sorted(set(violations))
+
+
+def _build_v1_candidate_argv(
+    plist_info: dict[str, Any],
+    runtime_dir: Path,
+    py: str,
+    entries: list[dict[str, Any]],
+) -> list[str]:
+    """Build candidate argv ensuring every edited slot overrides its explicit flag or implicit default."""
+    flag_subst: dict[str, str] = {}
+    implicit_appends: list[tuple[str, str]] = []
+    for entry in entries:
+        if entry["explicit_in_plist"]:
+            flag_subst[entry["flag"]] = str(entry["candidate_path"])
+        else:
+            implicit_appends.append((entry["flag"], str(entry["candidate_path"])))
+
+    raw_args = list(plist_info["raw_args"])
+    run_idx = next((i for i, a in enumerate(raw_args) if str(a).endswith("run_release.py")), None)
+    if run_idx is None:
+        raise ValueError("Could not find run_release.py in origin_plist ProgramArguments")
+    candidate_argv = [py, "-B", str(runtime_dir / "run_release.py")]
+    tail = [str(x) for x in raw_args[run_idx + 1:]]
+    i = 0
+    replaced_flags: set[str] = set()
+    while i < len(tail):
+        tok = tail[i]
+        if tok in flag_subst:
+            if i + 1 >= len(tail):
+                raise ValueError(f"Malformed origin_plist: missing value after {tok}")
+            candidate_argv.extend([tok, flag_subst[tok]])
+            replaced_flags.add(tok)
+            i += 2
+        else:
+            candidate_argv.append(tok)
+            i += 1
+    for flag_name, cand_str in implicit_appends:
+        candidate_argv.extend([flag_name, cand_str])
+
+    missing_flags = set(flag_subst.keys()) - replaced_flags
+    if missing_flags:
+        raise RuntimeError(f"Internal check error: active flags not substituted in --check: {sorted(missing_flags)}")
+    for entry in entries:
+        if str(entry["candidate_path"]) not in candidate_argv:
+            raise RuntimeError(f"Refusing v1 candidate check: candidate {entry['candidate_path']} was not passed to --check")
+    return candidate_argv
+
+
+def cmd_v2_check_candidate_boundaries(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    """Read-only pre-activate boundary gate for v2 candidate document or preview.json.
+
+    Verifies that under the CANDIDATE's actual project roots, valid worktrees, and
+    exclude rules, R6 state_dir, dashboard output_dir, host profile, perm-runs root,
+    and optional --run-dir remain protected BEFORE calling `agent_history_admin activate`.
+    """
+    profile_path = discover_profile(args.profile)
+    profile = load_json(profile_path)
+    runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
+
+    if bool(args.preview) == bool(args.document):
+        raise ValueError("v2-check-candidate-boundaries requires exactly one of --preview or --document")
+
+    input_path = Path(args.preview or args.document).expanduser().resolve()
+    if not input_path.is_file():
+        raise FileNotFoundError(f"v2 candidate input not found: {input_path}")
+
+    extra_paths: list[tuple[str, Path, bool]] = [("candidate_input", input_path, False)]
+    if args.run_dir:
+        extra_paths.append(("run_dir", Path(args.run_dir).expanduser().resolve(), True))
+
+    bridge = r"""
+import hashlib, json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+runtime_dir = Path(req["runtime_dir"]).expanduser().resolve()
+sys.path.insert(0, str(runtime_dir))
+
+from peters_mcp.agent_history_admin import compile_generation
+from peters_mcp.agent_history_generation import canonical_bytes
+from peters_mcp.catalog import Catalog
+
+raw = json.loads(Path(req["input_path"]).read_text(encoding="utf-8"))
+if req["is_preview"]:
+    preview_obj = raw.get("preview", raw)
+    claimed_sha = raw.get("sha256")
+    actual_sha = hashlib.sha256(canonical_bytes(preview_obj)).hexdigest()
+    if claimed_sha and claimed_sha != actual_sha:
+        raise ValueError(f"preview.json sha256 mismatch: claimed={claimed_sha} actual={actual_sha}")
+    doc = preview_obj.get("document")
+else:
+    raw_doc = raw.get("document", raw)
+    doc = compile_generation(raw_doc)
+    actual_sha = None
+
+if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+    raise ValueError("Invalid v2 candidate document: missing projects list")
+
+catalog = Catalog._from_document({"projects": doc["projects"]}, unified=True)
+discovered = catalog.repositories.discover_all()
+worktree_scopes = []
+unverified_projects = []
+total_worktrees = 0
+for pid in sorted(catalog.projects):
+    proj = catalog.projects[pid]
+    info = discovered.get(pid)
+    if not info:
+        unverified_projects.append(f"{pid}:discovery_missing")
+        continue
+    wt_list = list(info.get("worktrees") or [])
+    default_wt = next((w for w in wt_list if w.get("is_default")), None)
+    if default_wt is None or default_wt.get("state") != "valid":
+        unverified_projects.append(f"{pid}:default_worktree_invalid")
+        continue
+    valid_wts = [w for w in wt_list if w.get("state") == "valid"]
+    wt_roots = sorted({str(proj.root.resolve()), *(str(Path(w["root"]).resolve()) for w in valid_wts if w.get("root"))})
+    total_worktrees += len(wt_roots)
+    worktree_scopes.append({
+        "project_id": proj.id,
+        "exclude": list(proj.exclude),
+        "roots": wt_roots,
+    })
+
+print(json.dumps({
+    "preview_sha256": actual_sha,
+    "project_count": len(catalog.projects),
+    "worktree_root_count": total_worktrees,
+    "unverified_projects": unverified_projects,
+    "worktree_scopes": worktree_scopes,
+}, ensure_ascii=False))
+"""
+    try:
+        disc = _run_ops_bridge(
+            profile,
+            bridge,
+            {
+                "runtime_dir": str(runtime_dir),
+                "input_path": str(input_path),
+                "is_preview": bool(args.preview),
+            },
+        )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "candidate_boundary_verified": False,
+            "violations": [f"candidate_scope_unverifiable:{exc}"],
+            "action_required": "STOP before `agent_history_admin activate`; candidate document could not be verified.",
+        }, 1
+    if disc.get("unverified_projects"):
+        return {
+            "ok": False,
+            "candidate_boundary_verified": False,
+            "violations": [f"unverified_candidate_project:{x}" for x in disc["unverified_projects"]],
+            "action_required": "STOP before `agent_history_admin activate`; candidate project scope could not be verified.",
+        }, 1
+
+    ok, violations = _check_private_paths_against_candidate_scopes(
+        profile,
+        profile_path,
+        disc["worktree_scopes"],
+        extra_paths,
+    )
+    return {
+        "ok": ok,
+        "candidate_boundary_verified": ok,
+        "host_id": profile["host_id"],
+        "preview_sha256": disc.get("preview_sha256"),
+        "checked_project_count": disc.get("project_count"),
+        "checked_worktree_root_count": disc.get("worktree_root_count"),
+        "violations": violations,
+        "action_required": (
+            "Candidate scope protects R6 state_dir, dashboard output_dir, and Skill private materials; safe to proceed with Owner confirmation / activate."
+            if ok
+            else "STOP before `agent_history_admin activate`: candidate scope would expose R6 or Skill private materials."
+        ),
+    }, (0 if ok else 1)
+
+
 def _resolve_v1_active_config_slots(
     flags: dict[str, Any],
     runtime_dir: Path,
@@ -2037,8 +2351,6 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
     before_bytes: dict[str, bytes] = {}
     after_bytes: dict[str, bytes] = {}
     entries = []
-    flag_subst: dict[str, str] = {}
-    implicit_appends: list[tuple[str, str]] = []
     for slot, meta, live_p, cand_p in file_specs:
         live_exists = live_p.is_file()
         b_raw = live_p.read_bytes() if live_exists else b""
@@ -2046,10 +2358,6 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         if live_exists:
             before_bytes[str(live_p)] = b_raw
         after_bytes[str(live_p)] = a_raw
-        if meta["explicit_in_plist"]:
-            flag_subst[meta["flag"]] = str(cand_p)
-        else:
-            implicit_appends.append((meta["flag"], str(cand_p)))
         entries.append({
             "slot": slot,
             "flag": meta["flag"],
@@ -2062,34 +2370,7 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         })
 
     # 3) Build `--check` command ensuring EVERY candidate actually replaces its active flag OR overrides implicit default!
-    raw_args = list(plist_info["raw_args"])
-    run_idx = next((i for i, a in enumerate(raw_args) if str(a).endswith("run_release.py")), None)
-    if run_idx is None:
-        raise ValueError("Could not find run_release.py in origin_plist ProgramArguments")
-    candidate_argv = [py, "-B", str(runtime_dir / "run_release.py")]
-    tail = [str(x) for x in raw_args[run_idx + 1:]]
-    i = 0
-    replaced_flags: set[str] = set()
-    while i < len(tail):
-        tok = tail[i]
-        if tok in flag_subst:
-            if i + 1 >= len(tail):
-                raise ValueError(f"Malformed origin_plist: missing value after {tok}")
-            candidate_argv.extend([tok, flag_subst[tok]])
-            replaced_flags.add(tok)
-            i += 2
-        else:
-            candidate_argv.append(tok)
-            i += 1
-    for flag_name, cand_str in implicit_appends:
-        candidate_argv.extend([flag_name, cand_str])
-
-    missing_flags = set(flag_subst.keys()) - replaced_flags
-    if missing_flags:
-        raise RuntimeError(f"Internal check error: active flags not substituted in --check: {sorted(missing_flags)}")
-    for _, _, _, cand_p in file_specs:
-        if str(cand_p) not in candidate_argv:
-            raise RuntimeError(f"Refusing v1-prepare-approval: candidate {cand_p} was not passed to --check")
+    candidate_argv = _build_v1_candidate_argv(plist_info, runtime_dir, py, entries)
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -2097,11 +2378,25 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
     if chk.returncode != 0:
         raise RuntimeError(f"v1 candidate --check failed (rc={chk.returncode}): {(chk.stderr or chk.stdout).strip()}")
 
-    # 4) Compute post-edit effective policy digests (read-only) so Owner approval binds exact BEFORE & AFTER scope!
+    # 4) Compute post-edit effective policy & VERIFY candidate scope protects R6 state_dir, output_dir, and Skill private materials!
     after_res = run_full_readonly_inspect(profile, direct_argv=candidate_argv, skip_live_service_checks=True)
     after_snap = after_res["snapshot"]
     if (after_snap.get("policy") or {}).get("mode") != "v1" or after_snap.get("probe_error_code"):
         raise RuntimeError(f"Refusing v1-prepare-approval: candidate effective inspection failed ({after_snap.get('probe_error_code')})")
+
+    out_target = Path(args.out).expanduser().resolve()
+    cand_ok, cand_violations = _check_private_paths_against_candidate_scopes(
+        profile,
+        profile_path,
+        after_res.get("worktree_scopes"),
+        [("approval_out", out_target, False)],
+        boundary_check=after_snap.get("boundary_check"),
+        probe_error_code=after_snap.get("probe_error_code"),
+    )
+    if not cand_ok:
+        raise PermissionError(
+            f"Refusing v1-prepare-approval: candidate scope fails private boundary protection ({cand_violations})"
+        )
 
     restart_req, restart_reasons = _detect_v1_restart_required(before_bytes, after_bytes, flags)
 
@@ -2120,6 +2415,7 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         "expected_after_full_policy_digest": (after_snap.get("policy") or {}).get("full_policy_digest"),
         "expected_after_security_boundary_digest": (after_snap.get("policy") or {}).get("host_security_boundary_digest"),
         "expected_after_project_ids": sorted(p["id"] for p in (after_snap.get("projects") or [])),
+        "candidate_boundary_verified": True,
         "runtime_check_passed": True,
         "restart_required": restart_req,
         "restart_reasons": restart_reasons,
@@ -2262,6 +2558,31 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
             "action_required": "Do NOT overwrite; re-inspect live state and generate a new approval preview.",
         }, 1
 
+    # Verify CANDIDATE post-change scope ALSO keeps R6 state_dir, output_dir, perm-runs,
+    # approval, backup_dir, and receipt_path protected BEFORE writing any backup or live file!
+    cand_argv = _build_v1_candidate_argv(plist_info, runtime_dir, profile["python_bin"], files)
+    cand_after_res = run_full_readonly_inspect(profile, direct_argv=cand_argv, skip_live_service_checks=True)
+    cand_after_snap = cand_after_res["snapshot"]
+    cand_ok, cand_violations = _check_private_paths_against_candidate_scopes(
+        profile,
+        profile_path,
+        cand_after_res.get("worktree_scopes"),
+        [
+            ("approval_file", approval_path, False),
+            ("backup_dir", backup_dir, True),
+            ("receipt_path", receipt_path, False),
+        ],
+        boundary_check=cand_after_snap.get("boundary_check"),
+        probe_error_code=cand_after_snap.get("probe_error_code"),
+    )
+    if not cand_ok:
+        return {
+            "ok": False,
+            "status": "aborted_before_write_due_to_candidate_boundary",
+            "boundary_violations": cand_violations,
+            "action_required": "Do NOT apply; candidate scope would expose R6 or Skill private materials.",
+        }, 1
+
     # Backup all originals first (0600 inside pre-verified backup_dir)
     if not backup_dir.exists():
         backup_dir.mkdir(parents=True, exist_ok=True)
@@ -2378,6 +2699,12 @@ def main() -> None:
     p_native.add_argument("--project", action="append", default=[], help="Filter to specific project_id (repeatable)")
     p_native.add_argument("--source", action="append", default=[], help="Filter to specific source_id (repeatable)")
 
+    p_v2b = sub.add_parser("v2-check-candidate-boundaries", help="Verify v2 candidate document/preview keeps R6 & Skill private paths protected before activate")
+    p_v2b.add_argument("--profile", help="Path to host-profile.local.json")
+    p_v2b.add_argument("--preview", help="Path to agent_history_admin preview.json")
+    p_v2b.add_argument("--document", help="Path to candidate-document.json")
+    p_v2b.add_argument("--run-dir", help="Optional Skill private run directory to include in boundary check")
+
     p_v1p = sub.add_parser("v1-prepare-approval", help="Verify active v1 targets with --check and create full-baseline approval_sha256 manifest")
     p_v1p.add_argument("--profile", help="Path to host-profile.local.json")
     p_v1p.add_argument("--file-pair", action="append", default=[], required=True, help="LIVE_PATH=CANDIDATE_PATH (repeatable; must be active editable v1 config)")
@@ -2402,6 +2729,8 @@ def main() -> None:
             res, rc = cmd_plan_delta(args)
         elif args.command == "native-check":
             res, rc = cmd_native_check(args)
+        elif args.command == "v2-check-candidate-boundaries":
+            res, rc = cmd_v2_check_candidate_boundaries(args)
         elif args.command == "v1-prepare-approval":
             res, rc = cmd_v1_prepare_approval(args)
         else:

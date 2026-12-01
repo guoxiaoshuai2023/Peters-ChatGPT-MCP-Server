@@ -66,7 +66,7 @@ Always run with `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPATH="$RUNTIME_DIR"`.
 3. **Build candidate document** (`$RUN_DIR/candidate-document.json`, `0600`):
    - Revoking a project: remove from `projects[]` and prune any `sources.*.exceptions` / `path_aliases` referencing that `project_id`; keep all preserved projects' pins/excludes/aliases untouched.
    - Adding a project: verify canonical absolute non-symlink directory exists and does not overlap existing projects/worktrees, history sources, `state_dir`, or `output_dir`.
-4. **Lint & Preview (Dry-Run)**:
+4. **Lint, Preview & Pre-Activate Candidate Boundary Check (Dry-Run)**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNTIME_DIR" "$PY" -B \
      -m peters_mcp.agent_history_admin lint --document "$RUN_DIR/candidate-document.json"
@@ -76,8 +76,13 @@ Always run with `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPATH="$RUNTIME_DIR"`.
      --descriptor "$POLICY_DESCRIPTOR" \
      --document "$RUN_DIR/candidate-document.json" > "$RUN_DIR/preview.json"
    chmod 600 "$RUN_DIR/preview.json"
+
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" v2-check-candidate-boundaries \
+     --profile "$PROFILE" \
+     --preview "$RUN_DIR/preview.json" \
+     --run-dir "$RUN_DIR"
    ```
-   Confirm `lint` returns `{"findings": []}` and present the exact diff + `preview_sha256` to the Owner.
+   Confirm `lint` returns `{"findings": []}` AND `v2-check-candidate-boundaries` returns `ok: true, candidate_boundary_verified: true` (verifying that under the candidate's project roots, worktrees, and excludes, R6 `state_dir`, dashboard `output_dir`, host profile, `perm-runs/`, and `$RUN_DIR` stay protected). If boundary verification fails or any candidate project cannot be verified, STOP at preview and do NOT call `activate`. Present the exact diff + `preview_sha256` to the Owner.
 5. **Activate (Only After Owner Confirmation)**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNTIME_DIR" "$PY" -B \
@@ -109,9 +114,9 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --out "$RUN_DIR/v1-approval.json"
    ```
    - Every `LIVE_FILE` MUST be a unique, active, editable `v1` permission config used by the running host (explicit plist flag or `v0.5.8` default `runtime/projects.json` / `runtime/history-access.json`; arbitrary paths, `access_config`, and `origin_plist` are rejected).
-   - Binds live verified `runtime_fingerprint`, `baseline_full_policy_digest`, `baseline_security_boundary_digest`, `baseline_project_ids`, SHA-256 of **ALL** active config files (edited and unedited dependencies alike), `expected_after_*` digests, live `run_release.py ... --check` (covering every candidate including default-path overrides), and `restart_required`.
+   - Binds live verified `runtime_fingerprint`, `baseline_full_policy_digest`, `baseline_security_boundary_digest`, `baseline_project_ids`, SHA-256 of **ALL** active config files (edited and unedited dependencies alike), `expected_after_*` digests, live `run_release.py ... --check` (covering every candidate including default-path overrides), **candidate-scope boundary protection** (verifying R6 `state_dir`, `output_dir`, host profile, `perm-runs/`, and approval file stay protected under the candidate's post-change roots/worktrees/excludes), and `restart_required`.
 4. **Present exact diff, `approval_sha256`, baseline/after scope, and `restart_required` to Owner** and wait for confirmation.
-5. **Apply atomically with full-baseline drift guard & pre-verified journaling**:
+5. **Apply atomically with full-baseline drift guard, candidate-scope boundary re-check & pre-verified journaling**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" v1-apply-approval \
      --profile "$PROFILE" \
@@ -120,6 +125,7 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --backup-dir "$RUN_DIR/backups" \
      --receipt "$RUN_DIR/v1-apply-receipt.json"
    ```
+   - **Pre-write candidate-scope boundary guard**: re-checks `state_dir`, `output_dir`, `perm-runs/`, `approval`, `backup_dir`, and `receipt` against the **candidate's** post-change roots/worktrees/excludes BEFORE writing any backup or live config (`aborted_before_write_due_to_candidate_boundary` if unsafe or unverified).
    - **Concurrent drift before write** (in ANY active config file, live runtime binding, or candidate): aborts with zero bytes modified (`status: "aborted_before_write_due_to_drift"`). Re-inspect and re-preview; never overwrite concurrent valid edits.
    - **Partial write failure or pending restart**: `backup_dir` and `receipt` are boundary-verified BEFORE modifying any live file, so readable `0600` backups and `$RUN_DIR/v1-apply-receipt.json` are ALWAYS preserved even if live config is half-applied or awaiting restart. On partial failure (`status: "partial_failure_halt_and_reconcile"`), HALT immediately, reconcile live hashes vs backups with the Owner, and do NOT record any passing verdict.
 6. **Restart ONLY when `restart_required == true`**:

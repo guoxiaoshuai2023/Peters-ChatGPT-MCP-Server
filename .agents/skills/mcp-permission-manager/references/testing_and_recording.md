@@ -1,79 +1,77 @@
 # Real ChatGPT Web Verification & Honest Recording Reference
 
-This reference enforces `ACCEPTANCE_SPEC.md` (`acceptance_contract_version = "v1"`) while minimizing daily maintenance cost.
+This reference enforces `ACCEPTANCE_SPEC.md` (`acceptance_contract_version = "v1"`) without modifying R6's state machine while keeping daily verification minimal, direction-accurate, and strictly honest.
 
 ---
 
-## 1. Minimal Delta Test Matrix
+## 1. Minimal Delta Test Matrix (Positive & Negative Directions)
 
-| Change Type | Required Real Verification | Explicitly Skipped (Cost Guardrail) |
+| Change Type | Required Real Verification | Explicitly Skipped / Guardrail |
 | :--- | :--- | :--- |
-| **Revoke project(s)** | 1) `list_projects` shows exact remaining projects (revoked IDs absent). 2) Direct file/history access on revoked project(s) fails closed (`revocation_and_denied_threads` + `unauthorized_project_isolation`). 3) If `project_files_read` scope changed, 1 representative public file read + SHA-256 check (`project_files_read`) + 1 excluded-path check (`private_exclude_isolation`). | All unchanged kept projects' `repo_agent` cells (their `item_scope_digest` is unchanged and stays green/verified); untouched write/export capabilities. |
-| **Add new project** | 1) `list_projects` includes the new project. 2) 1 public file read + SHA-256 check (and exclude check if `exclude` rules were set). 3) For each enabled Agent source: run read-only `native-check` first; if 0 native sessions -> record `verified_no_sample` (`native_audit`); if real sessions exist -> test **at most 1 representative business session** end-to-end to last page (`has_more=false`) + native first/last turn cross-check. | Existing untouched projects' `repo_agent` cells; untouched write/export capabilities; creating fake chats for empty sources. |
-| **Enable new Agent source** | Run read-only `native-check` across authorized projects for that source; `verified_no_sample` for truly empty projects; **at most 1 representative business session** per project that actually has real sessions. | Already-verified other sources; file capabilities unless changed. |
-| **Modify `exclude` or `candidate_directory` on project X** | 1) Verify newly excluded path fails closed (`configured_exclusion`) and a readable public file in X still succeeds. 2) Only test `candidate_markdown` if Owner explicitly requested testing writes. | Other untouched projects. |
-| **Enable/modify write or export (`startup_frozen`)** | After origin-only restart & `refresh`, test ONLY the changed capability on 1 representative authorized project with Owner's explicit confirmation. | Untouched history cells and other capabilities. |
+| **Revoke project(s)** | 1) `list_projects` confirms revoked ID(s) absent and exact remaining count. 2) **File refusal**: direct `list_files`/`read_file` on each revoked project returns `scope_revoked`. 3) **History refusal** (if history enabled): direct history search on each revoked project fails closed. 4) If `project_files_read` scope changed, 1 representative readable public file check + local SHA-256 verification. | Unchanged kept projects' `repo_agent` cells; unrelated projects' old `exclude` rules; untouched write/export capabilities. **Never let file refusal alone sign off `revocation_and_denied_threads` without history refusal proof (and disclose if mid-pagination/`denied_threads` was not exercised).** |
+| **Add new project** | 1) `list_projects` includes the new project. 2) 1 readable public file check + local SHA-256 verification. 3) If the new project defines `exclude` rules, probe its actual exclude rule(s). 4) For each **actually authorized** Agent source on the new project: test at most 1 representative real business session to last page (`has_more=false`) + independent native cross-check; if 0 MCP hits, see §3 below. | Existing untouched projects' `repo_agent` cells; unrelated projects' old `exclude` rules; untouched write/export capabilities; creating dummy chats. |
+| **Grant single `(project, source)` or enable source** | Test ONLY the newly authorized `(project, source)` cell(s) (max 1 representative real business session per cell + native cross-check). On `v1`, pass `--before-policy-context` and `--after-policy-context` so unchanged sibling projects in the same source are NOT expanded. | Unchanged sibling projects in the same source; unrelated old `exclude` rules; untouched file capabilities. |
+| **Revoke single `(project, source)` or disable source** | Run a **negative history-refusal check** on the exact revoked `(project, source)` or disabled source confirming zero threads returned / source disabled. Record factual refusal in `$RUN_DIR/REPORT.md` (bound to frozen snapshot). | Unchanged sibling projects; unrelated old `exclude` rules. |
+| **Replace `v1` explicit thread(s) (same count)** | With `v1` policy context: verify **revoked old thread fails closed** AND **new thread reads cleanly** ONLY on the affected project; skip unchanged sibling projects. Without `v1` policy context: `plan-delta` flags `ambiguous_v1_attribution` — resolve via local `v1` config diff before testing; never claim "unchanged". | Unchanged sibling projects once localized. |
+| **Modify `exclude` rules on project B** | Probe **project B's actual added exclude rule(s)** (confirm `configured_exclusion`) + 1 readable public file control on **project B** (or verify relaxed path if an exclude was removed). | Other projects' old `exclude` rules (e.g., never test project A's old `private` rule for project B's `billing` edit); unchanged history cells when worktrees/roots did not change. |
+| **Disable capability (e.g., `original_file_export` off)** | Verify the disabled capability is absent from tool list or explicitly refused (`export_disabled` / `write_not_enabled`). Record factual refusal in `$RUN_DIR/REPORT.md`. | Unrelated old `exclude` rules; untouched history cells. |
+| **Enable write/export capability** | Split into two stages: (1) read-only availability/visibility check first; (2) actual file save / candidate write / export delivery ONLY after explicit Owner confirmation for that delivery action. Filter out downstream disabled capability digest ripples (e.g., disabled `chunked_file_export` when enabling `original_file_export`). | Unrelated projects/capabilities. |
 
 ---
 
 ## 2. Three Execution Paths for Real ChatGPT Web Verification
 
-Always choose the lowest-cost path that actually works in the current session:
+1. **Path A — Built-in Browser Subagent (`Model: "flash"`)**:
+   - Open `https://chatgpt.com`, select the exact `chatgpt_plugin_name` from `host-profile.local.json`, and send the compact prompt from `delta-plan.json`.
+   - If login or CAPTCHA/Turnstile appears, pause immediately without bypassing and offer the Owner BOTH options in one message: (a) run the prompt in their already-logged-in browser (Path B), OR (b) sign in inside the open browser pane and reply "已登录" (resume the SAME browser subagent via `send_message`).
+   - Never click Allow/Confirm on any unapproved write/save/export tool call.
+2. **Path B — Single Copy-Paste Prompt Fallback**:
+   - Present the single compact prompt from `delta-plan.json` directly to the Owner; Owner runs it once in ChatGPT Web and pastes back the response.
+3. **Path C — Optional Codex Independent Audit**:
+   - Use for major core version upgrades, high-risk security boundary changes, or whenever the Owner explicitly requests Codex independent verification.
 
-### Path A — Built-in Browser Subagent (Preferred)
-1. Pass the exact `chatgpt_plugin_name` (from `host-profile.local.json`) and the single consolidated prompt from `delta-plan.json` to the `browser` subagent (`Model: "flash"`).
-2. Instruct the browser subagent to:
-   - Open `https://chatgpt.com`, verify login state (if login or CAPTCHA/Turnstile appears, pause immediately without bypassing).
-   - Start a fresh chat with the official MCP plugin (`chatgpt_plugin_name`) enabled.
-   - Send the single verification prompt and wait until tool calls + final reply finish completely.
-   - Return the exact observed ChatGPT output (project list, file content/bytes/hash, revocation refusal codes, representative thread page/last-turn details) and keep a host-verified screenshot.
-3. Cross-check every claimed fact locally via read-only commands:
-   - Exact file bytes & SHA-256 on disk for any `project_files_read` sample.
-   - Read-only tail of `$RUNTIME_DIR/work/remote-audit.jsonl` confirming the live local origin received the exact read/refusal RPCs during the test window and executed zero write/save/export tool calls.
-   - Native thread first/last public message comparison for any newly tested `repo_agent` thread.
-4. When the browser pauses on `LOGIN_REQUIRED`, do NOT open a new browser subagent after the Owner signs in — resume the existing browser subagent in the same open tab via `send_message`.
-
-### Path B — Single Copy-Paste Prompt Fallback (Zero Automation Overhead)
-When `chatgpt.com` is not logged in, gated by anti-bot protection, or the host has no interactive browser available:
-1. Present the single compact prompt from `delta-plan.json` directly to the Owner in a fenced Markdown block, naming the exact plugin (`chatgpt_plugin_name`) to use.
-2. Owner pastes it into ChatGPT Web once and pastes back the reply (or confirms each check).
-3. Agent performs the same read-only local native cross-checks before writing any acceptance record.
-
-### Path C — Optional Codex Independent Audit
-Only use when the Owner explicitly requests Codex, or during major MCP core version upgrades / security architecture changes. Hand off the frozen `frozen-targets.json` and `frozen-snapshot.json`.
+### Mandatory Local Read-Only Cross-Checks
+After ChatGPT Web returns results, verify locally (read-only) BEFORE writing `$RUN_DIR/REPORT.md`:
+- Exact file bytes & SHA-256 on disk for every `project_files_read` sample.
+- Read-only tail of `$RUNTIME_DIR/work/remote-audit.jsonl` confirming the live local origin received the exact read/refusal RPCs during the test window and invoked ZERO unapproved write/save/export tools.
+- Independent read-only native storage comparison (first/last public turn) for any newly tested `repo_agent` thread.
 
 ---
 
-## 3. Honest Verdict & Provenance Rules
+## 3. Native No-Sample Rule (Zero Contradictions)
 
-Never violate `ops/acceptance.py` and `ACCEPTANCE_SPEC.md`:
-
-| Verdict | Required `evidence_tier` | Required Fields & Rules |
-| :--- | :--- | :--- |
-| `passed_real` | `real_chatgpt_business` | Real ChatGPT Web via official plugin + local read-only cross-check passed. Must include `report_path`, `sample_summary`, and (for `capability`) non-empty `tested_projects`. |
-| `passed_controlled` | `real_chatgpt_controlled` | Real ChatGPT Web negative security check (revocation / unauthorized / exclude refusal) or controlled sample when no business sample exists. Must include `report_path` and `sample_summary`. Never disguise as `passed_real`. |
-| `verified_no_sample` | `native_audit` | Only for `repo_agent` cells! Forbidden for `capability` and `negative_security`. Must be backed by independent read-only inspection of local native source storage confirming 0 legitimate business sessions for that project. |
-| `coverage_unconfirmed` | Any valid tier | Use honestly when `coverage_complete=false`, backend link is incomplete, or an optional capability (like write/export) was not tested. |
-| `failed` | Any valid tier | Record exact `failure_reason` (`mcp_missing_native_session`, `incomplete_read_or_pagination`, `wrong_content_or_last_turn`, `capability_failure`, `security_boundary_violation`, `service_or_auth_failure`, `other`) + `report_path`. |
-
-### Provenance (`verifier_role` & `verified_by`)
-- Under `ACCEPTANCE_SPEC.md` §1, `verifier_role = "independent"` is reserved for **Codex or Owner** (`verified_by = "owner"` when verified in real ChatGPT Web with Owner confirmation / Owner-visible session; `verified_by = "codex"` ONLY when Codex actually ran it).
-- NEVER write `verified_by = "codex"` unless Codex ran the verification.
-- NEVER write `verifier_role = "independent"` based purely on local Python unit tests or curl without real ChatGPT Web evidence (except `verified_no_sample` with `evidence_tier = "native_audit"` backed by a real read-only native storage audit).
+- `perm_delta.py native-check` invokes `peters_mcp.agent_history_admin.preview_coverage`, which **shares `AgentHistoryCore` search logic with MCP**. It is a **diagnostic hint ONLY** (`independent_native_proof: false`).
+- **NEVER sign `verified_no_sample` based on MCP returning 0 hits or `preview_coverage` returning `thread_count: 0`!**
+- Classification rules when MCP returns 0 hits:
+  1. If `coverage_complete == false`, `state != "complete"`, `warnings` is non-empty (e.g., `association_unverified`), `unverified_project_candidates > 0`, or source unavailable -> keep **`coverage_unconfirmed`**.
+  2. Perform an **independent read-only audit of the native local store** (e.g., Codex `~/.codex/state_*.sqlite` + rollout JSONL, Antigravity `~/.gemini/antigravity/conversations` & `brain/`, Codeg SQLite, DeepSeek `~/.dsh/sessions`, matching canonical project root & valid worktrees):
+     - If native storage **DOES** contain a legitimate business session for that project that MCP failed to return -> record **`failed`** with `--failure-reason mcp_missing_native_session` (real bug!).
+     - If independent native storage inspection confirms **zero** legitimate business sessions for that project -> eligible for **`verified_no_sample`** (`evidence_tier = "native_audit"`, with traceable `report_path` & `sample_summary`).
 
 ---
 
-## 4. Standard Recording & Closure Sequence
+## 4. Honest Verdict & Provenance Rules (`verifier_role` & `verified_by`)
 
-1. Write private evidence report to `$RUN_DIR/REPORT.md` (`0600`) recording:
-   - UTC start/end timestamps, `host_id`, `snapshot_seq`, `snapshot_self_sha256`, `runtime_fingerprint`, `policy_digest`.
-   - Exact change summary (kept / added / revoked projects & capabilities).
-   - Real ChatGPT Web observed results + local read-only cross-check hashes (no secrets, no full private chat dumps).
-   - Final verdict table for every recorded target + list of intentionally skipped unchanged targets.
-2. Execute the exact pre-bound `ops/mcp_ops.py record` command(s) for each verified target using `--profile "$PROFILE"`, `--snapshot-file "$RUN_DIR/frozen-snapshot.json"`, and `--verification-started-at "<UTC>"`.
-3. Update sync probe and re-render dashboard:
+- **Approving a permission change or logging into ChatGPT Web is NOT per-item verdict sign-off.**
+- **Developer/maintenance-Agent execution**:
+  - Always record full factual evidence in `$RUN_DIR/REPORT.md` (`0600`), including operational checks for revoked items/disabled capabilities that have no active ledger slot.
+  - If writing a developer-side note to the ledger, use `--verifier-role developer_self_check` (safely excluded from green lights by R6).
+- **Owner independent sign-off (`--verifier-role independent --verified-by owner`)**:
+  - Allowed **ONLY AFTER** presenting the exact item-by-item observed results, local cross-checks, and any scope limitations to the Owner AND receiving the Owner's **explicit per-item confirmation** of each verdict.
+  - Every recorded verdict must match the exact threshold in `ACCEPTANCE_SPEC.md` (e.g., never record `revocation_and_denied_threads` as `passed_controlled` from file refusals alone without history revocation evidence; never record `private_exclude_isolation` from an unrelated project's unchanged rule).
+- **Codex sign-off (`--verifier-role independent --verified-by codex`)**:
+  - NEVER written by the maintenance Agent; strictly reserved for Codex itself.
+- **Immutable ledger**: Never edit or delete prior acceptance events in `state_dir/acceptance/`.
+
+---
+
+## 5. Closure Sequence
+
+1. Write private evidence report `$RUN_DIR/REPORT.md` (`0600`).
+2. Present per-item observations and obtain explicit Owner confirmation before writing any `independent`/`owner` records (always bound to `--profile "$PROFILE"`, `--snapshot-file "$RUN_DIR/frozen-snapshot.json"`, and `--verification-started-at`).
+3. Refresh sync probe and dashboard:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" probe-sync --profile "$PROFILE"
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" render --profile "$PROFILE"
    ```
-4. Inspect `$OUTPUT_DIR/acceptance-targets.json` to confirm `global_warnings == []`, expected project count, and zero false greens.
+4. Verify `$OUTPUT_DIR/acceptance-targets.json` shows `global_warnings == []`, expected project list, and accurate honest statuses.

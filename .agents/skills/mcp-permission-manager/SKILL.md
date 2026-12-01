@@ -13,74 +13,85 @@ description: >-
 
 # MCP Permission Manager (`mcp-permission-manager`)
 
-End-to-end, lightweight permission management workflow for **Peters ChatGPT MCP Server** (works identically on both `v2` and `v1` hosts without forcing mode migration).
+End-to-end, lightweight permission management workflow for **Peters ChatGPT MCP Server** (supports both `v2` and `v1` hosts without forcing mode migration).
 
 > **First Principles**: Permission management has exactly two jobs:
-> 1. Apply the exact permission intent confirmed by the Owner (zero silent expansion, zero unrelated restarts).
-> 2. Verify only the changed/affected scope through real ChatGPT Web usage + read-only native cross-check, then record honest verdicts and refresh the dual-host dashboard.
+> 1. Apply the exact permission intent confirmed by the Owner against a verified live baseline (zero silent expansion, zero concurrent-drift overwrites).
+> 2. Verify only the genuinely changed/affected scope (both positive and negative directions) through real ChatGPT Web usage + independent read-only cross-checks, then preserve honest evidence and sign formal verdicts ONLY after explicit Owner per-item confirmation.
 
 ---
 
 ## Core Safety & Honesty Rules (Always Enforce)
 
-1. **Zero implicit context**: Never assume host ID, paths, policy mode (`v2` vs `v1`), or plugin name from memory. Always discover live state from the local `host-profile.local.json` and `origin_plist`.
-2. **Never force mode migration**: Keep `v2` hosts on `v2` and `v1` hosts on `v1`. Never offer options the host's underlying policy mode cannot enforce (see [references/v2_and_v1_mechanics.md](./references/v2_and_v1_mechanics.md)).
-3. **Never silently expand privileges**: Skill activation is NOT approval to modify live policy. Always present a concrete **Change Preview** and get Owner confirmation before activating changes.
+1. **Verified live baseline only**: Never assume host ID, paths, policy mode (`v2` vs `v1`), or plugin name from memory, and NEVER preview or apply changes against a stale/unverified cache. `perm_delta.py status` performs a live full-detail read-only R6 inspection and fails closed on health/binding/scope/host errors.
+2. **Never force mode migration**: Keep `v2` hosts on `v2` and `v1` hosts on `v1`. Distinguish adapters supported by `v0.5.8` from sources actually registered and configured on the local host (see [references/v2_and_v1_mechanics.md](./references/v2_and_v1_mechanics.md)).
+3. **Never silently expand privileges or overwrite concurrent changes**: Skill activation is NOT approval to modify live policy. Both `v2` (`agent_history_admin preview/activate`) and `v1` (`perm_delta.py v1-prepare-approval / v1-apply-approval`) cryptographically bind the approved baseline and candidate bytes and abort on concurrent drift.
 4. **Revocation never deletes user data**: Revoking a project removes MCP authorization only — never delete directories, worktrees, Git data, or Agent history files.
-5. **Never touch frozen releases, tunnels, or live scratch**: Never edit `versions/*/`, never call `deployment/manage_services.py install/stop`, never touch Cloudflare tunnels, and never point auxiliary scripts at live `serving-v2/scratch`. Always run Python with `PYTHONDONTWRITEBYTECODE=1` and `-B`.
-6. **Honest acceptance only (anti-fake-green)**: Follow `ACCEPTANCE_SPEC.md`. Never fabricate dummy conversations to get green lights; never mark `verified_no_sample` without a read-only native audit; never forge `verified_by codex`; never mark `passed_real` without real ChatGPT Web evidence.
-7. **Public repo privacy**: Never write personal paths, real project IDs/names, private configs, or verification reports into the Git repository; keep all private run artifacts under `private/perm-runs/` with mode `0600`.
+5. **Verified private write boundaries only**: Every Skill artifact (`delta-plan.json`, baselines, approvals, receipts, `REPORT.md`) MUST live in an R6-verified local private directory excluded from MCP and disjoint from `state_dir`, `runtime_dir`, and public `repo_dir`. Never overwrite existing files without explicit `--overwrite`.
+6. **Never touch frozen releases, tunnels, or live scratch**: Never edit `versions/*/`, `ops/`, `RELEASES.json`, or `ACCEPTANCE_SPEC.md`; never call `deployment/manage_services.py install/stop`; never touch Cloudflare tunnels; never point auxiliary scripts at live `serving-v2/scratch`. Always run Python with `PYTHONDONTWRITEBYTECODE=1` and `-B`.
+7. **Honest evidence & provenance (anti-fake-green)**:
+   - `native-check` (`preview_coverage`) shares `AgentHistoryCore` with MCP — it is a **diagnostic hint only** and MUST NEVER be used alone to sign `verified_no_sample`.
+   - When coverage is incomplete (`coverage_complete=false`, `association_unverified`, `unverified_project_candidates > 0`, or source unavailable), keep `coverage_unconfirmed` — NEVER mark `verified_no_sample`.
+   - Only mark `verified_no_sample` after an **independent read-only audit of native local storage** confirms zero legitimate business sessions for that project.
+   - Developer/maintenance-Agent checks preserve factual observations in `$RUN_DIR/REPORT.md` (and any dev note uses `--verifier-role developer_self_check`). Writing `--verifier-role independent --verified-by owner` requires **explicit Owner per-item verdict confirmation AFTER reviewing the actual observed results** (approving the change or logging into ChatGPT does NOT count as signing off verdicts).
 
 ---
 
 ## Five-Phase Closed-Loop Workflow
 
-### Phase 0 — Auto-Discover Local Host State (Read-Only)
+### Phase 0 — Live Read-Only Host Discovery (Fail-Closed)
 
-Run the bundled helper script (compatible with both macOS system `python3` and the host's venv Python) to inspect the local host profile, live policy mode (`v2`/`v1`), plist config paths, current authorized projects, sources, capabilities, and dashboard counts:
+Run the bundled helper script (works under both macOS system `python3` and the host's venv Python; bridges into R6 `ops.inspect_host` read-only):
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" status
 ```
 
-*(Pass `--profile /path/to/host-profile.local.json` if the workspace root does not contain `private/host-profile.local.json`. For `status`, this command is strictly read-only and never writes snapshots or modifies configs.)*
+- Confirm `ok == true` and `baseline_usable_for_preview == true` before proceeding.
+- If `cached_snapshot_comparison.cache_matches_live == false`, trust the **live baseline** (never the stale cache) and note the cache drift clearly.
+- If `status` fails (`ok == false` / non-zero exit), STOP immediately and resolve the health/binding/scope/host issue first.
+- `--cache-only` is for offline diagnostics only and is explicitly marked `baseline_usable_for_preview: false`.
 
-### Phase 1 — Parse Intent & Single-Round Minimal Confirmation
+### Phase 1 — Parse Intent, Prepare Bound Preview & Single-Round Confirmation
 
 Compare the Owner's request against the live `status` output:
 
-1. **Do not re-ask already specified items.** If the Owner already named exact projects to keep/add/revoke, Agent sources, or write/exclude boundaries, accept them directly.
-2. **Identify only genuinely missing decisions**, such as:
-   - Adding a new repo/folder: canonical absolute path, project `id` & display `name`, private `exclude` patterns (if any), and whether `candidate_directory` should be enabled.
-   - `v1`-specific ambiguity: whether a newly enabled source should use `inherit_projects` (project-level automatic inheritance) vs explicit threads, or which actor scope applies.
-   - Capability changes: if requesting `native_file_save` / `original_file_export` / `chunked_file_export`, clearly note that these are `startup_frozen` and require an origin-only restart (while `v2` policy and `v1` `projects.json` / history rules are hot-reloaded with zero restart).
-3. **Prepare the real dry-run preview BEFORE asking for final confirmation** (when intent is already clear):
-   - On `v2`: generate the candidate document in a private `0600` run folder, run `lint` and `preview` to obtain the exact diff and `preview_sha256`.
-   - On `v1`: prepare the candidate config diff and validate with `run_release.py ... --check`.
-4. **Consolidate into ONE concise confirmation turn**:
-   - Always display the concise **Keep / Add / Revoke / Modify** table + capability boundary check ("write/save/export unchanged" or explicit delta) + `preview_sha256` (on `v2`) + restart requirement + **Minimal Delta Test Plan** visibly in your message BEFORE or alongside the confirmation prompt.
-   - Ask ONLY for a single go/no-go decision (and answers to any genuinely missing fields) — never split into multiple confirmation rounds or re-ask choices the Owner already gave.
+1. **Do not re-ask already specified items.** Identify only genuinely missing decisions (e.g., new repo canonical path, `exclude` rules, `candidate_directory`, remote actor principal(s) on `v1`, or whether an origin-only restart is approved when adding a newly registered source or changing immutable/startup-frozen settings).
+2. **Prepare the real dry-run preview BEFORE requesting confirmation** (when intent is clear):
+   - First capture the verified pre-change baseline (plus structural `v1-policy-context.json` on `v1` hosts) into a verified private run folder `$RUN_DIR` (`private/perm-runs/<YYYYMMDD-HHMMSSZ>`):
+     ```sh
+     PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" capture-baseline \
+       --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix before
+     ```
+   - On `v2`: export active policy, build candidate JSON (`0600`), run `lint` (`findings: []`) and `preview` -> obtain `preview_sha256`.
+   - On `v1`: build candidate config file(s) (`0600`) and run `perm_delta.py v1-prepare-approval` -> runs live `run_release.py ... --check`, detects `restart_required`, and outputs `approval_sha256`.
+3. **Consolidate into ONE concise confirmation turn**:
+   - Always render the concise **Keep / Add / Revoke / Modify** table + capability/write boundary check + `preview_sha256` (v2) or `approval_sha256` (v1) + exact restart requirement (`none` vs `origin-only restart`) + **Minimal Delta Test Plan** visibly in your message BEFORE or alongside the confirmation prompt.
+   - Wait for Owner's single go/no-go confirmation before modifying live files.
 
-### Phase 2 — Apply Controlled Change, Refresh & Freeze Anchor
+### Phase 2 — Apply Confirmed Change, Refresh & Freeze Verification Anchors
 
 Follow exact mode-specific steps in [references/v2_and_v1_mechanics.md](./references/v2_and_v1_mechanics.md):
 
-1. Create a private run directory (`mkdir -p "$BASE/private/perm-runs/<YYYYMMDD-HHMMSSZ>" && chmod 700 ...`) and save a copy of the pre-change snapshot as `before-snapshot.json` (`0600`).
-2. Activate the Owner-confirmed change (`v2`: `agent_history_admin activate --preview ... --preview-sha256 ...`; `v1`: atomic replace + `--check` + origin-only restart ONLY if startup-frozen flags/configs changed).
-3. Immediately publish the updated host state and redraw local outputs:
+1. Activate the Owner-confirmed preview:
+   - `v2`: `agent_history_admin activate --descriptor ... --preview ... --preview-sha256 ...` (fails closed on `generation_conflict`).
+   - `v1`: `perm_delta.py v1-apply-approval --approval ... --approval-sha256 ... --backup-dir ... --receipt ...` (aborts before touching any file on concurrent drift; halts with traceable journal on partial failure).
+2. Restart ONLY if `restart_required == true` (origin-only restart; NEVER touch Cloudflare tunnel; if restart fails, halt & reconcile — never claim pass).
+3. Immediately publish updated state and redraw local outputs:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$PROFILE"
    ```
-4. Immediately freeze start-of-verification anchors (`0600`) inside the run directory BEFORE starting any ChatGPT test:
-   - Copy `$STATE_DIR/hosts/$HOST_ID/snapshot.json` -> `frozen-snapshot.json`
-   - Copy `$OUTPUT_DIR/acceptance-targets.json` -> `frozen-targets.json`
+4. Immediately capture/freeze post-change verification anchors (`0600`) inside `$RUN_DIR`:
+   - Copy `$STATE_DIR/hosts/$HOST_ID/snapshot.json` -> `$RUN_DIR/frozen-snapshot.json`
+   - Copy `$OUTPUT_DIR/acceptance-targets.json` -> `$RUN_DIR/frozen-targets.json`
+   - On `v1` hosts, also run `perm_delta.py capture-baseline --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix after` to capture `after-v1-policy-context.json` for exact per-project attribution.
 
-### Phase 3 — Compute Minimal Delta Test Plan (Cost Guardrails)
+### Phase 3 — Compute Exact Minimal Delta Test Plan
 
-Run the deterministic delta planner against the before/after snapshots:
+Run `plan-delta` (passing `--before-policy-context` and `--after-policy-context` on `v1` hosts):
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 "$PY" -B "<SKILL_DIR>/scripts/perm_delta.py" plan-delta \
+PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" plan-delta \
   --profile "$PROFILE" \
   --before "$RUN_DIR/before-snapshot.json" \
   --after "$RUN_DIR/frozen-snapshot.json" \
@@ -88,32 +99,35 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "<SKILL_DIR>/scripts/perm_delta.py" plan-delt
   --out "$RUN_DIR/delta-plan.json"
 ```
 
-Strict testing guardrails (never violate):
-- **Unchanged cells**: Trust existing `passed_real` / `passed_controlled` / `verified_no_sample` / known `coverage_unconfirmed` cells whose `item_scope_digest` did not change — **do NOT retest**.
-- **Added project / newly enabled source**: Run a read-only native pre-check first (`perm_delta.py native-check`). If 0 native business sessions exist, verify & record `verified_no_sample` (`native_audit`) — never create dummy chats. If real sessions exist, test **at most 1 representative business session** per changed `(project, source)`.
-- **Revoked project**: Verify in real ChatGPT Web that `list_projects` excludes it and direct file/history access fails closed (`revocation_and_denied_threads` / `unauthorized_project_isolation`).
-- **Affected enabled capabilities**: Test only changed, enabled read/exclude capabilities (e.g., 1 public file read + SHA-256 check for `project_files_read`, 1 excluded path check for `private_exclude_isolation`). Do NOT expand or fake-test untouched write/export capabilities.
-- **No infinite search or retries**: Stop on genuine failure, record `failed` with exact `failure_reason`, and treat as a concrete bug.
+Strict guardrails enforced by `plan-delta`:
+- **Exact direction**: Tests both newly authorized items (positive) AND revoked projects / revoked `(project, source)` cells / disabled sources / disabled capabilities / added exclude rules (negative refusal).
+- **Exact target**: Tests ONLY the project(s) and rule(s) that actually changed (never tests an unrelated project's old exclude rule; distinguishes R6 coarse `source_scope_digest` ripples from real per-project changes; flags `ambiguous_v1_attribution` if snapshot-only fields cannot localize same-count explicit-thread replacements).
+- **Separated file vs history refusal**: Whole-project revocation verifies discovery absence, file refusal, AND history refusal separately — never letting file refusal alone stand in for history/denied-thread revocation.
+- **Zero fake samples & zero unapproved writes**: Max 1 representative real business session per changed `(project, source)`; newly enabled write/export capabilities default to read-only availability check unless Owner explicitly approves actual delivery.
 
-### Phase 4 — Execute Real ChatGPT Web Verification (Lowest-Cost Path)
+### Phase 4 — Real ChatGPT Web Verification & Independent Local Cross-Checks
 
-See [references/testing_and_recording.md](./references/testing_and_recording.md) for full details and native cross-check rules. Choose the lowest-friction working path:
+See [references/testing_and_recording.md](./references/testing_and_recording.md):
 
-1. **Path A (Preferred — Built-in Browser Subagent)**: Launch the `browser` subagent (`Model: "flash"`) against `https://chatgpt.com` using the host's `chatgpt_plugin_name` and the single compact prompt generated in `delta-plan.json`. If ChatGPT asks for login or triggers a human/CAPTCHA gate, pause cleanly (never bypass!) and offer the Owner BOTH options in one message: (a) paste the single compact prompt directly in their already-logged-in browser (Path B), OR (b) sign in inside the open browser pane and reply "已登录" to resume in the same tab via `send_message`.
-2. **Path B (Zero-Friction Fallback — Single Copy-Paste Prompt)**: Present the single compact prompt from `delta-plan.json` to the Owner; the Owner runs it once in ChatGPT Web and pastes back the response (or confirms outcome).
-3. **Path C (Optional — Codex Independent Audit)**: Only when the Owner explicitly requests Codex or during major core version/security-architecture changes.
+1. Execute the compact prompt from `delta-plan.json` via the lowest-cost path:
+   - **Path A (Browser Subagent, `Model: "flash"`)**: Run on `https://chatgpt.com` targeting `chatgpt_plugin_name`. If login or CAPTCHA appears, pause cleanly without bypassing and offer BOTH Path B (paste prompt in Owner's already-logged-in browser) and Path A resume (sign in on open tab & reply "已登录").
+   - **Path B (Single Copy-Paste Prompt)**: Owner runs the single prompt in ChatGPT Web and pastes back the response.
+   - **Path C (Optional Codex Independent Audit)**: Reserved for major core upgrades, high-risk boundary changes, or explicit Owner request.
+2. Perform independent read-only local cross-checks:
+   - Exact file bytes & SHA-256 on disk for file-read checks.
+   - Read-only tail of `$RUNTIME_DIR/work/remote-audit.jsonl` confirming actual read/refusal RPCs and zero unapproved write/export calls.
+   - Independent read-only inspection of native local Agent storage before ever classifying a 0-hit cell as `verified_no_sample` vs `coverage_unconfirmed` vs `failed` (`mcp_missing_native_session`).
+3. Write the complete, factual private evidence report to `$RUN_DIR/REPORT.md` (`0600`).
 
-After ChatGPT Web returns results, run read-only local cross-checks (verify exact file bytes & SHA-256, verify tail of `$RUNTIME_DIR/work/remote-audit.jsonl` confirms real RPC calls and zero write/export invocations, and verify first/last public message against native storage for any newly tested threads) and write a private `0600` evidence summary at `$RUN_DIR/REPORT.md`.
+### Phase 5 — Explicit Owner Sign-Off, Honest Recording & Dashboard Refresh
 
-### Phase 5 — Record Honest Verdicts, Sync & Refresh Dashboard
-
-1. Record ONLY the delta targets actually verified in Phase 4 (using the exact pre-bound commands from `delta-plan.json` with `--snapshot-file "$RUN_DIR/frozen-snapshot.json"` and `--verification-started-at`):
-   - Real ChatGPT Web + local cross-check verified with Owner in the loop -> `--verifier-role independent --verified-by owner` (never claim `codex`; never self-approve without real ChatGPT Web evidence).
-   - Honest verdicts only (`passed_real`, `passed_controlled`, `verified_no_sample`, `coverage_unconfirmed`, `failed`).
-2. Update sync probe and render final dashboard:
+1. **Present item-by-item observed results & cross-checks to the Owner** (including any non-ledger operational observations such as revoked sources/disabled capabilities recorded in `$RUN_DIR/REPORT.md`).
+2. **Sign formal ledger entries ONLY according to actual provenance**:
+   - If the Owner explicitly confirms the per-item verdicts after reviewing the results -> record ONLY the actually proven targets using `--snapshot-file "$RUN_DIR/frozen-snapshot.json"`, `--verification-started-at`, `--verifier-role independent --verified-by owner` (matching each claim's exact `ACCEPTANCE_SPEC.md` threshold; never over-claiming partial observations).
+   - If the Owner has NOT yet signed off per-item verdicts (or wants Codex to adjudicate) -> do NOT write `--verifier-role independent --verified-by owner`; preserve factual evidence in `$RUN_DIR/REPORT.md` (optional `--verifier-role developer_self_check` dev note only).
+3. Update sync probe and render final dashboard:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" probe-sync --profile "$PROFILE"
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" render --profile "$PROFILE"
    ```
-3. Verify the rendered `acceptance-targets.json` and `dashboard.html` show zero warnings, exact expected projects, and accurate statuses.
-4. Deliver a concise closeout summary to the Owner with clickable links to `dashboard.html` and `$RUN_DIR/REPORT.md`.
+4. Deliver a concise closeout summary with clickable links to `dashboard.html` and `$RUN_DIR/REPORT.md`.

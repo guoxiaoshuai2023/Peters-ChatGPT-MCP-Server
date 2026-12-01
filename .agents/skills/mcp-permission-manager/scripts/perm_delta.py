@@ -289,23 +289,9 @@ print(json.dumps({"ok": ok, "issues": issues, "scope_count": len(scopes)}, ensur
     return resolved
 
 
-def write_private_json_verified(
-    profile: dict[str, Any],
-    dest: Path,
-    payload: dict[str, Any],
-    *,
-    overwrite: bool = False,
-    direct_argv: list[str] | None = None,
-    skip_live_service_checks: bool = False,
-) -> Path:
-    resolved = verify_private_write_destination(
-        profile,
-        dest,
-        is_dir=False,
-        overwrite=overwrite,
-        direct_argv=direct_argv,
-        skip_live_service_checks=skip_live_service_checks,
-    )
+def _write_json_atomic_preverified(resolved: Path, payload: dict[str, Any]) -> Path:
+    """Write JSON (0600) to a destination ALREADY verified by `verify_private_write_destination`."""
+    _check_no_symlink_components(resolved)
     if not resolved.parent.exists():
         resolved.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(resolved.parent, 0o700)
@@ -323,6 +309,26 @@ def write_private_json_verified(
         if tmp.exists():
             tmp.unlink()
     return resolved
+
+
+def write_private_json_verified(
+    profile: dict[str, Any],
+    dest: Path,
+    payload: dict[str, Any],
+    *,
+    overwrite: bool = False,
+    direct_argv: list[str] | None = None,
+    skip_live_service_checks: bool = False,
+) -> Path:
+    resolved = verify_private_write_destination(
+        profile,
+        dest,
+        is_dir=False,
+        overwrite=overwrite,
+        direct_argv=direct_argv,
+        skip_live_service_checks=skip_live_service_checks,
+    )
+    return _write_json_atomic_preverified(resolved, payload)
 
 
 def _verify_self_sha256(doc: dict[str, Any]) -> bool:
@@ -441,17 +447,24 @@ def _compare_cache_to_live(cached: dict[str, Any] | None, live: dict[str, Any], 
 def extract_v1_policy_context(
     flags: dict[str, Any],
     runtime_dir: Path,
+    *,
+    bound_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Read-only extraction of structural v1 authorization sets (ZERO conversation bodies).
 
-    Used by `plan-delta` to localize exact per-project explicit thread replacements
-    and per-actor project assignments without touching R6 snapshot schemas.
+    When `bound_snapshot` is provided (always done by `capture-baseline`), binds
+    host_id, full_policy_digest, snapshot self_sha256, project IDs, and per-source
+    source_scope_digests so `plan-delta` can reject stale/mismatched context files.
     """
     mode = flags.get("--history-policy-mode") or "v1"
     if mode == "v2":
         return None
 
     projects_cfg = Path(flags["--config"]).expanduser().resolve() if flags.get("--config") else None
+    if projects_cfg is None:
+        default_proj = runtime_dir / "projects.json"
+        if default_proj.is_file():
+            projects_cfg = default_proj.resolve()
     hist_cfg = Path(flags["--history-config"]).expanduser().resolve() if flags.get("--history-config") else None
     if hist_cfg is None:
         default_hist = runtime_dir / "history-access.json"
@@ -460,12 +473,24 @@ def extract_v1_policy_context(
     agent_cfg = Path(flags["--agent-history-config"]).expanduser().resolve() if flags.get("--agent-history-config") else None
 
     ctx: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "policy_mode": "v1",
         "sources": {},
         "projects_exclude": {},
         "registered_nonlegacy_sources": [],
     }
+    if bound_snapshot is not None:
+        ctx["binding"] = {
+            "host_id": bound_snapshot.get("host_id"),
+            "snapshot_self_sha256": bound_snapshot.get("self_sha256"),
+            "full_policy_digest": (bound_snapshot.get("policy") or {}).get("full_policy_digest"),
+            "security_boundary_digest": (bound_snapshot.get("policy") or {}).get("host_security_boundary_digest"),
+            "project_ids": sorted(p["id"] for p in (bound_snapshot.get("projects") or [])),
+            "source_scope_digests": {
+                sid: ((bound_snapshot.get("sources") or {}).get(sid) or {}).get("source_scope_digest")
+                for sid in CANONICAL_SOURCES
+            },
+        }
 
     if projects_cfg and projects_cfg.is_file():
         pdoc = load_json(projects_cfg)
@@ -581,7 +606,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         try:
             res = run_full_readonly_inspect(
                 profile,
-                skip_live_service_checks=bool(args.skip_live_service_checks),
+                skip_live_service_checks=bool(getattr(args, "_skip_live_service_checks", False)),
             )
             live_snap = res.get("snapshot")
         except Exception as exc:
@@ -757,17 +782,18 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
     plist_info = parse_plist_flags(plist_path)
     flags = plist_info.get("flags") or {}
 
+    skip_live = bool(getattr(args, "_skip_live_service_checks", False))
     out_dir = verify_private_write_destination(
         profile,
         Path(args.out_dir),
         is_dir=True,
         overwrite=True,
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
 
     res = run_full_readonly_inspect(
         profile,
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
     snap = res["snapshot"]
     if (
@@ -784,9 +810,9 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
         out_dir / f"{prefix}-snapshot.json",
         snap,
         overwrite=bool(args.overwrite),
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
-    ctx = extract_v1_policy_context(flags, runtime_dir)
+    ctx = extract_v1_policy_context(flags, runtime_dir, bound_snapshot=snap)
     ctx_out: Path | None = None
     if ctx is not None:
         ctx_out = write_private_json_verified(
@@ -794,7 +820,7 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
             out_dir / f"{prefix}-v1-policy-context.json",
             ctx,
             overwrite=bool(args.overwrite),
-            skip_live_service_checks=bool(args.skip_live_service_checks),
+            skip_live_service_checks=skip_live,
         )
     return {
         "ok": True,
@@ -922,6 +948,80 @@ def _v1_cell_signature(ctx: dict[str, Any], pid: str, sid: str) -> dict[str, Any
     }
 
 
+def _validate_v1_context_against_snapshot(
+    ctx: dict[str, Any] | None,
+    snap: dict[str, Any],
+    label: str,
+) -> tuple[bool, list[str]]:
+    """Verify a v1 policy context matches its paired snapshot (binding digests + structural parity)."""
+    if ctx is None:
+        return False, []
+    reasons: list[str] = []
+    if ctx.get("policy_mode") != "v1":
+        reasons.append(f"{label}_context_policy_mode_mismatch:{ctx.get('policy_mode')!r}")
+
+    binding = ctx.get("binding")
+    if isinstance(binding, dict):
+        if binding.get("host_id") and binding.get("host_id") != snap.get("host_id"):
+            reasons.append(f"{label}_context_host_id_mismatch")
+        if binding.get("snapshot_self_sha256") and snap.get("self_sha256") and binding.get("snapshot_self_sha256") != snap.get("self_sha256"):
+            reasons.append(f"{label}_context_snapshot_sha256_mismatch")
+        snap_pol = (snap.get("policy") or {}).get("full_policy_digest")
+        if binding.get("full_policy_digest") and snap_pol and binding.get("full_policy_digest") != snap_pol:
+            reasons.append(f"{label}_context_full_policy_digest_mismatch")
+        snap_pids = sorted(p["id"] for p in (snap.get("projects") or []))
+        if binding.get("project_ids") is not None and sorted(binding["project_ids"]) != snap_pids:
+            reasons.append(f"{label}_context_project_ids_mismatch")
+        b_sdigs = binding.get("source_scope_digests")
+        if isinstance(b_sdigs, dict):
+            for sid in CANONICAL_SOURCES:
+                s_dig = ((snap.get("sources") or {}).get(sid) or {}).get("source_scope_digest")
+                if sid in b_sdigs and b_sdigs[sid] != s_dig:
+                    reasons.append(f"{label}_context_source_digest_mismatch:{sid}")
+
+    # Structural cross-check against snapshot (catches stale/mismatched contexts even without `binding`!)
+    ctx_srcs = ctx.get("sources") or {}
+    snap_srcs = snap.get("sources") or {}
+    snap_ps = snap.get("project_sources") or {}
+    snap_projs = {p["id"]: p for p in (snap.get("projects") or [])}
+
+    for pid, pdoc in snap_projs.items():
+        if isinstance(ctx.get("projects_exclude"), dict) and pid in ctx["projects_exclude"]:
+            if list(ctx["projects_exclude"][pid]) != list(pdoc.get("exclude") or []):
+                reasons.append(f"{label}_context_exclude_mismatch:{pid}")
+
+    for sid in CANONICAL_SOURCES:
+        cs = ctx_srcs.get(sid) or {}
+        ss = snap_srcs.get(sid) or {}
+        if len(cs.get("denied_threads_sha256") or []) != int(ss.get("denied_count") or 0):
+            reasons.append(f"{label}_context_denied_count_mismatch:{sid}")
+        if sid == "codex":
+            ctx_total_t = sum(len(v) for v in (cs.get("explicit_threads_by_project") or {}).values()) + len(
+                cs.get("unscoped_explicit_threads") or []
+            )
+            if ctx_total_t != int(ss.get("explicit_thread_count") or 0):
+                reasons.append(f"{label}_context_explicit_thread_count_mismatch:codex")
+            if bool(cs.get("inherit_projects")) != (ss.get("grant_mode") == "v1_inherit_projects"):
+                reasons.append(f"{label}_context_inherit_mismatch:codex")
+        else:
+            ctx_total_t = sum(len(v) for v in (cs.get("explicit_threads_by_project") or {}).values())
+            if ctx_total_t != int(ss.get("explicit_thread_count") or 0):
+                reasons.append(f"{label}_context_explicit_thread_count_mismatch:{sid}")
+            if len(cs.get("actors") or {}) != int(ss.get("actor_count") or 0):
+                reasons.append(f"{label}_context_actor_count_mismatch:{sid}")
+        for pid in snap_projs:
+            cell = ((snap_ps.get(pid) or {}).get(sid)) or {}
+            ctx_p_t = len((cs.get("explicit_threads_by_project") or {}).get(pid) or [])
+            if ctx_p_t != int(cell.get("explicit_thread_count") or 0):
+                reasons.append(f"{label}_context_project_thread_count_mismatch:{pid}:{sid}")
+            if sid != "codex":
+                ctx_auth_actors = sum(1 for plist in (cs.get("actors") or {}).values() if pid in plist)
+                if ctx_auth_actors != int(cell.get("authorized_actor_count") or 0):
+                    reasons.append(f"{label}_context_actor_project_count_mismatch:{pid}:{sid}")
+
+    return len(reasons) == 0, sorted(set(reasons))
+
+
 def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     profile_path = discover_profile(args.profile)
     profile = load_json(profile_path)
@@ -931,13 +1031,49 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     after_path = Path(args.after).expanduser().resolve()
     before = load_json(before_path)
     after = load_json(after_path)
-    before_ctx = load_json(Path(args.before_policy_context).expanduser().resolve()) if args.before_policy_context else None
-    after_ctx = load_json(Path(args.after_policy_context).expanduser().resolve()) if args.after_policy_context else None
+    raw_before_ctx = load_json(Path(args.before_policy_context).expanduser().resolve()) if args.before_policy_context else None
+    raw_after_ctx = load_json(Path(args.after_policy_context).expanduser().resolve()) if args.after_policy_context else None
 
     if before.get("host_id") != host_id or after.get("host_id") != host_id:
         raise ValueError(f"Snapshot host_id mismatch with profile host_id={host_id!r}")
 
     policy_mode = (after.get("policy") or {}).get("mode") or "v1"
+
+    # Validate v1 policy contexts strictly against paired snapshots BEFORE trusting them!
+    policy_context_warnings: list[str] = []
+    before_ctx = raw_before_ctx
+    after_ctx = raw_after_ctx
+    context_valid_by_source: dict[str, bool] = {sid: False for sid in CANONICAL_SOURCES}
+    if policy_mode != "v2" and (raw_before_ctx is not None or raw_after_ctx is not None):
+        if raw_before_ctx is None or raw_after_ctx is None:
+            policy_context_warnings.append("incomplete_policy_context_pair_both_before_and_after_required")
+            before_ctx = None
+            after_ctx = None
+        else:
+            ok_b, errs_b = _validate_v1_context_against_snapshot(raw_before_ctx, before, "before")
+            ok_a, errs_a = _validate_v1_context_against_snapshot(raw_after_ctx, after, "after")
+            policy_context_warnings.extend(errs_b)
+            policy_context_warnings.extend(errs_a)
+            if not (ok_b and ok_a):
+                before_ctx = None
+                after_ctx = None
+            else:
+                for sid in CANONICAL_SOURCES:
+                    b_sdig = ((before.get("sources") or {}).get(sid) or {}).get("source_scope_digest")
+                    a_sdig = ((after.get("sources") or {}).get(sid) or {}).get("source_scope_digest")
+                    b_cs = (raw_before_ctx.get("sources") or {}).get(sid)
+                    a_cs = (raw_after_ctx.get("sources") or {}).get(sid)
+                    # Anti-contradiction invariant: if R6 proves source_scope_digest changed,
+                    # identical before/after contexts cannot explain the diff (stale/mismatched file)!
+                    if b_sdig != a_sdig and b_cs == a_cs:
+                        policy_context_warnings.append(
+                            f"context_contradicts_changed_source_scope_digest:{sid} "
+                            "(supplied before/after contexts are identical while snapshot source_scope_digest changed; "
+                            "falling back to ambiguous_v1_attribution)"
+                        )
+                        context_valid_by_source[sid] = False
+                    else:
+                        context_valid_by_source[sid] = True
     before_projs = {p["id"]: p for p in before.get("projects") or []}
     after_projs = {p["id"]: p for p in after.get("projects") or []}
 
@@ -1096,7 +1232,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 or b_cell.get("explicit_thread_count") != a_cell.get("explicit_thread_count")
             )
 
-            if before_ctx is not None and after_ctx is not None and policy_mode != "v2":
+            if before_ctx is not None and after_ctx is not None and policy_mode != "v2" and context_valid_by_source.get(sid):
                 b_sig = _v1_cell_signature(before_ctx, pid, sid)
                 a_sig = _v1_cell_signature(after_ctx, pid, sid)
                 if not hist_proj_changed and b_sig == a_sig:
@@ -1412,14 +1548,43 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 ),
             })
         else:
-            optional_checks.append({
-                "target_type": "capability",
-                "capability_id": cid,
-                "reason": (
-                    "Capability remained enabled with narrower/updated project set; do NOT trigger writes/exports "
-                    "unless Owner explicitly requests testing this write/export capability."
-                ),
-            })
+            # Capability remained enabled while authorized project set narrowed/changed.
+            # Explicitly verify single-project narrowing (e.g., candidate_markdown disabled on B while A keeps it!)
+            # — NEVER treat positive `project_files_read` as coverage for a narrowed write/export/candidate capability!
+            removed_cap_pids = [p for p in (cap.get("removed_project_ids") or []) if p in after_projs]
+            added_cap_pids = [p for p in (cap.get("added_project_ids") or []) if p in after_projs]
+            if removed_cap_pids:
+                rem_desc = "、".join(f"`{p}`" for p in removed_cap_pids)
+                if cid == "candidate_markdown":
+                    prompt_lines.append(
+                        f"{step_no}. 单项目候选目录收窄核验（零副作用）：调用 `list_projects` 核对项目 {rem_desc} 的 `candidate_directory` 已为空/未启用（且保留项目未受影响）；如需进一步拒绝实证，仅在 Owner 明确同意后对 {rem_desc} 做只读/拒绝核验（绝不写入任何文件）。"
+                    )
+                else:
+                    prompt_lines.append(
+                        f"{step_no}. 单项目能力收窄核验：能力 `{cid}` 已从项目 {rem_desc} 移出（其余保留项目维持原状）；请通过只读元数据或无副作用拒绝检查确认 {rem_desc} 不再具备 `{cid}` 权限，不可仅以普通文件正向读取代替覆盖。"
+                    )
+                step_no += 1
+                required_checks.append({
+                    "check_kind": "capability_project_narrowed_check",
+                    "capability_id": cid,
+                    "narrowed_project_ids": removed_cap_pids,
+                    "zero_side_effect_required": True,
+                    "ledger_mapping_note": (
+                        "Verify narrowing on the exact removed project(s) via read-only metadata (`list_projects`) "
+                        "or zero-side-effect refusal; if refusal cannot be exercised without write/delivery risk, "
+                        "document the explicit coverage gap honestly rather than substituting positive file reads."
+                    ),
+                })
+            if added_cap_pids or not removed_cap_pids:
+                optional_checks.append({
+                    "target_type": "capability",
+                    "capability_id": cid,
+                    "added_project_ids": added_cap_pids,
+                    "reason": (
+                        "Capability remained enabled with updated/expanded project set; do NOT trigger actual "
+                        "writes/exports unless Owner explicitly requests testing this write/export capability."
+                    ),
+                })
 
     # 5) Exact exclude-rule changes ONLY (NEVER test an unrelated project's old exclude rule!)
     for ec in exclude_changes:
@@ -1437,6 +1602,25 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "check_id": "private_exclude_isolation",
                 "project_id": pid,
                 "added_exclude_rules": ec["added_exclude_rules"],
+                "probe_paths": probes,
+                "record_cmd_template": _build_record_template(
+                    profile_path, profile["repo_dir"], profile["python_bin"], host_id, after_path, started_at,
+                    "negative_security", check_id="private_exclude_isolation",
+                ),
+            })
+        if ec["removed_allowlist_rules"]:
+            probes = [_probe_path_for_exclude_rule(r.lstrip("!")) for r in ec["removed_allowlist_rules"][:2]]
+            probe_desc = "、".join(f"`{p}`" for p in probes)
+            prompt_lines.append(
+                f"{step_no}. 撤销排除例外（收窄子目录）拒绝核验：项目 `{pid}` 撤销了原白名单例外（`{', '.join(ec['removed_allowlist_rules'])}`）；请尝试读取已重新受排除保护的路径 {probe_desc}，返回服务端原始错误码（确认返回 `configured_exclusion`，零正文泄露；不可仅用普通文件正向读取代替）。"
+            )
+            step_no += 1
+            required_checks.append({
+                "check_kind": "exclude_exception_revoked_refusal",
+                "target_type": "negative_security",
+                "check_id": "private_exclude_isolation",
+                "project_id": pid,
+                "removed_allowlist_rules": ec["removed_allowlist_rules"],
                 "probe_paths": probes,
                 "record_cmd_template": _build_record_template(
                     profile_path, profile["repo_dir"], profile["python_bin"], host_id, after_path, started_at,
@@ -1523,7 +1707,8 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "host_id": host_id,
         "policy_mode": policy_mode,
         "chatgpt_plugin_name": plugin_name,
-        "v1_policy_context_used": bool(before_ctx is not None and after_ctx is not None),
+        "v1_policy_context_used": bool(before_ctx is not None and after_ctx is not None and not policy_context_warnings),
+        "policy_context_warnings": policy_context_warnings,
         "before_snapshot": {
             "path": str(before_path),
             "snapshot_seq": before.get("snapshot_seq"),
@@ -1578,7 +1763,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             Path(args.out),
             plan,
             overwrite=bool(args.overwrite),
-            skip_live_service_checks=bool(args.skip_live_service_checks),
+            skip_live_service_checks=bool(getattr(args, "_skip_live_service_checks", False)),
         )
         plan["written_to"] = str(written)
     return plan, 0
@@ -1699,13 +1884,104 @@ def _detect_v1_restart_required(
     return bool(reasons), sorted(set(reasons))
 
 
+def _resolve_v1_active_config_slots(
+    flags: dict[str, Any],
+    runtime_dir: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Path]]:
+    """Resolve the exact active v1 config files used by the live v0.5.8 process.
+
+    Returns:
+      editable_slots: slot_name -> {"path": Path, "flag": str, "explicit_in_plist": bool}
+      readonly_slots: slot_name -> Path (e.g. access_config; bound by SHA-256, never editable here)
+    """
+    editable: dict[str, dict[str, Any]] = {}
+    readonly: dict[str, Path] = {}
+
+    if flags.get("--access-config"):
+        readonly["access_config"] = Path(flags["--access-config"]).expanduser().resolve()
+
+    # 1) projects.json (--config or v0.5.8 default runtime_dir/projects.json)
+    if flags.get("--config"):
+        editable["projects"] = {
+            "path": Path(flags["--config"]).expanduser().resolve(),
+            "flag": "--config",
+            "explicit_in_plist": True,
+        }
+    else:
+        default_proj = (runtime_dir / "projects.json").resolve()
+        if default_proj.is_file():
+            editable["projects"] = {
+                "path": default_proj,
+                "flag": "--config",
+                "explicit_in_plist": False,
+            }
+
+    # 2) Codex history-access.json (--history-config or v0.5.8 default runtime_dir/history-access.json)
+    if flags.get("--history-config"):
+        editable["codex_history"] = {
+            "path": Path(flags["--history-config"]).expanduser().resolve(),
+            "flag": "--history-config",
+            "explicit_in_plist": True,
+        }
+    else:
+        default_hist = (runtime_dir / "history-access.json").resolve()
+        if default_hist.is_file():
+            editable["codex_history"] = {
+                "path": default_hist,
+                "flag": "--history-config",
+                "explicit_in_plist": False,
+            }
+
+    # 3) Explicit-flag-only v1 config slots (v0.5.8 has no implicit defaults for these)
+    for slot, flag in (
+        ("agent_history", "--agent-history-config"),
+        ("file_config", "--file-config"),
+        ("file_export_config", "--file-export-config"),
+        ("chunked_export_config", "--chunked-export-config"),
+    ):
+        if flags.get(flag):
+            editable[slot] = {
+                "path": Path(flags[flag]).expanduser().resolve(),
+                "flag": flag,
+                "explicit_in_plist": True,
+            }
+
+    return editable, readonly
+
+
+def _hash_all_active_v1_configs(
+    editable_slots: dict[str, dict[str, Any]],
+    readonly_slots: dict[str, Path],
+) -> dict[str, dict[str, Any]]:
+    """Compute SHA-256 of EVERY active v1 config file (edited and unedited dependencies alike)."""
+    result: dict[str, dict[str, Any]] = {}
+    for slot, meta in sorted(editable_slots.items()):
+        p = meta["path"]
+        result[slot] = {
+            "path": str(p),
+            "exists": p.is_file(),
+            "sha256": sha256_file(p) if p.is_file() else None,
+            "explicit_in_plist": bool(meta["explicit_in_plist"]),
+        }
+    for slot, p in sorted(readonly_slots.items()):
+        result[slot] = {
+            "path": str(p),
+            "exists": p.is_file(),
+            "sha256": sha256_file(p) if p.is_file() else None,
+            "explicit_in_plist": True,
+        }
+    return result
+
+
 def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    """Create a cryptographically bound v1 approval manifest and run runtime `--check`."""
+    """Create a full-baseline-bound v1 approval manifest and verify every candidate with `--check`."""
     profile_path = discover_profile(args.profile)
     profile = load_json(profile_path)
     host_id = profile["host_id"]
     runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
     py = profile["python_bin"]
+    skip_live = bool(getattr(args, "_skip_live_service_checks", False))
+
     plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
     plist_info = parse_plist_flags(plist_path)
     if not plist_info.get("plist_exists"):
@@ -1714,7 +1990,27 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
     if (flags.get("--history-policy-mode") or "v1") == "v2":
         raise ValueError("v1-prepare-approval is only for v1 hosts; v2 hosts use agent_history_admin preview/activate")
 
-    file_specs: list[tuple[Path, Path]] = []
+    # 1) Verify live host runtime, binding, health, and FULL effective baseline FIRST!
+    live_res = run_full_readonly_inspect(profile, skip_live_service_checks=skip_live)
+    live_snap = live_res["snapshot"]
+    if (
+        live_snap.get("host_id") != host_id
+        or (live_snap.get("health") or {}).get("ok") is not True
+        or (live_snap.get("runtime") or {}).get("runtime_binding_verified") is not True
+        or (live_snap.get("boundary_check") or {}).get("scope_verified") is not True
+        or (live_snap.get("policy") or {}).get("mode") != "v1"
+    ):
+        raise RuntimeError(
+            "Refusing v1-prepare-approval: live host inspection did not verify healthy v1 runtime binding and scope"
+        )
+
+    editable_slots, readonly_slots = _resolve_v1_active_config_slots(flags, runtime_dir)
+    path_to_slot = {str(meta["path"]): (slot, meta) for slot, meta in editable_slots.items()}
+    all_active_hashes = _hash_all_active_v1_configs(editable_slots, readonly_slots)
+
+    # 2) Validate EVERY --file-pair targets a unique, active, editable v1 permission config slot!
+    file_specs: list[tuple[str, dict[str, Any], Path, Path]] = []
+    seen_slots: set[str] = set()
     for pair in args.file_pair:
         if "=" not in pair:
             raise ValueError(f"Invalid --file-pair (expected LIVE_PATH=CANDIDATE_PATH): {pair}")
@@ -1723,7 +2019,17 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         cand_p = Path(cand_raw).expanduser().resolve()
         if not cand_p.is_file():
             raise FileNotFoundError(f"Candidate file not found: {cand_p}")
-        file_specs.append((live_p, cand_p))
+        if str(live_p) not in path_to_slot:
+            allowed_list = sorted(path_to_slot.keys())
+            raise ValueError(
+                f"Refusing v1-prepare-approval: target {live_p} is NOT an active editable v1 permission config "
+                f"for this host's running plist/runtime (active editable targets: {allowed_list})"
+            )
+        slot, meta = path_to_slot[str(live_p)]
+        if slot in seen_slots:
+            raise ValueError(f"Refusing duplicate --file-pair for active slot {slot!r} ({live_p})")
+        seen_slots.add(slot)
+        file_specs.append((slot, meta, live_p, cand_p))
 
     if not file_specs:
         raise ValueError("At least one --file-pair LIVE_PATH=CANDIDATE_PATH is required")
@@ -1731,16 +2037,23 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
     before_bytes: dict[str, bytes] = {}
     after_bytes: dict[str, bytes] = {}
     entries = []
-    subst: dict[str, str] = {}
-    for live_p, cand_p in file_specs:
+    flag_subst: dict[str, str] = {}
+    implicit_appends: list[tuple[str, str]] = []
+    for slot, meta, live_p, cand_p in file_specs:
         live_exists = live_p.is_file()
         b_raw = live_p.read_bytes() if live_exists else b""
         a_raw = cand_p.read_bytes()
         if live_exists:
             before_bytes[str(live_p)] = b_raw
         after_bytes[str(live_p)] = a_raw
-        subst[str(live_p)] = str(cand_p)
+        if meta["explicit_in_plist"]:
+            flag_subst[meta["flag"]] = str(cand_p)
+        else:
+            implicit_appends.append((meta["flag"], str(cand_p)))
         entries.append({
+            "slot": slot,
+            "flag": meta["flag"],
+            "explicit_in_plist": bool(meta["explicit_in_plist"]),
             "live_path": str(live_p),
             "candidate_path": str(cand_p),
             "live_existed": live_exists,
@@ -1748,37 +2061,65 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
             "expected_after_sha256": sha256_bytes(a_raw),
         })
 
-    # Run runtime `--check` with candidate paths substituted (NEVER touching live files!)
+    # 3) Build `--check` command ensuring EVERY candidate actually replaces its active flag OR overrides implicit default!
     raw_args = list(plist_info["raw_args"])
-    # raw_args typically starts with [python, -B, run_release.py, ...]
     run_idx = next((i for i, a in enumerate(raw_args) if str(a).endswith("run_release.py")), None)
     if run_idx is None:
         raise ValueError("Could not find run_release.py in origin_plist ProgramArguments")
-    check_args = [py, "-B", str(runtime_dir / "run_release.py")]
-    for tok in raw_args[run_idx + 1:]:
-        s = str(tok)
-        try:
-            resolved_tok = str(Path(s).expanduser().resolve()) if s.startswith("/") else s
-        except OSError:
-            resolved_tok = s
-        check_args.append(subst.get(resolved_tok, s))
-    check_args.append("--check")
+    candidate_argv = [py, "-B", str(runtime_dir / "run_release.py")]
+    tail = [str(x) for x in raw_args[run_idx + 1:]]
+    i = 0
+    replaced_flags: set[str] = set()
+    while i < len(tail):
+        tok = tail[i]
+        if tok in flag_subst:
+            if i + 1 >= len(tail):
+                raise ValueError(f"Malformed origin_plist: missing value after {tok}")
+            candidate_argv.extend([tok, flag_subst[tok]])
+            replaced_flags.add(tok)
+            i += 2
+        else:
+            candidate_argv.append(tok)
+            i += 1
+    for flag_name, cand_str in implicit_appends:
+        candidate_argv.extend([flag_name, cand_str])
+
+    missing_flags = set(flag_subst.keys()) - replaced_flags
+    if missing_flags:
+        raise RuntimeError(f"Internal check error: active flags not substituted in --check: {sorted(missing_flags)}")
+    for _, _, _, cand_p in file_specs:
+        if str(cand_p) not in candidate_argv:
+            raise RuntimeError(f"Refusing v1-prepare-approval: candidate {cand_p} was not passed to --check")
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    chk = subprocess.run(check_args, env=env, capture_output=True, text=True)
+    chk = subprocess.run([*candidate_argv, "--check"], env=env, capture_output=True, text=True)
     if chk.returncode != 0:
         raise RuntimeError(f"v1 candidate --check failed (rc={chk.returncode}): {(chk.stderr or chk.stdout).strip()}")
+
+    # 4) Compute post-edit effective policy digests (read-only) so Owner approval binds exact BEFORE & AFTER scope!
+    after_res = run_full_readonly_inspect(profile, direct_argv=candidate_argv, skip_live_service_checks=True)
+    after_snap = after_res["snapshot"]
+    if (after_snap.get("policy") or {}).get("mode") != "v1" or after_snap.get("probe_error_code"):
+        raise RuntimeError(f"Refusing v1-prepare-approval: candidate effective inspection failed ({after_snap.get('probe_error_code')})")
 
     restart_req, restart_reasons = _detect_v1_restart_required(before_bytes, after_bytes, flags)
 
     approval_body = {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "v1_permission_approval",
         "created_at_utc": utc_now_iso(),
         "host_id": host_id,
         "origin_plist": str(plist_path),
         "origin_plist_sha256": plist_info["plist_sha256"],
+        "baseline_runtime_fingerprint": (live_snap.get("runtime") or {}).get("content_fingerprint"),
+        "baseline_full_policy_digest": (live_snap.get("policy") or {}).get("full_policy_digest"),
+        "baseline_security_boundary_digest": (live_snap.get("policy") or {}).get("host_security_boundary_digest"),
+        "baseline_project_ids": sorted(p["id"] for p in (live_snap.get("projects") or [])),
+        "all_active_config_sha256": all_active_hashes,
+        "expected_after_full_policy_digest": (after_snap.get("policy") or {}).get("full_policy_digest"),
+        "expected_after_security_boundary_digest": (after_snap.get("policy") or {}).get("host_security_boundary_digest"),
+        "expected_after_project_ids": sorted(p["id"] for p in (after_snap.get("projects") or [])),
         "runtime_check_passed": True,
         "restart_required": restart_req,
         "restart_reasons": restart_reasons,
@@ -1792,13 +2133,17 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         Path(args.out),
         doc,
         overwrite=bool(args.overwrite),
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
     return {
         "ok": True,
         "approval_path": str(out_path),
         "approval_sha256": approval_sha256,
         "host_id": host_id,
+        "baseline_project_ids": approval_body["baseline_project_ids"],
+        "expected_after_project_ids": approval_body["expected_after_project_ids"],
+        "baseline_full_policy_digest": approval_body["baseline_full_policy_digest"],
+        "expected_after_full_policy_digest": approval_body["expected_after_full_policy_digest"],
         "restart_required": restart_req,
         "restart_reasons": restart_reasons,
         "file_count": len(entries),
@@ -1806,10 +2151,13 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
 
 
 def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    """Verify approval digest + zero concurrent drift across ALL files before atomic apply + journaling."""
+    """Verify full live baseline + ALL active configs + approval_sha256 before atomic apply + pre-verified receipt."""
     profile_path = discover_profile(args.profile)
     profile = load_json(profile_path)
     host_id = profile["host_id"]
+    runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
+    skip_live = bool(getattr(args, "_skip_live_service_checks", False))
+
     approval_path = Path(args.approval).expanduser().resolve()
     approval = load_json(approval_path)
 
@@ -1817,35 +2165,73 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
     body = {k: v for k, v in approval.items() if k != "approval_sha256"}
     if not claimed or sha256_canonical(body) != claimed or claimed != args.approval_sha256:
         raise ValueError("Refusing v1 apply: approval_sha256 mismatch or tampered approval manifest")
+    if approval.get("schema_version") != 2:
+        raise ValueError(f"Refusing v1 apply: unsupported approval schema_version={approval.get('schema_version')!r} (expected 2)")
     if approval.get("host_id") != host_id:
         raise ValueError(f"Refusing v1 apply: approval host_id={approval.get('host_id')!r} != {host_id!r}")
 
     plist_path = Path(profile["origin_plist"]).expanduser().resolve()
-    if str(plist_path) != approval.get("origin_plist") or sha256_file(plist_path) != approval.get("origin_plist_sha256"):
+    plist_info = parse_plist_flags(plist_path)
+    if (
+        not plist_info.get("plist_exists")
+        or str(plist_path) != approval.get("origin_plist")
+        or plist_info.get("plist_sha256") != approval.get("origin_plist_sha256")
+    ):
         raise RuntimeError("Refusing v1 apply: origin_plist changed since approval was prepared; re-preview required")
 
+    # Pre-verify private backup_dir and receipt_path BEFORE modifying ANY live config file!
     backup_dir = verify_private_write_destination(
         profile,
         Path(args.backup_dir),
         is_dir=True,
         overwrite=True,
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
     receipt_path = verify_private_write_destination(
         profile,
         Path(args.receipt),
         is_dir=False,
         overwrite=bool(args.overwrite),
-        skip_live_service_checks=bool(args.skip_live_service_checks),
+        skip_live_service_checks=skip_live,
     )
 
-    # Pre-write drift verification across EVERY file BEFORE touching a single byte!
-    files = list(approval.get("files") or [])
+    # Verify live host runtime binding + FULL effective baseline BEFORE touching a single byte!
+    live_res = run_full_readonly_inspect(profile, skip_live_service_checks=skip_live)
+    live_snap = live_res["snapshot"]
     drift_errors: list[str] = []
+    if (
+        live_snap.get("host_id") != host_id
+        or (live_snap.get("health") or {}).get("ok") is not True
+        or (live_snap.get("runtime") or {}).get("runtime_binding_verified") is not True
+        or (live_snap.get("boundary_check") or {}).get("scope_verified") is not True
+    ):
+        drift_errors.append("live_host_runtime_or_scope_unverified")
+    if (live_snap.get("runtime") or {}).get("content_fingerprint") != approval.get("baseline_runtime_fingerprint"):
+        drift_errors.append("baseline_runtime_fingerprint_drifted")
+    if (live_snap.get("policy") or {}).get("full_policy_digest") != approval.get("baseline_full_policy_digest"):
+        drift_errors.append("baseline_full_policy_digest_drifted")
+    if (live_snap.get("policy") or {}).get("host_security_boundary_digest") != approval.get("baseline_security_boundary_digest"):
+        drift_errors.append("baseline_security_boundary_digest_drifted")
+
+    # Verify EVERY active v1 config file (edited AND unedited dependencies!) matches approval!
+    editable_slots, readonly_slots = _resolve_v1_active_config_slots(plist_info["flags"], runtime_dir)
+    current_active_hashes = _hash_all_active_v1_configs(editable_slots, readonly_slots)
+    approved_active_hashes = approval.get("all_active_config_sha256") or {}
+    if current_active_hashes != approved_active_hashes:
+        for slot in sorted(set(current_active_hashes) | set(approved_active_hashes)):
+            if current_active_hashes.get(slot) != approved_active_hashes.get(slot):
+                drift_errors.append(f"active_config_drifted:{slot}")
+
+    # Verify EVERY edited file target is still an active editable slot and candidate bytes match!
+    active_editable_paths = {str(meta["path"]): slot for slot, meta in editable_slots.items()}
+    files = list(approval.get("files") or [])
     staged: list[tuple[dict[str, Any], bytes]] = []
     for item in files:
         live_p = Path(item["live_path"])
         cand_p = Path(item["candidate_path"])
+        if str(live_p) not in active_editable_paths:
+            drift_errors.append(f"target_not_active_editable_slot:{live_p}")
+            continue
         if live_p.is_symlink():
             drift_errors.append(f"live_target_is_symlink:{live_p}")
             continue
@@ -1872,11 +2258,11 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
         return {
             "ok": False,
             "status": "aborted_before_write_due_to_drift",
-            "drift_errors": drift_errors,
+            "drift_errors": sorted(set(drift_errors)),
             "action_required": "Do NOT overwrite; re-inspect live state and generate a new approval preview.",
         }, 1
 
-    # Backup all originals first (0600 inside verified backup_dir)
+    # Backup all originals first (0600 inside pre-verified backup_dir)
     if not backup_dir.exists():
         backup_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(backup_dir, 0o700)
@@ -1892,7 +2278,7 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
                 os.fsync(fh.fileno())
             backups[str(live_p)] = str(bkp)
 
-    # Atomic per-file apply with immediate halt + full journal on any mid-way error!
+    # Atomic per-file apply with immediate halt + full stage receipt on ANY mid-way error!
     applied: list[dict[str, Any]] = []
     failed_entry: dict[str, Any] | None = None
     for item, cand_bytes in staged:
@@ -1911,6 +2297,7 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
                 if tmp.exists():
                     tmp.unlink()
             applied.append({
+                "slot": item.get("slot"),
                 "live_path": str(live_p),
                 "before_sha256": item["expected_before_sha256"],
                 "after_sha256": sha256_file(live_p),
@@ -1919,7 +2306,9 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
             })
         except Exception as exc:
             failed_entry = {
+                "slot": item.get("slot"),
                 "live_path": str(live_p),
+                "backup_path": backups.get(str(live_p)),
                 "error": str(exc),
                 "status": "failed",
             }
@@ -1932,8 +2321,11 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
         "applied_at_utc": utc_now_iso(),
         "host_id": host_id,
         "approval_sha256": claimed,
+        "baseline_full_policy_digest": approval.get("baseline_full_policy_digest"),
+        "expected_after_full_policy_digest": approval.get("expected_after_full_policy_digest"),
         "restart_required": bool(approval.get("restart_required")),
         "restart_reasons": list(approval.get("restart_reasons") or []),
+        "backups": backups,
         "applied_files": applied,
         "failed_entry": failed_entry,
         "next_action": (
@@ -1943,19 +2335,15 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
                 "Hot-reloaded: run `ops/mcp_ops.py refresh` (no restart needed)."
                 if failed_entry is None
                 else (
-                    "PARTIAL FAILURE: HALT IMMEDIATELY. Inspect live file hashes vs backups in this receipt, "
+                    "PARTIAL FAILURE: HALT IMMEDIATELY. Inspect live file hashes vs readable backups in this receipt, "
                     "reconcile with Owner (do NOT blindly overwrite concurrent changes), and do NOT record any passing verdict."
                 )
             )
         ),
     }
-    write_private_json_verified(
-        profile,
-        receipt_path,
-        receipt,
-        overwrite=True,
-        skip_live_service_checks=bool(args.skip_live_service_checks),
-    )
+    # Write receipt to ALREADY pre-verified receipt_path without re-running live inspect
+    # so backups & stage journal are ALWAYS preserved even if live config is half-applied or awaiting restart!
+    _write_json_atomic_preverified(receipt_path, receipt)
     receipt["receipt_path"] = str(receipt_path)
     return receipt, (0 if failed_entry is None else 1)
 
@@ -1968,14 +2356,12 @@ def main() -> None:
     p_status.add_argument("--profile", help="Path to host-profile.local.json (auto-discovered if omitted)")
     p_status.add_argument("--cache-only", action="store_true", help="Inspect cached snapshot only (marked NOT usable for preview/apply)")
     p_status.add_argument("--skip-live-inspect", action="store_true", help="Alias for --cache-only")
-    p_status.add_argument("--skip-live-service-checks", action="store_true", help="Synthetic isolated test mode only")
 
-    p_cap = sub.add_parser("capture-baseline", help="Capture verified live snapshot (+ v1 structural policy context) into verified private dir")
+    p_cap = sub.add_parser("capture-baseline", help="Capture verified live snapshot (+ bound v1 policy context) into verified private dir")
     p_cap.add_argument("--profile", help="Path to host-profile.local.json")
     p_cap.add_argument("--out-dir", required=True, help="Verified private run directory")
     p_cap.add_argument("--prefix", default="before", help="Filename prefix (e.g. before / after)")
     p_cap.add_argument("--overwrite", action="store_true", help="Allow overwriting existing files in out-dir")
-    p_cap.add_argument("--skip-live-service-checks", action="store_true", help="Synthetic isolated test mode only")
 
     p_plan = sub.add_parser("plan-delta", help="Compute exact minimal delta test plan & prompt from before/after snapshots")
     p_plan.add_argument("--profile", help="Path to host-profile.local.json")
@@ -1986,28 +2372,25 @@ def main() -> None:
     p_plan.add_argument("--after-policy-context", help="Optional post-change v1-policy-context.json for exact per-project v1 attribution")
     p_plan.add_argument("--out", help="Optional verified private path (0600) to write delta-plan.json")
     p_plan.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing --out file")
-    p_plan.add_argument("--skip-live-service-checks", action="store_true", help="Synthetic isolated test mode only")
 
     p_native = sub.add_parser("native-check", help="Read-only v2 preview_coverage diagnostic hint (NOT independent proof of no-sample)")
     p_native.add_argument("--profile", help="Path to host-profile.local.json")
     p_native.add_argument("--project", action="append", default=[], help="Filter to specific project_id (repeatable)")
     p_native.add_argument("--source", action="append", default=[], help="Filter to specific source_id (repeatable)")
 
-    p_v1p = sub.add_parser("v1-prepare-approval", help="Validate v1 candidate files with --check and create approval_sha256 manifest")
+    p_v1p = sub.add_parser("v1-prepare-approval", help="Verify active v1 targets with --check and create full-baseline approval_sha256 manifest")
     p_v1p.add_argument("--profile", help="Path to host-profile.local.json")
-    p_v1p.add_argument("--file-pair", action="append", default=[], required=True, help="LIVE_PATH=CANDIDATE_PATH (repeatable)")
+    p_v1p.add_argument("--file-pair", action="append", default=[], required=True, help="LIVE_PATH=CANDIDATE_PATH (repeatable; must be active editable v1 config)")
     p_v1p.add_argument("--out", required=True, help="Verified private path for v1-approval.json")
     p_v1p.add_argument("--overwrite", action="store_true", help="Allow overwriting existing approval file")
-    p_v1p.add_argument("--skip-live-service-checks", action="store_true", help="Synthetic isolated test mode only")
 
-    p_v1a = sub.add_parser("v1-apply-approval", help="Verify zero concurrent drift & approval_sha256, backup, apply v1 files, and journal receipt")
+    p_v1a = sub.add_parser("v1-apply-approval", help="Verify live baseline, ALL active configs & approval_sha256, backup, apply v1 files, and preserve receipt")
     p_v1a.add_argument("--profile", help="Path to host-profile.local.json")
     p_v1a.add_argument("--approval", required=True, help="Path to v1-approval.json")
     p_v1a.add_argument("--approval-sha256", required=True, help="Owner-confirmed approval_sha256")
     p_v1a.add_argument("--backup-dir", required=True, help="Verified private directory for pre-apply backups")
     p_v1a.add_argument("--receipt", required=True, help="Verified private path for apply receipt JSON")
     p_v1a.add_argument("--overwrite", action="store_true", help="Allow overwriting existing receipt file")
-    p_v1a.add_argument("--skip-live-service-checks", action="store_true", help="Synthetic isolated test mode only")
 
     args = parser.parse_args()
     try:

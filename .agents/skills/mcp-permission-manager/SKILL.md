@@ -100,8 +100,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" plan-de
 ```
 
 Strict guardrails enforced by `plan-delta`:
-- **Exact direction**: Tests both newly authorized items (positive) AND revoked projects / revoked `(project, source)` cells / disabled sources / disabled capabilities / added exclude rules (negative refusal).
-- **Exact target**: Tests ONLY the project(s) and rule(s) that actually changed (never tests an unrelated project's old exclude rule; distinguishes R6 coarse `source_scope_digest` ripples from real per-project changes; flags `ambiguous_v1_attribution` if snapshot-only fields cannot localize same-count explicit-thread replacements).
+- **Exact direction**: Tests newly authorized items (positive) AND revoked projects / revoked `(project, source)` cells / disabled sources / disabled capabilities / single-project capability narrowing / added excludes / revoked `!allowlist` exceptions (negative/read-only refusal — never substituting positive file reads for a narrowing).
+- **Exact target & bound context**: Tests ONLY the project(s) and rule(s) that actually changed (never tests an unrelated project's old exclude rule; validates `v1-policy-context.json` bindings against snapshots and falls back to `ambiguous_v1_attribution` if stale/mismatched or unable to localize same-count replacements).
 - **Separated file vs history refusal**: Whole-project revocation verifies discovery absence, file refusal, AND history refusal separately — never letting file refusal alone stand in for history/denied-thread revocation.
 - **Zero fake samples & zero unapproved writes**: Max 1 representative real business session per changed `(project, source)`; newly enabled write/export capabilities default to read-only availability check unless Owner explicitly approves actual delivery.
 

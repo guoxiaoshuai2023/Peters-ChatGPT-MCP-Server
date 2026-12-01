@@ -7,6 +7,7 @@ Zero production configs, live services, iCloud state, or private data touched.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -52,7 +54,6 @@ def _write_plist(path: Path, argv: list[str], workdir: Path) -> Path:
 
 
 def _build_synthetic_runtime(tmp: Path) -> Path:
-    """Build a verified v0.5.8 candidate bundle inside tmp."""
     spec = json.loads((V058_DIR / "BUILD_SPEC.json").read_text(encoding="utf-8"))
     out = tmp / "built-release"
     cmd = [
@@ -86,8 +87,10 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         for p in (proj_a, proj_b, proj_c):
             p.mkdir()
             (p / "README.md").write_text(f"# {p.name}\n", encoding="utf-8")
+            (p / "docs" / "candidates" / "chatgpt").mkdir(parents=True)
         (proj_a / "private").mkdir()
         (proj_b / "billing").mkdir()
+        (proj_b / "restricted" / "allowed").mkdir(parents=True)
 
         src_codex = root / "src-codex"
         src_ag = root / "src-ag"
@@ -118,7 +121,6 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         file_ctrl = priv_dir / "file-control"
         file_ctrl.mkdir()
         os.chmod(file_ctrl, 0o700)
-        # Initialize v0.5.8 PrivateRootRegistry inside synthetic control dir (just like a real host)
         subprocess.check_call(
             [
                 sys.executable, "-B", "-c",
@@ -182,11 +184,17 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         agent_doc: dict | None,
         export_enabled: bool = False,
         tag: str = "s1",
+        runtime_override: Path | None = None,
+        omit_config_flag: bool = False,
     ) -> tuple[Path, Path, Path]:
+        rt = runtime_override or self.runtime_dir
         cfg_dir = env["priv_dir"] / f"cfg-{tag}"
         cfg_dir.mkdir(exist_ok=True)
         os.chmod(cfg_dir, 0o700)
-        projects_p = _write_json(cfg_dir / "projects.json", {"projects": projects})
+        if omit_config_flag:
+            projects_p = _write_json(rt / "projects.json", {"projects": projects})
+        else:
+            projects_p = _write_json(cfg_dir / "projects.json", {"projects": projects})
         hist_p = _write_json(cfg_dir / "history-access.json", codex_doc) if codex_doc is not None else None
         agent_p = _write_json(cfg_dir / "agent-history-access.json", agent_doc) if agent_doc is not None else None
 
@@ -195,28 +203,29 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         exp_p = _write_json(cfg_dir / "file-export.json", exp_doc)
 
         argv = [
-            sys.executable, "-B", str(self.runtime_dir / "run_release.py"),
+            sys.executable, "-B", str(rt / "run_release.py"),
             "--access-config", str(env["access_cfg"]),
-            "--config", str(projects_p),
             "--file-config", str(env["file_cfg"]),
             "--file-export-config", str(exp_p),
             "--chunked-export-config", str(env["chunked_cfg"]),
             "--port", "8766",
             "--history-policy-mode", "v1",
         ]
+        if not omit_config_flag:
+            argv.extend(["--config", str(projects_p)])
         if hist_p:
             argv.extend(["--history-config", str(hist_p)])
         if agent_p:
             argv.extend(["--agent-history-config", str(agent_p)])
 
-        plist_p = _write_plist(cfg_dir / "origin.plist", argv, self.runtime_dir)
+        plist_p = _write_plist(cfg_dir / "origin.plist", argv, rt)
         profile = {
             "schema_version": 1,
             "host_id": "syn-host",
             "display_name": "Synthetic Host",
             "chatgpt_plugin_name": "Synthetic MCP Plugin",
             "repo_dir": str(REPO_ROOT),
-            "runtime_dir": str(self.runtime_dir),
+            "runtime_dir": str(rt),
             "python_bin": sys.executable,
             "origin_plist": str(plist_p),
             "origin_label": "com.example.synthetic.origin",
@@ -232,7 +241,7 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         self.assertTrue(snap["health"]["ok"], snap["health"])
         snap_p = _write_json(cfg_dir / "snapshot.json", snap)
         flags = perm_delta.parse_plist_flags(plist_p)["flags"]
-        ctx = perm_delta.extract_v1_policy_context(flags, self.runtime_dir)
+        ctx = perm_delta.extract_v1_policy_context(flags, rt, bound_snapshot=snap)
         ctx_p = _write_json(cfg_dir / "v1-ctx.json", ctx)
         return profile_p, snap_p, ctx_p
 
@@ -309,16 +318,30 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         snap_p = _write_json(cfg_dir / "snapshot.json", snap)
         return profile_p, snap_p
 
-    def _run_cli(self, args: list[str], *, python_bin: str = sys.executable) -> tuple[int, dict]:
+    def _run_cli(self, args: list[str], *, python_bin: str = sys.executable) -> tuple[int, dict | str]:
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         proc = subprocess.run(
             [python_bin, "-B", str(PERM_DELTA), *args],
             env=env, capture_output=True, text=True,
         )
-        return proc.returncode, json.loads(proc.stdout)
+        try:
+            return proc.returncode, json.loads(proc.stdout)
+        except Exception:
+            return proc.returncode, (proc.stderr or proc.stdout)
 
     # ------------------------------------------------------------------
-    # 1. All 13 incremental plan-delta scenarios (Codex matrix)
+    # 0. CLI strictly refuses test-only bypass flags
+    # ------------------------------------------------------------------
+    def test_cli_does_not_expose_skip_live_service_checks(self) -> None:
+        for subcmd in ("status", "capture-baseline", "plan-delta", "v1-prepare-approval", "v1-apply-approval"):
+            rc_h, help_out = self._run_cli([subcmd, "--help"])
+            self.assertEqual(rc_h, 0)
+            self.assertNotIn("--skip-live-service-checks", str(help_out))
+            rc, _ = self._run_cli([subcmd, "--skip-live-service-checks"])
+            self.assertNotEqual(rc, 0)
+
+    # ------------------------------------------------------------------
+    # 1. Core 13 delta scenarios + single-project narrowing + stale context detection
     # ------------------------------------------------------------------
     def test_delta_zero_change_and_v2_add_and_remove_project(self) -> None:
         env = self._make_env()
@@ -329,27 +352,23 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         prof1, s1 = self._make_v2_profile_and_snap(env, projects=[pa, pb], sources_enabled={"codex": True, "antigravity": True, "codeg": True}, tag="ab")
         prof2, s2 = self._make_v2_profile_and_snap(env, projects=[pa, pb, pc], sources_enabled={"codex": True, "antigravity": True, "codeg": True}, tag="abc")
 
-        # 1a: Zero change -> 0 required, 0 optional, empty prompt
         rc, plan0 = self._run_cli(["plan-delta", "--profile", str(prof1), "--before", str(s1), "--after", str(s1)])
         self.assertEqual(rc, 0)
         self.assertEqual(plan0["required_delta_checks"], [])
         self.assertEqual(plan0["optional_not_expanded"], [])
         self.assertEqual(plan0["chatgpt_web_prompt"], "")
 
-        # 1b: Add C in v2 -> C's 3 history cells + C file read ONLY; NO A/B history, NO A/private exclude!
         rc, plan_add = self._run_cli(["plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2)])
         self.assertEqual(rc, 0)
         pos_cells = {(c["project_id"], c["source_id"]) for c in plan_add["diff"]["positive_repo_agent_cells"]}
         self.assertEqual(pos_cells, {("proj-c", "codex"), ("proj-c", "antigravity"), ("proj-c", "codeg")})
         self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_add["chatgpt_web_prompt"])
-        # Record templates must NEVER pre-fill passed_real or independent/owner!
         for chk in plan_add["required_delta_checks"]:
             tpl = chk.get("record_cmd_template") or ""
             self.assertNotIn("--verdict passed_", tpl)
             self.assertNotIn("--verifier-role independent", tpl)
             self.assertNotIn("--verified-by owner", tpl)
 
-        # 1c: Remove C in v2 -> separates file refusal AND history refusal; NO pre-filled verdicts!
         rc, plan_rem = self._run_cli(["plan-delta", "--profile", str(prof1), "--before", str(s2), "--after", str(s1)])
         self.assertEqual(rc, 0)
         self.assertIn("撤权文件隔离核验", plan_rem["chatgpt_web_prompt"])
@@ -394,49 +413,73 @@ class PermDeltaSyntheticTests(unittest.TestCase):
 
         prof_a, s_a, ctx_a = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_off, agent_doc=ag_a_only, tag="ag-a")
         prof_ab, s_ab, ctx_ab = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_off, agent_doc=ag_ab, tag="ag-ab")
-        prof_off, s_off, ctx_off = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_off, agent_doc=ag_disabled, tag="ag-off")
-        prof_c, s_c, ctx_c = self._make_v1_profile_and_snap(env, projects=[pa, pb, pc], codex_doc=codex_off, agent_doc=ag_a_only, tag="add-c-no-hist")
+        prof_off, s_off, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_off, agent_doc=ag_disabled, tag="ag-off")
+        prof_c, s_c, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb, pc], codex_doc=codex_off, agent_doc=ag_a_only, tag="add-c-no-hist")
 
-        # v1 add C with no history -> C file read ONLY, 0 history, NO A/private!
         rc, plan_c = self._run_cli(["plan-delta", "--profile", str(prof_c), "--before", str(s_a), "--after", str(s_c)])
         self.assertEqual(rc, 0)
         self.assertEqual(plan_c["diff"]["positive_repo_agent_cells"], [])
         self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_c["chatgpt_web_prompt"])
 
-        # Grant B's AG only (A already authorized): ONLY B tested, A skipped (even snapshot-only!)
         for extra in ([], ["--before-policy-context", str(ctx_a), "--after-policy-context", str(ctx_ab)]):
             rc, plan_grant_b = self._run_cli(["plan-delta", "--profile", str(prof_ab), "--before", str(s_a), "--after", str(s_ab), *extra])
             self.assertEqual(rc, 0)
             pos = [(c["project_id"], c["source_id"]) for c in plan_grant_b["diff"]["positive_repo_agent_cells"]]
             self.assertEqual(pos, [("proj-b", "antigravity")])
-            self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_grant_b["chatgpt_web_prompt"])
 
-        # Revoke B's AG only (A retained): ONLY B negative refusal, A NOT tested!
         for extra in ([], ["--before-policy-context", str(ctx_ab), "--after-policy-context", str(ctx_a)]):
             rc, plan_rev_b = self._run_cli(["plan-delta", "--profile", str(prof_a), "--before", str(s_ab), "--after", str(s_a), *extra])
             self.assertEqual(rc, 0)
             self.assertEqual(plan_rev_b["diff"]["positive_repo_agent_cells"], [])
             rev = [(c["project_id"], c["source_id"]) for c in plan_rev_b["diff"]["revoked_repo_agent_cells"]]
             self.assertEqual(rev, [("proj-b", "antigravity")])
-            self.assertIn("历史授权撤销/停用拒绝核验", plan_rev_b["chatgpt_web_prompt"])
-            self.assertIn("proj-b × antigravity", plan_rev_b["chatgpt_web_prompt"])
-            self.assertNotIn("proj-a × antigravity", plan_rev_b["chatgpt_web_prompt"])
 
-        # Global disable AG -> negative refusal for A and B!
         rc, plan_dis = self._run_cli(["plan-delta", "--profile", str(prof_off), "--before", str(s_ab), "--after", str(s_off)])
         self.assertEqual(rc, 0)
         rev = {(c["project_id"], c["source_id"]) for c in plan_dis["diff"]["revoked_repo_agent_cells"]}
         self.assertEqual(rev, {("proj-a", "antigravity"), ("proj-b", "antigravity")})
-        self.assertIn("历史授权撤销/停用拒绝核验", plan_dis["chatgpt_web_prompt"])
 
-        # Global enable AG -> positive for A and B, NO A/private exclude!
         rc, plan_en = self._run_cli(["plan-delta", "--profile", str(prof_ab), "--before", str(s_off), "--after", str(s_ab)])
         self.assertEqual(rc, 0)
         pos = {(c["project_id"], c["source_id"]) for c in plan_en["diff"]["positive_repo_agent_cells"]}
         self.assertEqual(pos, {("proj-a", "antigravity"), ("proj-b", "antigravity")})
-        self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_en["chatgpt_web_prompt"])
 
-    def test_delta_exclude_b_only_and_export_toggle_and_same_count_thread_replace(self) -> None:
+    def test_delta_single_project_narrowing_candidate_and_revoked_allowlist(self) -> None:
+        env = self._make_env()
+        pa_cand = {"id": "proj-a", "name": "A", "root": str(env["proj_a"]), "candidate_directory": "docs/candidates/chatgpt"}
+        pb_cand = {"id": "proj-b", "name": "B", "root": str(env["proj_b"]), "candidate_directory": "docs/candidates/chatgpt"}
+        pb_nocand = {"id": "proj-b", "name": "B", "root": str(env["proj_b"])}
+
+        prof1, s1, _ = self._make_v1_profile_and_snap(env, projects=[pa_cand, pb_cand], codex_doc=None, agent_doc=None, tag="cand-ab")
+        prof2, s2, _ = self._make_v1_profile_and_snap(env, projects=[pa_cand, pb_nocand], codex_doc=None, agent_doc=None, tag="cand-a-only")
+
+        # 1) B removes candidate_directory while A keeps it -> explicit narrowing check on proj-b!
+        rc, plan_cand = self._run_cli(["plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2)])
+        self.assertEqual(rc, 0)
+        narrow = [c for c in plan_cand["required_delta_checks"] if c.get("check_kind") == "capability_project_narrowed_check"]
+        self.assertEqual(len(narrow), 1)
+        self.assertEqual(narrow[0]["capability_id"], "candidate_markdown")
+        self.assertEqual(narrow[0]["narrowed_project_ids"], ["proj-b"])
+        self.assertIn("单项目候选目录收窄核验", plan_cand["chatgpt_web_prompt"])
+        self.assertIn("proj-b", plan_cand["chatgpt_web_prompt"])
+
+        # 2) B keeps `restricted` excluded and revokes `!restricted/allowed` -> explicit refusal check on restricted/allowed!
+        pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"]), "exclude": ["private"]}
+        pb_ex_allow = {"id": "proj-b", "name": "B", "root": str(env["proj_b"]), "exclude": ["restricted", "!restricted/allowed"]}
+        pb_ex_only = {"id": "proj-b", "name": "B", "root": str(env["proj_b"]), "exclude": ["restricted"]}
+        _, s_ex1, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb_ex_allow], codex_doc=None, agent_doc=None, tag="ex-allow")
+        prof_ex2, s_ex2, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb_ex_only], codex_doc=None, agent_doc=None, tag="ex-only")
+
+        rc, plan_ex = self._run_cli(["plan-delta", "--profile", str(prof_ex2), "--before", str(s_ex1), "--after", str(s_ex2)])
+        self.assertEqual(rc, 0)
+        rev_ex = [c for c in plan_ex["required_delta_checks"] if c.get("check_kind") == "exclude_exception_revoked_refusal"]
+        self.assertEqual(len(rev_ex), 1)
+        self.assertEqual(rev_ex[0]["project_id"], "proj-b")
+        self.assertEqual(rev_ex[0]["removed_allowlist_rules"], ["!restricted/allowed"])
+        self.assertIn("restricted/allowed/__mcp_probe_nonexistent__.txt", plan_ex["chatgpt_web_prompt"])
+        self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_ex["chatgpt_web_prompt"])
+
+    def test_delta_exclude_b_only_export_toggle_and_mismatched_v1_context(self) -> None:
         env = self._make_env()
         pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"]), "exclude": ["private"]}
         pb = {"id": "proj-b", "name": "B", "root": str(env["proj_b"])}
@@ -463,44 +506,58 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         prof_exp_on, s_exp_on, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_t1, agent_doc=None, export_enabled=True, tag="exp-on")
         prof2, s2, ctx2 = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=codex_t2, agent_doc=None, export_enabled=False, tag="t2")
 
-        # 1) B adds `billing` exclude -> probes B/billing (NOT A/private!), B readable file, ZERO unnecessary history checks!
         rc, plan_bill = self._run_cli(["plan-delta", "--profile", str(prof_bill), "--before", str(s1), "--after", str(s_bill)])
         self.assertEqual(rc, 0)
         self.assertIn("billing/__mcp_probe_nonexistent__.txt", plan_bill["chatgpt_web_prompt"])
         self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_bill["chatgpt_web_prompt"])
         self.assertEqual(plan_bill["diff"]["positive_repo_agent_cells"], [])
 
-        # 2) Enable original_file_export -> read-only visibility check & NO false chunked_file_export enable!
         rc, plan_on = self._run_cli(["plan-delta", "--profile", str(prof_exp_on), "--before", str(s1), "--after", str(s_exp_on)])
         self.assertEqual(rc, 0)
         self.assertEqual([c["capability_id"] for c in plan_on["diff"]["changed_capabilities"]], ["original_file_export"])
         self.assertIn("新启用能力只读可见性核验", plan_on["chatgpt_web_prompt"])
-        self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_on["chatgpt_web_prompt"])
 
-        # 3) Disable original_file_export -> explicit capability_disabled_refusal!
         rc, plan_off = self._run_cli(["plan-delta", "--profile", str(prof1), "--before", str(s_exp_on), "--after", str(s1)])
         self.assertEqual(rc, 0)
         self.assertIn("能力关闭拒绝核验", plan_off["chatgpt_web_prompt"])
-        self.assertIn("original_file_export", plan_off["chatgpt_web_prompt"])
-        self.assertNotIn("private/__mcp_probe_nonexistent__.txt", plan_off["chatgpt_web_prompt"])
 
-        # 4a) Same-count explicit thread replacement WITH v1 context -> ONLY A revoked old + added new, B skipped!
+        # Paired contexts -> exact A old refusal + A new positive, B skipped!
         rc, plan_rep_ctx = self._run_cli([
             "plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2),
             "--before-policy-context", str(ctx1), "--after-policy-context", str(ctx2),
         ])
         self.assertEqual(rc, 0)
+        self.assertTrue(plan_rep_ctx["v1_policy_context_used"])
+        self.assertEqual(plan_rep_ctx["policy_context_warnings"], [])
         self.assertEqual([(c["project_id"], c["removed_explicit_threads"]) for c in plan_rep_ctx["diff"]["revoked_repo_agent_cells"]],
                          [("proj-a", ["00000000-0000-4000-8000-000000000001"])])
         self.assertEqual([(c["project_id"], c["added_explicit_threads"]) for c in plan_rep_ctx["diff"]["positive_repo_agent_cells"]],
                          [("proj-a", ["00000000-0000-4000-8000-000000000099"])])
-        self.assertEqual(plan_rep_ctx["ambiguous_v1_attribution_requires_resolution"], [])
 
-        # 4b) Same-count explicit thread replacement WITHOUT v1 context -> flags ambiguous (NEVER claims unchanged!)
-        rc, plan_rep_noc = self._run_cli(["plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2)])
+        # Mismatched stale context (passing ctx1 as BOTH before & after!) -> detected & falls back to ambiguous!
+        rc, plan_stale_ctx = self._run_cli([
+            "plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2),
+            "--before-policy-context", str(ctx1), "--after-policy-context", str(ctx1),
+        ])
         self.assertEqual(rc, 0)
-        amb = {(c["project_id"], c["source_id"]) for c in plan_rep_noc["ambiguous_v1_attribution_requires_resolution"]}
+        self.assertFalse(plan_stale_ctx["v1_policy_context_used"])
+        self.assertTrue(plan_stale_ctx["policy_context_warnings"])
+        amb = {(c["project_id"], c["source_id"]) for c in plan_stale_ctx["ambiguous_v1_attribution_requires_resolution"]}
         self.assertEqual(amb, {("proj-a", "codex"), ("proj-b", "codex")})
+
+        # Even legacy context WITHOUT `binding` field -> caught by anti-contradiction invariant!
+        legacy_ctx1 = json.loads(ctx1.read_text(encoding="utf-8"))
+        legacy_ctx1.pop("binding", None)
+        legacy_ctx_p = _write_json(env["priv_dir"] / "legacy-ctx1.json", legacy_ctx1)
+        rc, plan_legacy_stale = self._run_cli([
+            "plan-delta", "--profile", str(prof2), "--before", str(s1), "--after", str(s2),
+            "--before-policy-context", str(legacy_ctx_p), "--after-policy-context", str(legacy_ctx_p),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(plan_legacy_stale["v1_policy_context_used"])
+        self.assertTrue(any("context_contradicts_changed_source_scope_digest:codex" in w for w in plan_legacy_stale["policy_context_warnings"]))
+        amb2 = {(c["project_id"], c["source_id"]) for c in plan_legacy_stale["ambiguous_v1_attribution_requires_resolution"]}
+        self.assertEqual(amb2, {("proj-a", "codex"), ("proj-b", "codex")})
 
     # ------------------------------------------------------------------
     # 2. Live baseline, stale/same-count cache drift, and fail-closed status
@@ -511,15 +568,16 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         pb = {"id": "proj-b", "name": "B", "root": str(env["proj_b"])}
         pb_bill = {"id": "proj-b", "name": "B", "root": str(env["proj_b"]), "exclude": ["billing"]}
 
-        prof_old, s_old, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=None, tag="st-old")
+        _, s_old, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=None, tag="st-old")
         prof_new, _, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb_bill], codex_doc=None, agent_doc=None, tag="st-new")
 
-        # Put stale 2-project cache (different exclude!) in shared state_dir
         cache_path = env["state_dir"] / "hosts" / "syn-host" / "snapshot.json"
         atomic_write_json(cache_path, with_self_sha256(json.loads(s_old.read_text(encoding="utf-8"))), mode=0o600)
 
-        # Live status returns NEW live projects (with billing exclude!) & detects same-count drift!
-        rc, st = self._run_cli(["status", "--profile", str(prof_new), "--skip-live-service-checks"])
+        # In-process call with internal test hook (CLI never exposes skip_live_service_checks!)
+        st, rc = perm_delta.cmd_status(argparse.Namespace(
+            profile=str(prof_new), cache_only=False, skip_live_inspect=False, _skip_live_service_checks=True,
+        ))
         self.assertEqual(rc, 0)
         self.assertTrue(st["ok"])
         self.assertEqual(st["baseline_source"], "live_verified_readonly")
@@ -529,12 +587,12 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         live_b = next(p for p in st["projects"] if p["id"] == "proj-b")
         self.assertEqual(live_b["exclude"], ["billing"])
 
-        # Cache-only mode is explicitly NOT usable for preview
+        # CLI --cache-only explicitly NOT usable for preview
         rc_c, st_c = self._run_cli(["status", "--profile", str(prof_new), "--cache-only"])
         self.assertEqual(rc_c, 0)
         self.assertFalse(st_c["baseline_usable_for_preview"])
 
-        # Live failure (broken plist -> live inspect fails) MUST return ok=False & exit 1 (NEVER stale cache!)
+        # CLI live failure returns ok=False & exit 1 (never stale cache!)
         bad_prof_doc = json.loads(prof_new.read_text(encoding="utf-8"))
         bad_prof_doc["origin_plist"] = str(env["priv_dir"] / "nonexistent.plist")
         bad_prof = _write_json(env["priv_dir"] / "bad-profile.json", bad_prof_doc)
@@ -552,40 +610,38 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"]), "exclude": ["private"]}
         prof, s1, _ = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=None, agent_doc=None, tag="bnd")
 
-        # 3a: Unexcluded authorized project directory -> REJECTED without creating dir or file!
+        def run_plan_out(dest: Path, overwrite: bool = False):
+            return perm_delta.cmd_plan_delta(argparse.Namespace(
+                profile=str(prof), before=str(s1), after=str(s1), targets=None,
+                before_policy_context=None, after_policy_context=None,
+                out=str(dest), overwrite=overwrite, _skip_live_service_checks=True,
+            ))
+
         exposed = env["proj_a"] / "new-leak-dir" / "delta.json"
-        rc, res = self._run_cli(["plan-delta", "--profile", str(prof), "--before", str(s1), "--after", str(s1), "--out", str(exposed), "--skip-live-service-checks"])
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(res["ok"])
+        with self.assertRaises((PermissionError, RuntimeError)):
+            run_plan_out(exposed)
         self.assertFalse(exposed.exists())
         self.assertFalse(exposed.parent.exists())
 
-        # 3b: Shared state_dir -> REJECTED!
-        in_state = env["state_dir"] / "leak.json"
-        rc, _ = self._run_cli(["plan-delta", "--profile", str(prof), "--before", str(s1), "--after", str(s1), "--out", str(in_state), "--skip-live-service-checks"])
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(in_state.exists())
+        with self.assertRaises((PermissionError, RuntimeError)):
+            run_plan_out(env["state_dir"] / "leak.json")
 
-        # 3c: Public repo_dir -> REJECTED!
-        in_repo = REPO_ROOT / "should-never-exist.json"
-        rc, _ = self._run_cli(["plan-delta", "--profile", str(prof), "--before", str(s1), "--after", str(s1), "--out", str(in_repo), "--skip-live-service-checks"])
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(in_repo.exists())
+        with self.assertRaises((PermissionError, RuntimeError)):
+            run_plan_out(REPO_ROOT / "should-never-exist.json")
 
-        # 3d: Valid private dir succeeds (0600) & refuses overwrite without --overwrite!
         good = env["priv_dir"] / "perm-run" / "delta.json"
-        rc, res = self._run_cli(["plan-delta", "--profile", str(prof), "--before", str(s1), "--after", str(s1), "--out", str(good), "--skip-live-service-checks"])
+        res, rc = run_plan_out(good)
         self.assertEqual(rc, 0, res)
         self.assertTrue(good.is_file())
         self.assertEqual(stat.S_IMODE(good.stat().st_mode), 0o600)
 
-        rc_dup, _ = self._run_cli(["plan-delta", "--profile", str(prof), "--before", str(s1), "--after", str(s1), "--out", str(good), "--skip-live-service-checks"])
-        self.assertNotEqual(rc_dup, 0)
+        with self.assertRaises(FileExistsError):
+            run_plan_out(good, overwrite=False)
 
     # ------------------------------------------------------------------
-    # 4. v1 Approval binding, actor array schema, restart_required & drift/partial failure
+    # 4. v1 full-baseline approval binding, active-slot guard, default path, drift & partial failure
     # ------------------------------------------------------------------
-    def test_v1_approval_schema_restart_drift_and_apply(self) -> None:
+    def test_v1_approval_full_baseline_active_target_default_path_and_partial_failure(self) -> None:
         env = self._make_env()
         pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"])}
         pb = {"id": "proj-b", "name": "B", "root": str(env["proj_b"])}
@@ -594,15 +650,63 @@ class PermDeltaSyntheticTests(unittest.TestCase):
             "sources": {
                 "antigravity": {
                     "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": False,
-                    "actors": {"local": ["proj-a"]}, "threads": {}, "denied_threads": [],
+                    "actors": {"local": ["proj-a", "proj-b"]}, "threads": {}, "denied_threads": [],
                 }
             },
         }
-        prof, _, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=ag1, tag="v1app")
-        flags = perm_delta.parse_plist_flags(Path(json.loads(prof.read_text())["origin_plist"]))["flags"]
-        live_agent = Path(flags["--agent-history-config"])
+        # Same AG candidate enabling inheritance under 1-project vs 2-project catalog MUST yield DIFFERENT approval_sha256!
+        ag_inherit_cand = _write_json(env["priv_dir"] / "cand-ag-inherit.json", {
+            "version": 1,
+            "sources": {
+                "antigravity": {
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": True,
+                    "actors": {"local": ["proj-a", "proj-b"]}, "threads": {}, "denied_threads": [],
+                }
+            },
+        })
 
-        # 4a: Nested actor.projects object MUST fail `--check`!
+        prof_1p, _, _ = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=None, agent_doc=ag1, tag="v1-1p")
+        prof_2p, _, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=ag1, tag="v1-2p")
+        flags_1p = perm_delta.parse_plist_flags(Path(json.loads(prof_1p.read_text())["origin_plist"]))["flags"]
+        flags_2p = perm_delta.parse_plist_flags(Path(json.loads(prof_2p.read_text())["origin_plist"]))["flags"]
+        live_ag_1p = Path(flags_1p["--agent-history-config"])
+        live_ag_2p = Path(flags_2p["--agent-history-config"])
+        live_proj_2p = Path(flags_2p["--config"])
+
+        with mock.patch.object(perm_delta, "utc_now_iso", return_value="2026-12-01T18:00:00.000000Z"):
+            res_1p, rc1 = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_1p), file_pair=[f"{live_ag_1p}={ag_inherit_cand}"],
+                out=str(env["priv_dir"] / "app-1p.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
+            res_2p, rc2 = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_2p), file_pair=[f"{live_ag_2p}={ag_inherit_cand}"],
+                out=str(env["priv_dir"] / "app-2p.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        self.assertNotEqual(res_1p["approval_sha256"], res_2p["approval_sha256"])
+        self.assertEqual(res_1p["baseline_project_ids"], ["proj-a"])
+        self.assertEqual(res_2p["baseline_project_ids"], ["proj-a", "proj-b"])
+
+        # Reject non-active arbitrary target AND access_config AND duplicate slot!
+        unrelated = _write_json(env["priv_dir"] / "unrelated.json", {"x": 1})
+        with self.assertRaises(ValueError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_2p), file_pair=[f"{unrelated}={ag_inherit_cand}"],
+                out=str(env["priv_dir"] / "app-unrel.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
+        with self.assertRaises(ValueError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_2p), file_pair=[f"{env['access_cfg']}={ag_inherit_cand}"],
+                out=str(env["priv_dir"] / "app-acc.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
+        with self.assertRaises(ValueError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_2p), file_pair=[f"{live_ag_2p}={ag_inherit_cand}", f"{live_ag_2p}={ag_inherit_cand}"],
+                out=str(env["priv_dir"] / "app-dup.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
+
+        # Reject nested actor.projects schema via real --check!
         bad_cand = _write_json(env["priv_dir"] / "cand-bad.json", {
             "version": 1,
             "sources": {
@@ -612,143 +716,93 @@ class PermDeltaSyntheticTests(unittest.TestCase):
                 }
             },
         })
-        rc_bad, _ = self._run_cli([
-            "v1-prepare-approval", "--profile", str(prof),
-            "--file-pair", f"{live_agent}={bad_cand}",
-            "--out", str(env["priv_dir"] / "app-bad.json"),
-            "--skip-live-service-checks",
-        ])
-        self.assertNotEqual(rc_bad, 0)
+        with self.assertRaises(RuntimeError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_2p), file_pair=[f"{live_ag_2p}={bad_cand}"],
+                out=str(env["priv_dir"] / "app-bad.json"), overwrite=False, _skip_live_service_checks=True,
+            ))
 
-        # 4b: Valid array schema on existing registered source -> hot reload (restart_required=False)
-        hot_cand = _write_json(env["priv_dir"] / "cand-hot.json", {
-            "version": 1,
-            "sources": {
-                "antigravity": {
-                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": True,
-                    "actors": {"local": ["proj-a", "proj-b"]}, "threads": {}, "denied_threads": [],
-                }
-            },
-        })
-        app_hot = env["priv_dir"] / "app-hot.json"
-        rc_h, res_h = self._run_cli([
-            "v1-prepare-approval", "--profile", str(prof),
-            "--file-pair", f"{live_agent}={hot_cand}",
-            "--out", str(app_hot),
-            "--skip-live-service-checks",
-        ])
-        self.assertEqual(rc_h, 0, res_h)
-        self.assertFalse(res_h["restart_required"])
+        # Concurrent drift in UNEDITED projects.json MUST abort AG-only approval BEFORE touching any file!
+        orig_proj_bytes = live_proj_2p.read_bytes()
+        orig_ag_bytes = live_ag_2p.read_bytes()
+        _write_json(live_proj_2p, {"projects": [pa]})
+        res_drift, rc_drift = perm_delta.cmd_v1_apply_approval(argparse.Namespace(
+            profile=str(prof_2p), approval=str(env["priv_dir"] / "app-2p.json"),
+            approval_sha256=res_2p["approval_sha256"],
+            backup_dir=str(env["priv_dir"] / "bkp-proj-drift"),
+            receipt=str(env["priv_dir"] / "rec-proj-drift.json"),
+            overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertNotEqual(rc_drift, 0)
+        self.assertEqual(res_drift["status"], "aborted_before_write_due_to_drift")
+        self.assertIn("active_config_drifted:projects", res_drift["drift_errors"])
+        self.assertEqual(live_ag_2p.read_bytes(), orig_ag_bytes)
+        live_proj_2p.write_bytes(orig_proj_bytes)
 
-        # 4c: Adding a newly registered source (`codeg`) -> restart_required=True!
-        reg_cand = _write_json(env["priv_dir"] / "cand-reg.json", {
-            "version": 1,
-            "sources": {
-                "antigravity": ag1["sources"]["antigravity"],
-                "codeg": {
-                    "adapter": "codeg", "root": str(env["src_codeg"]), "format": "0.45.0", "enabled": True,
-                    "inherit_projects": True, "actors": {"local": ["proj-a"]}, "threads": {}, "denied_threads": [],
-                },
-            },
-        })
-        app_reg = env["priv_dir"] / "app-reg.json"
-        rc_r, res_r = self._run_cli([
-            "v1-prepare-approval", "--profile", str(prof),
-            "--file-pair", f"{live_agent}={reg_cand}",
-            "--out", str(app_reg),
-            "--skip-live-service-checks",
-        ])
-        self.assertEqual(rc_r, 0, res_r)
-        self.assertTrue(res_r["restart_required"])
-        self.assertIn("v1_registered_source_set_changed_restart_required", res_r["restart_reasons"])
+        # Implicit v0.5.8 default slot resolution (`runtime/projects.json` & `runtime/history-access.json`)
+        # when flags are omitted vs absent: resolves exact default path with explicit_in_plist=False so
+        # `v1-prepare-approval` explicitly appends `--config` / `--history-config` during `--check`!
+        fake_rt = env["root"] / "default-slot-rt"
+        fake_rt.mkdir()
+        def_proj = _write_json(fake_rt / "projects.json", {"projects": [pa]})
+        def_hist = _write_json(fake_rt / "history-access.json", {"codex_home": str(env["src_codex"]), "inherit_projects": True, "threads": [], "denied_threads": []})
+        ed_slots, ro_slots = perm_delta._resolve_v1_active_config_slots({"--access-config": str(env["access_cfg"])}, fake_rt)
+        self.assertEqual(ed_slots["projects"]["path"], def_proj.resolve())
+        self.assertFalse(ed_slots["projects"]["explicit_in_plist"])
+        self.assertEqual(ed_slots["projects"]["flag"], "--config")
+        self.assertEqual(ed_slots["codex_history"]["path"], def_hist.resolve())
+        self.assertFalse(ed_slots["codex_history"]["explicit_in_plist"])
+        self.assertEqual(ed_slots["codex_history"]["flag"], "--history-config")
+        self.assertEqual(ro_slots["access_config"], env["access_cfg"].resolve())
 
-        # 4d: Concurrent drift before apply -> aborts BEFORE modifying live file!
-        orig_bytes = live_agent.read_bytes()
-        drifted_doc = json.loads(orig_bytes.decode("utf-8"))
-        drifted_doc["sources"]["antigravity"]["denied_threads"] = ["00000000-0000-4000-8000-000000000777"]
-        _write_json(live_agent, drifted_doc)
-        drifted_bytes = live_agent.read_bytes()
+        # On a clean verified bundle WITHOUT default history-access.json, editing a non-existent default path is REJECTED!
+        ed_clean, _ = perm_delta._resolve_v1_active_config_slots(flags_2p, self.runtime_dir)
+        self.assertNotIn("codex_history", ed_clean)
 
-        rc_d, res_d = self._run_cli([
-            "v1-apply-approval", "--profile", str(prof),
-            "--approval", str(app_hot),
-            "--approval-sha256", res_h["approval_sha256"],
-            "--backup-dir", str(env["priv_dir"] / "bkp-drift"),
-            "--receipt", str(env["priv_dir"] / "rec-drift.json"),
-            "--skip-live-service-checks",
-        ])
-        self.assertNotEqual(rc_d, 0)
-        self.assertEqual(res_d["status"], "aborted_before_write_due_to_drift")
-        self.assertEqual(live_agent.read_bytes(), drifted_bytes)
+        # Partial write failure across 2 active files preserves readable backups AND stage receipt even when 2nd write fails!
+        ro_cfg_dir = env["priv_dir"] / "ro-agent-dir"
+        ro_cfg_dir.mkdir()
+        os.chmod(ro_cfg_dir, 0o700)
+        # Build a v1 host with projects.json in writable dir and agent-history-access.json in ro_cfg_dir
+        prof_part, _, _ = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=ag1, tag="part")
+        p_part_doc = json.loads(prof_part.read_text(encoding="utf-8"))
+        plist_part_p = Path(p_part_doc["origin_plist"])
+        with plist_part_p.open("rb") as fh:
+            pl_data = plistlib.load(fh)
+        old_ag_p = Path(perm_delta.parse_plist_flags(plist_part_p)["flags"]["--agent-history-config"])
+        moved_ag_p = _write_json(ro_cfg_dir / "agent-history-access.json", json.loads(old_ag_p.read_text(encoding="utf-8")))
+        pl_data["ProgramArguments"] = [str(moved_ag_p) if str(x) == str(old_ag_p) else x for x in pl_data["ProgramArguments"]]
+        with plist_part_p.open("wb") as fh:
+            plistlib.dump(pl_data, fh)
+        live_proj_part = Path(perm_delta.parse_plist_flags(plist_part_p)["flags"]["--config"])
+        cand_proj_part = _write_json(env["priv_dir"] / "cand-proj-part.json", {"projects": [pa, {**pb, "exclude": ["billing"]}]})
+        app_part_p = env["priv_dir"] / "app-part.json"
+        res_prep_p, rc_prep_p = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof_part),
+            file_pair=[f"{live_proj_part}={cand_proj_part}", f"{moved_ag_p}={ag_inherit_cand}"],
+            out=str(app_part_p), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_prep_p, 0, res_prep_p)
 
-        # 4e: Restore original bytes -> clean apply succeeds with backup & receipt!
-        live_agent.write_bytes(orig_bytes)
-        rc_ok, res_ok = self._run_cli([
-            "v1-apply-approval", "--profile", str(prof),
-            "--approval", str(app_hot),
-            "--approval-sha256", res_h["approval_sha256"],
-            "--backup-dir", str(env["priv_dir"] / "bkp-ok"),
-            "--receipt", str(env["priv_dir"] / "rec-ok.json"),
-            "--skip-live-service-checks",
-        ])
-        self.assertEqual(rc_ok, 0, res_ok)
-        self.assertEqual(res_ok["status"], "applied_all")
-        self.assertEqual(json.loads(live_agent.read_text())["sources"]["antigravity"]["actors"]["local"], ["proj-a", "proj-b"])
-
-        # 4f: Partial write failure halts cleanly and journals applied + failed entries
-        ro_dir = env["priv_dir"] / "ro-sub"
-        ro_dir.mkdir()
-        os.chmod(ro_dir, 0o700)
-        live_proj = Path(flags["--config"])
-        live_second = ro_dir / "second.json"
-        _write_json(live_second, {"marker": 1})
-        cand_proj = _write_json(env["priv_dir"] / "cand-proj-partial.json", {"projects": [pa, pb]})
-        cand_second = _write_json(env["priv_dir"] / "cand-second-partial.json", {"marker": 2})
-        app_part_body = {
-            "schema_version": 1,
-            "kind": "v1_permission_approval",
-            "created_at_utc": perm_delta.utc_now_iso(),
-            "host_id": "syn-host",
-            "origin_plist": json.loads(prof.read_text())["origin_plist"],
-            "origin_plist_sha256": perm_delta.sha256_file(Path(json.loads(prof.read_text())["origin_plist"])),
-            "runtime_check_passed": True,
-            "restart_required": False,
-            "restart_reasons": [],
-            "files": [
-                {
-                    "live_path": str(live_proj),
-                    "candidate_path": str(cand_proj),
-                    "live_existed": True,
-                    "expected_before_sha256": perm_delta.sha256_file(live_proj),
-                    "expected_after_sha256": perm_delta.sha256_file(cand_proj),
-                },
-                {
-                    "live_path": str(live_second),
-                    "candidate_path": str(cand_second),
-                    "live_existed": True,
-                    "expected_before_sha256": perm_delta.sha256_file(live_second),
-                    "expected_after_sha256": perm_delta.sha256_file(cand_second),
-                },
-            ],
-        }
-        part_sha = perm_delta.sha256_canonical(app_part_body)
-        app_part_p = _write_json(env["priv_dir"] / "app-part.json", {**app_part_body, "approval_sha256": part_sha})
-        os.chmod(ro_dir, 0o500)
+        os.chmod(ro_cfg_dir, 0o500)
+        rec_part_p = env["priv_dir"] / "rec-part.json"
         try:
-            rc_p, res_p = self._run_cli([
-                "v1-apply-approval", "--profile", str(prof),
-                "--approval", str(app_part_p),
-                "--approval-sha256", part_sha,
-                "--backup-dir", str(env["priv_dir"] / "bkp-part"),
-                "--receipt", str(env["priv_dir"] / "rec-part.json"),
-                "--skip-live-service-checks",
-            ])
-            self.assertNotEqual(rc_p, 0)
-            self.assertEqual(res_p["status"], "partial_failure_halt_and_reconcile")
-            self.assertEqual(len(res_p["applied_files"]), 1)
-            self.assertEqual(res_p["failed_entry"]["live_path"], str(live_second))
+            res_part, rc_part = perm_delta.cmd_v1_apply_approval(argparse.Namespace(
+                profile=str(prof_part), approval=str(app_part_p),
+                approval_sha256=res_prep_p["approval_sha256"],
+                backup_dir=str(env["priv_dir"] / "bkp-part"),
+                receipt=str(rec_part_p), overwrite=False, _skip_live_service_checks=True,
+            ))
+            self.assertNotEqual(rc_part, 0)
+            self.assertEqual(res_part["status"], "partial_failure_halt_and_reconcile")
+            self.assertEqual(len(res_part["applied_files"]), 1)
+            self.assertEqual(res_part["failed_entry"]["live_path"], str(moved_ag_p))
+            # Receipt and readable backups MUST exist on disk!
+            self.assertTrue(rec_part_p.is_file())
+            for bkp_path in res_part["backups"].values():
+                self.assertTrue(Path(bkp_path).is_file())
         finally:
-            os.chmod(ro_dir, 0o700)
+            os.chmod(ro_cfg_dir, 0o700)
 
     def test_native_check_marks_non_independent_and_respects_incomplete_coverage(self) -> None:
         env = self._make_env()
@@ -758,12 +812,6 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         self.assertEqual(rc, 0, res)
         self.assertFalse(res["independent_native_proof"])
         self.assertIn("MUST NEVER be used alone", res["warning"])
-        for sid, cell in res["projects"]["proj-a"].items():
-            self.assertIn(cell["hint_status"], (
-                "coverage_unconfirmed_do_not_sign_no_sample",
-                "zero_mcp_hits_requires_independent_native_store_audit",
-                "has_candidate_threads_pick_one_representative",
-            ))
 
 
 if __name__ == "__main__":

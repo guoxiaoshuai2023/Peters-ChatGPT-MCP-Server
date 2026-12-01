@@ -100,7 +100,7 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix before
    ```
 2. **Prepare candidate file(s)** inside `$RUN_DIR/candidates/` (`0600`).
-3. **Validate with `--check` & bind cryptographic `approval_sha256`**:
+3. **Validate with `--check` & bind full-baseline `approval_sha256`**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" v1-prepare-approval \
      --profile "$PROFILE" \
@@ -108,9 +108,10 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --file-pair "$LIVE_FILE_2=$RUN_DIR/candidates/file2.json" \
      --out "$RUN_DIR/v1-approval.json"
    ```
-   This binds `host_id`, `origin_plist_sha256`, every original file's SHA-256, every candidate's SHA-256, live `run_release.py ... --check`, and exact `restart_required` / `restart_reasons`.
-4. **Present exact diff, `approval_sha256`, and `restart_required` to Owner** and wait for confirmation.
-5. **Apply atomically with concurrent-drift guard & journaling**:
+   - Every `LIVE_FILE` MUST be a unique, active, editable `v1` permission config used by the running host (explicit plist flag or `v0.5.8` default `runtime/projects.json` / `runtime/history-access.json`; arbitrary paths, `access_config`, and `origin_plist` are rejected).
+   - Binds live verified `runtime_fingerprint`, `baseline_full_policy_digest`, `baseline_security_boundary_digest`, `baseline_project_ids`, SHA-256 of **ALL** active config files (edited and unedited dependencies alike), `expected_after_*` digests, live `run_release.py ... --check` (covering every candidate including default-path overrides), and `restart_required`.
+4. **Present exact diff, `approval_sha256`, baseline/after scope, and `restart_required` to Owner** and wait for confirmation.
+5. **Apply atomically with full-baseline drift guard & pre-verified journaling**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" v1-apply-approval \
      --profile "$PROFILE" \
@@ -119,8 +120,8 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --backup-dir "$RUN_DIR/backups" \
      --receipt "$RUN_DIR/v1-apply-receipt.json"
    ```
-   - **Concurrent drift before write**: aborts with zero bytes modified (`status: "aborted_before_write_due_to_drift"`). Re-inspect and re-preview; never overwrite concurrent valid edits.
-   - **Partial write failure or origin-restart failure**: HALT immediately (`status: "partial_failure_halt_and_reconcile"`). Do NOT blindly auto-rollback over concurrent live changes and do NOT record any passing verdict. Present `$RUN_DIR/v1-apply-receipt.json` (showing per-file applied/failed hashes and backup paths) to the Owner to reconcile live state safely.
+   - **Concurrent drift before write** (in ANY active config file, live runtime binding, or candidate): aborts with zero bytes modified (`status: "aborted_before_write_due_to_drift"`). Re-inspect and re-preview; never overwrite concurrent valid edits.
+   - **Partial write failure or pending restart**: `backup_dir` and `receipt` are boundary-verified BEFORE modifying any live file, so readable `0600` backups and `$RUN_DIR/v1-apply-receipt.json` are ALWAYS preserved even if live config is half-applied or awaiting restart. On partial failure (`status: "partial_failure_halt_and_reconcile"`), HALT immediately, reconcile live hashes vs backups with the Owner, and do NOT record any passing verdict.
 6. **Restart ONLY when `restart_required == true`**:
    - Origin-only restart (`launchctl kickstart -k gui/$(id -u)/<origin_label>`), never touching the Cloudflare tunnel.
 

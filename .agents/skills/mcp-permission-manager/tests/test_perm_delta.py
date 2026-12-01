@@ -974,6 +974,172 @@ class PermDeltaSyntheticTests(unittest.TestCase):
         self.assertFalse(res_bs["candidate_boundary_verified"])
         self.assertTrue(any("state_dir" in v for v in res_bs["violations"]))
 
+    def test_whole_subtree_protection_disjoint_sibling_vs_intersecting_allowlists(self) -> None:
+        """Verify conservative whole-subtree proof:
+        - Disjoint sibling public-repo allowlist (`!private/repo-main`) passes for `private/perm-runs`,
+          `private/ops-view`, and `private/host-profile.local.json` (in both unit proof and v1/v2 gates).
+        - Any descendant, self, ancestor, or wildcard/unparseable `!` rule intersecting a protected
+          directory subtree (including dynamic backup filenames like `!private/perm-runs/r9/00_cfg.bak`)
+          is REJECTED in both direct proof and v1/v2 candidate gates.
+        """
+        env = self._make_env()
+        outer = env["root"] / "ws-subtree"
+        outer_priv = outer / "private"
+        outer_repo = outer_priv / "repo-main"
+        outer_ops = outer_priv / "ops-view"
+        outer_runs = outer_priv / "perm-runs"
+        outer_r1 = outer_runs / "r1"
+        for d in (outer, outer_priv, outer_repo, outer_ops, outer_runs, outer_r1):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+        (outer / "README.md").write_text("# ws\n", encoding="utf-8")
+        (outer_repo / "README.md").write_text("# public sibling repo\n", encoding="utf-8")
+
+        def _scopes(excludes: list[str]) -> list[dict[str, object]]:
+            return [{
+                "project_id": "outer-proj",
+                "roots": [str(outer), str(outer_repo)],
+                "exclude": excludes,
+            }]
+
+        # 1) Pure classifier: disjoint sibling `!private/repo-main` PASSES whole-subtree proof!
+        sibling_scopes = _scopes(["private", "!private/repo-main"])
+        for label, path, is_dir in (
+            ("perm_runs", outer_runs, True),
+            ("ops_view", outer_ops, True),
+            ("host_profile", outer_priv / "host-profile.local.json", False),
+        ):
+            ok, issues = perm_delta._check_subtree_protected_against_scopes(
+                path, sibling_scopes, is_dir=is_dir, allow_excluded_subdir=True, forbid_overlap_with=env["state_dir"],
+            )
+            self.assertTrue(ok, f"{label} should pass with disjoint sibling allowlist, got: {issues}")
+
+        # 2) Pure classifier: descendant re-allow (dynamic backup name / nested subdir), self, ancestor -> REJECTED!
+        for bad_rule in (
+            "!private/perm-runs/r9/00_projects.json.bak",
+            "!private/perm-runs/sub",
+            "!private/perm-runs",
+            "!private",
+        ):
+            ok, issues = perm_delta._check_subtree_protected_against_scopes(
+                outer_runs,
+                _scopes(["private", "!private/repo-main", bad_rule]),
+                is_dir=True,
+                allow_excluded_subdir=True,
+                forbid_overlap_with=env["state_dir"],
+            )
+            self.assertFalse(ok, f"Expected rejection for intersecting allowlist {bad_rule}")
+            self.assertTrue(
+                any("allowlist_intersects_protected_subtree" in i for i in issues),
+                f"Expected allowlist_intersects_protected_subtree for {bad_rule}, got {issues}",
+            )
+
+        # 3) Pure classifier: wildcard / empty / traversal `!` rule -> fail closed (`unverifiable_allowlist_rule`)!
+        for weird_rule in ("!private/*", "!", "!private/../private/perm-runs"):
+            ok, issues = perm_delta._check_subtree_protected_against_scopes(
+                outer_runs,
+                _scopes(["private", weird_rule]),
+                is_dir=True,
+                allow_excluded_subdir=True,
+                forbid_overlap_with=env["state_dir"],
+            )
+            self.assertFalse(ok, f"Expected fail-closed rejection for {weird_rule}")
+            self.assertTrue(
+                any("unverifiable_allowlist_rule" in i for i in issues),
+                f"Expected unverifiable_allowlist_rule for {weird_rule}, got {issues}",
+            )
+
+        # 4) End-to-end v1 + v2 candidate gates share the exact same whole-subtree judgment!
+        pa_sibling = {"id": "outer-proj", "name": "Outer", "root": str(outer), "exclude": ["private", "!private/repo-main"]}
+        pa_desc_reallow = {
+            "id": "outer-proj", "name": "Outer", "root": str(outer),
+            "exclude": ["private", "!private/repo-main", "!private/perm-runs/r9/00_projects.json.bak"],
+        }
+
+        # 4a) v1 gate: sibling passes prepare; descendant dynamic backup re-allow REJECTED at prepare!
+        cfg_dir = env["priv_dir"] / "cfg-subtree-v1"
+        cfg_dir.mkdir(exist_ok=True)
+        os.chmod(cfg_dir, 0o700)
+        projects_p = _write_json(cfg_dir / "projects.json", {"projects": [pa_sibling]})
+        plist_p = _write_plist(cfg_dir / "origin.plist", [
+            sys.executable, "-B", str(self.runtime_dir / "run_release.py"),
+            "--access-config", str(env["access_cfg"]),
+            "--config", str(projects_p),
+            "--file-config", str(env["file_cfg"]),
+            "--file-export-config", str(env["export_cfg"]),
+            "--chunked-export-config", str(env["chunked_cfg"]),
+            "--port", "8766",
+            "--history-policy-mode", "v1",
+        ], self.runtime_dir)
+        prof_v1 = _write_json(outer_priv / "host-profile.local.json", {
+            "schema_version": 1,
+            "host_id": "syn-host",
+            "display_name": "Synthetic Host",
+            "chatgpt_plugin_name": "Synthetic MCP Plugin",
+            "repo_dir": str(REPO_ROOT),
+            "runtime_dir": str(self.runtime_dir),
+            "python_bin": sys.executable,
+            "origin_plist": str(plist_p),
+            "origin_label": "com.example.synthetic.origin",
+            "tunnel_label": "com.example.synthetic.tunnel",
+            "origin_host": "127.0.0.1",
+            "origin_port": 8766,
+            "expected_http_status": 401,
+            "state_dir": str(env["state_dir"]),
+            "output_dir": str(outer_ops),
+        })
+        cand_v1_ok = _write_json(outer_r1 / "cand-v1-sibling.json", {"projects": [pa_sibling]})
+        res_v1_ok, rc_v1_ok = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof_v1), file_pair=[f"{projects_p}={cand_v1_ok}"],
+            out=str(outer_r1 / "app-v1-sibling.json"), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_v1_ok, 0, res_v1_ok)
+
+        cand_v1_bad = _write_json(outer_r1 / "cand-v1-desc.json", {"projects": [pa_desc_reallow]})
+        app_v1_bad = outer_r1 / "app-v1-desc.json"
+        with self.assertRaises(PermissionError):
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof_v1), file_pair=[f"{projects_p}={cand_v1_bad}"],
+                out=str(app_v1_bad), overwrite=False, _skip_live_service_checks=True,
+            ))
+        self.assertFalse(app_v1_bad.exists())
+
+        # 4b) v2 gate: sibling passes; descendant dynamic backup re-allow BLOCKED before activate!
+        prof_v2_base, _ = self._make_v2_profile_and_snap(
+            env, projects=[pa_sibling], sources_enabled={"codex": True, "antigravity": True, "codeg": True}, tag="v2-sub",
+        )
+        prof_v2_doc = json.loads(prof_v2_base.read_text(encoding="utf-8"))
+        prof_v2_doc["output_dir"] = str(outer_ops)
+        prof_v2 = _write_json(outer_priv / "host-profile.v2.local.json", prof_v2_doc)
+        v2_desc = perm_delta.parse_plist_flags(Path(prof_v2_doc["origin_plist"]))["flags"]["--agent-history-config"]
+        py_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(self.runtime_dir))
+        cur_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", v2_desc],
+            env=py_env, text=True,
+        ))["document"]
+
+        doc_sib_p = _write_json(outer_r1 / "v2-doc-sibling.json", cur_doc)
+        rc_v2_ok, res_v2_ok = self._run_cli([
+            "v2-check-candidate-boundaries", "--profile", str(prof_v2),
+            "--document", str(doc_sib_p), "--run-dir", str(outer_r1),
+        ])
+        self.assertEqual(rc_v2_ok, 0, res_v2_ok)
+        self.assertTrue(res_v2_ok["candidate_boundary_verified"])
+
+        doc_desc = json.loads(json.dumps(cur_doc))
+        doc_desc["projects"][0]["exclude"] = ["private", "!private/repo-main", "!private/perm-runs/r9/00_projects.json.bak"]
+        doc_desc_p = _write_json(outer_r1 / "v2-doc-desc.json", doc_desc)
+        rc_v2_bad, res_v2_bad = self._run_cli([
+            "v2-check-candidate-boundaries", "--profile", str(prof_v2),
+            "--document", str(doc_desc_p), "--run-dir", str(outer_r1),
+        ])
+        self.assertNotEqual(rc_v2_bad, 0)
+        self.assertFalse(res_v2_bad["candidate_boundary_verified"])
+        self.assertTrue(
+            any("allowlist_intersects_protected_subtree" in v for v in res_v2_bad["violations"]),
+            res_v2_bad["violations"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

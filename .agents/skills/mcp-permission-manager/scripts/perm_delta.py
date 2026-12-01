@@ -268,7 +268,7 @@ ok, issues = check_target_boundary(
     forbid_overlap_with=state_dir,
     probe_filenames=probe_names,
 )
-print(json.dumps({"ok": ok, "issues": issues, "scope_count": len(scopes)}, ensure_ascii=False))
+print(json.dumps({"ok": ok, "issues": issues, "worktree_scopes": scopes}, ensure_ascii=False))
 """
     chk = _run_ops_bridge(
         profile,
@@ -285,6 +285,17 @@ print(json.dumps({"ok": ok, "issues": issues, "scope_count": len(scopes)}, ensur
     if not chk.get("ok"):
         raise PermissionError(
             f"Refusing write to unverified or MCP-exposed destination {resolved}: {chk.get('issues')}"
+        )
+    sub_ok, sub_issues = _check_subtree_protected_against_scopes(
+        resolved,
+        chk.get("worktree_scopes") or [],
+        is_dir=is_dir,
+        allow_excluded_subdir=True,
+        forbid_overlap_with=state_dir,
+    )
+    if not sub_ok:
+        raise PermissionError(
+            f"Refusing write to destination whose subtree is not provably closed {resolved}: {sub_issues}"
         )
     return resolved
 
@@ -1885,6 +1896,97 @@ def _detect_v1_restart_required(
     return bool(reasons), sorted(set(reasons))
 
 
+def _check_subtree_protected_against_scopes(
+    target_path: Path,
+    worktree_scopes: list[dict[str, Any]],
+    *,
+    is_dir: bool,
+    allow_excluded_subdir: bool,
+    forbid_overlap_with: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Conservative whole-subtree protection proof against R6 `worktree_scopes`.
+
+    For a protected directory (`is_dir=True`, `allow_excluded_subdir=True`) inside an
+    authorized worktree root `wroot` at relative segments `dir_parts`:
+      1. `target_path` must be strictly inside `wroot` (not equal or ancestor).
+      2. A positive (non-`!`) exclude pattern must cover `target_path` itself
+         (`catalog_path_excluded(rel_dir, patterns, positive_only=True) == True`),
+         which guarantees positive coverage of every possible descendant.
+      3. EVERY `!allowlist` rule must be provably disjoint from the entire subtree:
+         - Empty or glob-containing (`*`, `?`, `[`, `]`) `!` rules fail closed.
+         - Literal segment tuple `allow` must satisfy
+           `allow[:min(len(allow), len(dir_parts))] != dir_parts[:min(len(allow), len(dir_parts))]`.
+         Sibling exceptions (e.g. `!private/repo-main` vs `private/perm-runs`) are
+         provably disjoint and pass; any ancestor, self, or descendant re-allow
+         (e.g. `!private`, `!private/perm-runs`, `!private/perm-runs/r1/00_cfg.bak`)
+         intersects the subtree and is rejected.
+    """
+    from fnmatch import fnmatchcase
+
+    def _allow_parts_strict(pattern: str) -> tuple[bool, tuple[str, ...]]:
+        body = pattern[1:].strip("/")
+        if not body or "\\" in body or any(ch in body for ch in ("*", "?", "[", "]")):
+            return False, ()
+        raw_segs = body.split("/")
+        if any(seg in ("", ".", "..") for seg in raw_segs):
+            return False, ()
+        return True, tuple(seg.casefold() for seg in raw_segs)
+
+    def _positive_covers(rel_parts: tuple[str, ...], patterns: list[str]) -> bool:
+        for depth in range(1, len(rel_parts) + 1):
+            prefix = "/".join(rel_parts[:depth])
+            name = rel_parts[depth - 1]
+            for pat in patterns:
+                if pat.startswith("!"):
+                    continue
+                pf = pat.casefold()
+                if fnmatchcase(prefix, pf) or fnmatchcase(name, pf):
+                    return True
+        return False
+
+    issues: list[str] = []
+    resolved = target_path.expanduser().resolve()
+    if forbid_overlap_with is not None and _paths_overlap(resolved, forbid_overlap_with):
+        issues.append("target_overlaps_forbidden_boundary")
+
+    for scope in worktree_scopes:
+        pid = scope.get("project_id") or "unknown"
+        patterns = [str(p) for p in (scope.get("exclude") or [])]
+        for raw_root in list(scope.get("roots") or []):
+            wroot = Path(raw_root).expanduser().resolve()
+            if not _paths_overlap(resolved, wroot):
+                continue
+            if not allow_excluded_subdir:
+                issues.append(f"overlaps_authorized_worktree:{pid}")
+                continue
+            if resolved == wroot or wroot.is_relative_to(resolved):
+                issues.append(f"overlaps_authorized_worktree_root:{pid}")
+                continue
+            rel_posix = resolved.relative_to(wroot).as_posix()
+            rel_parts = tuple(seg.casefold() for seg in rel_posix.strip("/").split("/") if seg)
+            if not rel_parts or not _positive_covers(rel_parts, patterns):
+                issues.append(f"unexcluded_overlap_in_worktree:{pid}")
+                continue
+            for pat in patterns:
+                if not pat.startswith("!"):
+                    continue
+                ok_parse, allow_parts = _allow_parts_strict(pat)
+                if not ok_parse:
+                    issues.append(f"unverifiable_allowlist_rule:{pid}:{pat}")
+                    continue
+                if is_dir:
+                    # Conservative whole-subtree intersection: reject if allow is ancestor, equal, OR descendant!
+                    k = min(len(allow_parts), len(rel_parts))
+                    if allow_parts[:k] == rel_parts[:k]:
+                        issues.append(f"allowlist_intersects_protected_subtree:{pid}:{pat}")
+                else:
+                    # Single regular file: reject if allow matches this file or any ancestor of it!
+                    if len(rel_parts) >= len(allow_parts) and rel_parts[:len(allow_parts)] == allow_parts:
+                        issues.append(f"allowlist_exposes_protected_file:{pid}:{pat}")
+
+    return len(issues) == 0, sorted(set(issues))
+
+
 def _check_private_paths_against_candidate_scopes(
     profile: dict[str, Any],
     profile_path: Path,
@@ -1894,10 +1996,11 @@ def _check_private_paths_against_candidate_scopes(
     boundary_check: dict[str, Any] | None = None,
     probe_error_code: str | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify R6 state_dir, output_dir, and Skill private materials stay protected under CANDIDATE scopes.
+    """Verify R6 state_dir, output_dir, and Skill private subtrees stay provably closed under CANDIDATE scopes.
 
     `extra_private_paths` items are `(label, path, is_dir)`.
-    Fails closed if candidate scope is unverified or ANY private/R6 path would become exposed.
+    Fails closed if candidate scope is unverified, any directory subtree intersects
+    an allowlist rule, or any private/R6 path would become exposed.
     """
     violations: list[str] = []
     if probe_error_code:
@@ -1920,105 +2023,31 @@ def _check_private_paths_against_candidate_scopes(
     runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
     perm_runs_dir = (profile_path.expanduser().resolve().parent / "perm-runs").resolve()
 
-    targets: list[dict[str, Any]] = [
-        {
-            "label": "state_dir",
-            "kind": "dir",
-            "path": str(state_dir),
-            "allow_excluded_subdir": False,
-            "forbid_overlap_with": None,
-            "probe_filenames": ["snapshot.json"],
-        },
-        {
-            "label": "output_dir",
-            "kind": "dir",
-            "path": str(output_dir),
-            "allow_excluded_subdir": True,
-            "forbid_overlap_with": str(state_dir),
-            "probe_filenames": ["dashboard.html", "acceptance-targets.json", ".observed-watermarks.json", ".local-inspect-status.json"],
-        },
-        {
-            "label": "host_profile",
-            "kind": "file",
-            "path": str(profile_path.expanduser().resolve()),
-            "allow_excluded_subdir": True,
-            "forbid_overlap_with": str(state_dir),
-            "probe_filenames": [],
-        },
-        {
-            "label": "perm_runs_root",
-            "kind": "dir",
-            "path": str(perm_runs_dir),
-            "allow_excluded_subdir": True,
-            "forbid_overlap_with": str(state_dir),
-            "probe_filenames": ["delta-plan.json", "v1-approval.json", "v1-apply-receipt.json", "REPORT.md", "before-snapshot.json"],
-        },
+    checks: list[tuple[str, Path, bool, bool, Path | None]] = [
+        ("state_dir", state_dir, True, False, None),
+        ("output_dir", output_dir, True, True, state_dir),
+        ("host_profile", profile_path.expanduser().resolve(), False, True, state_dir),
+        ("perm_runs_root", perm_runs_dir, True, True, state_dir),
     ]
-
     for label, raw_path, is_dir in extra_private_paths:
         res_p = raw_path.expanduser().resolve()
         if _paths_overlap(res_p, state_dir):
             violations.append(f"{label}:overlaps_state_dir")
         if _paths_overlap(res_p, runtime_dir):
             violations.append(f"{label}:overlaps_runtime_dir")
-        probes = (
-            ["delta-plan.json", "v1-approval.json", "v1-apply-receipt.json", "REPORT.md", "00_backup.bak"]
-            if is_dir
-            else []
-        )
-        targets.append({
-            "label": label,
-            "kind": "dir" if is_dir else "file",
-            "path": str(res_p),
-            "allow_excluded_subdir": True,
-            "forbid_overlap_with": str(state_dir),
-            "probe_filenames": probes,
-        })
+        checks.append((label, res_p, is_dir, True, state_dir))
 
-    bridge = r"""
-import json, sys
-from pathlib import Path
-from ops.common import catalog_path_excluded, check_target_boundary, paths_overlap
-
-req = json.loads(sys.stdin.read())
-scopes = req["worktree_scopes"]
-out = []
-for item in req["targets"]:
-    forbid = Path(item["forbid_overlap_with"]) if item.get("forbid_overlap_with") else None
-    p = Path(item["path"]).expanduser().resolve()
-    if item["kind"] == "dir":
-        ok, issues = check_target_boundary(
-            p,
-            scopes,
-            allow_excluded_subdir=bool(item["allow_excluded_subdir"]),
+    for label, path, is_dir, allow_excl, forbid in checks:
+        ok, issues = _check_subtree_protected_against_scopes(
+            path,
+            worktree_scopes,
+            is_dir=is_dir,
+            allow_excluded_subdir=allow_excl,
             forbid_overlap_with=forbid,
-            probe_filenames=tuple(item["probe_filenames"]),
         )
         if not ok:
-            out.append(f"{item['label']}:{','.join(issues)}")
-    else:
-        issues = []
-        if forbid is not None and paths_overlap(p, forbid):
-            issues.append("target_overlaps_forbidden_boundary")
-        for scope in scopes:
-            pid = scope.get("project_id") or "unknown"
-            patterns = list(scope.get("exclude") or [])
-            for raw_root in list(scope.get("roots") or []):
-                wroot = Path(raw_root).expanduser().resolve()
-                if not paths_overlap(p, wroot):
-                    continue
-                if p == wroot or wroot.is_relative_to(p):
-                    issues.append(f"overlaps_authorized_worktree_root:{pid}")
-                    continue
-                rel_file = p.relative_to(wroot).as_posix()
-                if not catalog_path_excluded(rel_file, patterns):
-                    issues.append(f"unexcluded_file_in_worktree:{pid}")
-        if issues:
-            out.append(f"{item['label']}:{','.join(sorted(set(issues)))}")
-print(json.dumps({"violations": out}, ensure_ascii=False))
-"""
-    chk = _run_ops_bridge(profile, bridge, {"worktree_scopes": worktree_scopes, "targets": targets})
-    violations.extend(chk.get("violations") or [])
+            violations.append(f"{label}:{','.join(issues)}")
+
     return len(violations) == 0, sorted(set(violations))
 
 

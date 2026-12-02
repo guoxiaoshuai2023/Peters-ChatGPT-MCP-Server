@@ -1,10 +1,10 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.5.8`](versions/0.5.8/AGENT_HISTORY.md)**（正式 Tag `v0.5.8`，`main` 合并提交 `5b79fc93e47df8694773b078b51c7df7ffffb257`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.5.9`](versions/0.5.9/AGENT_HISTORY.md)**（正式 Tag `v0.5.9`，`main` 代码合并提交 `3edb236e4908ac5a5488d916f6b2e600dd4b163d`，L4 冻结提交 `23e4ef2f8d663e2185a212e648a598013306052a`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.5.8/`](versions/0.5.8/)**（`BUILD_SPEC.json` 候选指纹 `e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8`，检查用回滚指纹 `fb5bc06b7bf1c70c4e944105c1dd0230591b12ed66a8c066a22aa7cef11cf78b`）。
-> - `v0.5.8` 在 macOS arm64 / Python 3.12 上已完成独立 L4 R3 复验、合并后 CI 验证与真实 ChatGPT L5 验收，在 `v0.5.5` 四来源历史与统一 `v2` 白名单基础上，支持**项目最外层目录一次授权覆盖普通子目录/深层仓库/嵌套仓库/submodule/bare 仓库及外部关联 worktree**、精确 `!relative/path` 私有目录放行、四来源精确标题优先两阶段检索与 Antigravity 2.33–2.36 安全分级审计。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.5.9/`](versions/0.5.9/)**（`source_content_fingerprint` `86df0545518031fb4859d89dbb340ca2353ce8cf5781235a9639a8c0c0547aca`；正式生产候选包 `candidate_fingerprint` `3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01`；生成检查用回滚包 `rollback_fingerprint` `cb29da61e5217daad9445ec2035188450ac37ace2d1205e5c3988616581943ad`；推荐安全回滚版本 `v0.5.8` `candidate_fingerprint` `e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8`）。
+> - `v0.5.9` 在 macOS arm64 / Python 3.12 上已完成独立 L4 复验、合并后 CI 验证与单机真实 ChatGPT Web L5 验收。在 `v0.5.8` 最外层目录一次授权、四来源历史与统一 `v2` 白名单基础上，系统性增强历史读取健壮性：统一支持 Antigravity 结构化 `USER_INPUT`（含正常 `/compact` 压缩后的 `status=5` 项、受验 `type=2` 技能与 `<SKILL>` 模板绑定、`PathScopeItem` 规范目标对应及文档审批批注）、DeepSeek Harness v4 空字符串 `session/title` 与同项目子 Agent 父归属继承、本机只读诊断入口，并完整保持既有归属证明、公开内容真实性与 fail-closed 安全边界。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
 > - **根目录 `peters_mcp/`（标记为 `0.6.0`）为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
 
 ---

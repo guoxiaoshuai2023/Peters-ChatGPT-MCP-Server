@@ -1,4 +1,4 @@
-name: Verification CI (v0.5.5-v0.5.8 frozen & v0.5.9 candidate)
+name: Verification CI (v0.5.5-v0.5.9 frozen & v0.5.9 stable)
 
 on:
   pull_request:
@@ -64,7 +64,7 @@ jobs:
           PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s ops/tests -v
           PYTHONDONTWRITEBYTECODE=1 python -B ops/mcp_ops.py validate-releases
 
-      - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5-v0.5.8 frozen & v0.5.9 candidate)
+      - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5-v0.5.9 frozen)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
           import json

@@ -11,40 +11,53 @@ revocation security boundary:
     checking with a closed, audited `_SCOPE_ITEM_RENDERERS` registry verified
     byte-for-byte against `CortexStepUserInput.2` (`body`) and paired
     `<USER_REQUEST>` transcript text in both committed (`status=3`) and
-    compacted (`status=5`) steps:
+    compacted (`status=5`, both body-retained and body-omitted) steps, while
+    preserving legacy `v0.5.8` plain-text-only slash-prefix compatibility:
     - `ContextScopeItem.27` (`SlashCommandScopeItem`, `allowed={1}` rejecting
       `argument_values`): supports built-in `SYSTEM` slash commands (`type=1`,
       e.g. `/compact`, `/plan`, `SlashCommandInfo` `allowed={1, 3, 4}` rejecting
       `model_facing_text`) and built-in `SKILL` slash commands (`type=2`,
-      `allowed={1, 2, 3, 4, 5}`, requiring exact Antigravity `<SKILL>` pointer
-      template bound to a `/SKILL.md` `definition_path` and rejecting forged
-      `model_facing_text` or unaudited fields `6..8`).
+      e.g. `/generative_ui`, `allowed={1, 2, 3, 4, 5}`, requiring
+      `definition_path` strictly under `<antigravity_root>/builtin/skills/<folder>/SKILL.md`
+      with folder matching `name` without disk reads, plus mandatory exact
+      built-in `<SKILL>` pointer template in `model_facing_text`).
     - `ContextScopeItem.29` (`LinkScopeItem`, closed `{1..5}` ->
       `@[<display_label>:<title>]`).
     - `ContextScopeItem.1` (`file`) and `ContextScopeItem.2` (`directory`) via
       `PathScopeItem` (closed path metadata `{1..6}`, zero file content, strict
-      URI/path validation with traversal/control-char rejection -> `@[<path>]`).
+      URI/path validation with traversal/control-char rejection, and mandatory
+      canonical-target correspondence across URI, absolute path, and
+      workspace-relative maps -> `@[<path>]`).
+  - Uses a zero-recursion, bounded iterative frontier matcher
+    (`_MAX_USER_ITEMS=256`, `_MAX_SCOPE_TOKENS_PER_ITEM=16`,
+    `_MAX_ITEM_MATCH_STATES=4096`) that returns explicit `resource_exhausted`
+    instead of hitting Python recursion limits.
   - Recognizes Antigravity's built-in 2-step `/compact` checkpoint execution
     (`USER_INPUT` `/compact` + `CHECKPOINT` step `23`, `invocations=0`,
     `termination_reason=9` `TERMINAL_CUSTOM_HOOK`, zero error/model/tool steps)
     while keeping all non-compact or non-zero-invocation `termination_reason=9`
     executions strictly fail-closed.
-  - Unknown `ContextScopeItem` variants, unaudited subfields, and any 1-byte
-    disagreement remain strictly fail-closed (`native_unsupported_scope_item` /
+  - Unknown `ContextScopeItem` variants, unaudited subfields, contradictory
+    path representations, and any 1-byte disagreement remain strictly
+    fail-closed (`native_unsupported_scope_item` /
     `native_visible_message_mismatch`).
 - **End-to-end verified pure-attachment user turns (`status=3`)
   (`agent_history_antigravity.py`, `agent_history_antigravity_native.py`)**:
-  - Cross-checks SQLite `CortexStepUserInput.9` (`Media.{1: mime_type, 5: uri}`)
+  - Strictly scoped to `v2` automatic inheritance (`snapshot_for_inheritance`),
+    cross-checking SQLite `CortexStepUserInput.9` (`Media.{1: mime_type, 5: uri}`)
     1-to-1 against paired `transcript.jsonl` / `transcript_full.jsonl` `media`
     metadata (with companion media agreement and TOCTOU re-verification) when
     the user request body is strictly empty (`""` or
     `<USER_REQUEST>\n\n</USER_REQUEST>...`).
   - Emits a clearly labeled, deterministic, path-free placeholder
-    (`[Attachment-only user message: N attachment(s); ...]`) that never
-    masquerades as user prose and never leaks raw `<USER_REQUEST>` wrappers or
-    local `file:///` URIs.
-  - Compacted `status=5` steps with empty body, items, and native media remain
-    strictly fail-closed.
+    (`[Attachment-only user message (native-verified): N attachment(s); ...]`)
+    that never masquerades as user prose, distinguishes native-verified turns
+    from transcript-only paths, and never leaks raw `<USER_REQUEST>` wrappers
+    or local `file:///` URIs.
+  - Preserves exact `v0.5.8` public projections for ordinary transcript-only
+    paths (`v2` approved static exceptions and `v1` explicit threads), never
+    silently expanding a pinned static exception cut. Compacted `status=5` steps
+    with empty body, items, and native media remain strictly fail-closed.
 - **Honest failure classification & coverage reporting (`agent_history.py`,
   `agent_history_antigravity.py`, `agent_history_deepseek.py`)**:
   - `v1`: emits `inheritance_unsupported` (registered in `ERROR_CODES` and
@@ -63,13 +76,17 @@ revocation security boundary:
     `association_unverified` in `discover_project` without raising budgets or
     changing the `v4` Zstandard decoder, while keeping authorized `v4.zstd`
     sessions discoverable and readable.
-- **Local-only content-free structural diagnostics (`agent_history_admin.py`)**:
-  - Adds `diagnose_project()` and CLI `diagnose` operation (`--descriptor`,
-    optional `--project`, `--source`), never exposed as a remote MCP tool,
-    returning per-project/per-source candidate counts, `reason_counts`, and
-    content-free structural items (`stable_thread_id_prefix`, `stage`, `state`,
-    `reason`, `detail`) with zero titles, message bodies, raw native UUIDs, or
-    local paths.
+- **Local-only read-only bounded structural diagnostics (`agent_history_admin.py`,
+  `agent_history_generation.py`, `agent_history_policy.py`)**:
+  - Adds strictly read-only (`read_only=True`, zero writes to `generations/`
+    or `observed.json`, zero default scratch touches), bounded Pass-2
+    (`_DIAGNOSE_MAX_CANDIDATES=256`, `_DIAGNOSE_MAX_SECONDS=15.0`, with honest
+    `diagnostic_truncated` reporting and skipping already-verified threads),
+    path-safe CLI `diagnose` operation (`--descriptor`, optional `--project`,
+    `--source`), never exposed as a remote MCP tool, returning only content-free
+    structural counts and items (`stable_thread_id_prefix`, `stage`, `state`,
+    `reason`, `detail`) with zero titles, bodies, raw native UUIDs, or private
+    paths (including on error stderr).
 - **Permanent 6-group synthetic regression suite
   (`tests/test_v059_history_robustness.py`)**:
   - Covers G1–G6 positive and adversarial negative security controls in CI.

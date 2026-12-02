@@ -364,7 +364,13 @@ security invariant fail-closed:
 Parented sessions, unverified workspace overrides, unknown lifecycle records
 and incomplete native evidence contribute incomplete coverage. An exact
 historical exception still uses its pinned source identity and revision and
-preserves the original visible projection and any `missing_steps` warning.
+preserves the original visible projection and any `missing_steps` warning:
+ordinary transcript-only paths (`v1` explicit threads and `v2` approved static
+exceptions) do not synthesize attachment-only summaries or expand a previously
+approved cut. Only `v2` automatic inheritance (`snapshot_for_inheritance`)
+corroborates committed (`status=3`) attachment-only turns 1-to-1 against native
+SQLite `Media` metadata and paired transcripts, emitting the clearly labeled
+path-free summary `[Attachment-only user message (native-verified): ...]`.
 The optional Hook probe remains a local diagnostic. Use `--assess` to
 inspect its observed callbacks.
 

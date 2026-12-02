@@ -555,7 +555,7 @@ def preview_coverage(descriptor, *, projects=None, sources=None):
         except StopIteration as done:
             return done.value
 
-    policy = AgentPolicy(Path(descriptor), mode="v2")
+    policy = AgentPolicy(Path(descriptor), mode="v2", read_only=True)
     document, digest = policy.snapshot()
     findings = lint_policy(document)
     with tempfile.TemporaryDirectory(prefix="peters-mcp-preview-") as scratch_dir:
@@ -597,6 +597,10 @@ def preview_coverage(descriptor, *, projects=None, sources=None):
     return {"generation_sha256": digest, "lint": findings, "projects": matrix}
 
 
+_DIAGNOSE_MAX_CANDIDATES = 256
+_DIAGNOSE_MAX_SECONDS = 15.0
+
+
 def _safe_diag_detail(detail):
     if not isinstance(detail, str) or not detail:
         return ""
@@ -607,11 +611,14 @@ def _safe_diag_detail(detail):
     return cleaned[:160]
 
 
-def diagnose_project(descriptor, *, projects=None, sources=None):
-    """Local content-free structural diagnostics for v2 history sources (zero titles/bodies/paths)."""
+def diagnose_project(descriptor, *, projects=None, sources=None,
+                     max_inspect_candidates=_DIAGNOSE_MAX_CANDIDATES,
+                     max_inspect_seconds=_DIAGNOSE_MAX_SECONDS):
+    """Local read-only, bounded, content-free structural diagnostics for v2 history sources."""
     from collections import Counter
     import secrets
     import tempfile
+    import time
     from .agent_history import AgentHistoryCore, _digest as _history_digest
     from .agent_history_source import SourceRoot, Thread
     from .history import HistoryAccess
@@ -623,7 +630,12 @@ def diagnose_project(descriptor, *, projects=None, sources=None):
         except StopIteration as done:
             return done.value
 
-    policy = AgentPolicy(Path(descriptor), mode="v2")
+    if type(max_inspect_candidates) is not int or max_inspect_candidates < 1:
+        raise AccessError("Invalid diagnostic candidate budget.", code="invalid_arguments")
+    if not isinstance(max_inspect_seconds, (int, float)) or max_inspect_seconds <= 0:
+        raise AccessError("Invalid diagnostic time budget.", code="invalid_arguments")
+
+    policy = AgentPolicy(Path(descriptor), mode="v2", read_only=True)
     document, digest = policy.snapshot()
     with tempfile.TemporaryDirectory(prefix="peters-mcp-diagnose-") as scratch_dir:
         scratch = Path(scratch_dir).resolve()
@@ -635,7 +647,13 @@ def diagnose_project(descriptor, *, projects=None, sources=None):
         legacy = HistoryAccess(catalog=catalog, unified_policy=policy)
         core = AgentHistoryCore(policy, catalog, legacy, secrets.token_bytes(32))
         actor = secrets.token_hex(32)
-        target_projects = sorted(projects) if projects else sorted(catalog.projects)
+        if projects:
+            unknown = sorted(set(projects) - set(catalog.projects))
+            if unknown:
+                raise AccessError("Requested project is not registered in the active policy.", code="unauthorized")
+            target_projects = sorted(set(projects))
+        else:
+            target_projects = sorted(catalog.projects)
         enabled_sources = sorted(name for name, item in document["sources"].items() if item.get("enabled"))
         if sources:
             allowed_sources = set(sources)
@@ -654,19 +672,46 @@ def diagnose_project(descriptor, *, projects=None, sources=None):
                     reason_counts = Counter()
                     items = []
                     candidate_count = len(rows)
+                    diagnostic_truncated = False
+                    truncation_reason = ""
+                    inspected_unverified = 0
+                    remaining_unverified = 0
                     if source_id != "codex" and (
                         not report["coverage_complete"] or report.get("unverified_project_candidates", 0) > 0
                     ):
                         source_cfg = core._source(scope, source_id)
                         instance_key = source_cfg.instance_id or source_id
+                        verified_stable_ids = {
+                            summary["stable_thread_id"] for summary, _, _, _ in rows
+                        }
+                        started = time.monotonic()
                         try:
                             adapter, raw_candidates = core._discover(scope, source_id)
-                            candidates = [
-                                thread for thread in raw_candidates
-                                if isinstance(thread, Thread) and core._project_candidate(scope, source_cfg, thread)
+                            candidates = []
+                            for thread in raw_candidates:
+                                if candidates and time.monotonic() - started >= max_inspect_seconds:
+                                    diagnostic_truncated = True
+                                    truncation_reason = "time_budget"
+                                    break
+                                if isinstance(thread, Thread) and core._project_candidate(scope, source_cfg, thread):
+                                    candidates.append(thread)
+                            candidate_count = max(len(rows), len(candidates))
+                            unverified_queue = [
+                                thread for thread in candidates
+                                if _history_digest((instance_key, thread.native_id)) not in verified_stable_ids
                             ]
-                            candidate_count = len(candidates)
-                            for thread in candidates:
+                            for idx, thread in enumerate(unverified_queue):
+                                if inspected_unverified >= max_inspect_candidates:
+                                    diagnostic_truncated = True
+                                    truncation_reason = "candidate_limit"
+                                    remaining_unverified = len(unverified_queue) - idx
+                                    break
+                                if inspected_unverified > 0 and time.monotonic() - started >= max_inspect_seconds:
+                                    diagnostic_truncated = True
+                                    truncation_reason = "time_budget"
+                                    remaining_unverified = len(unverified_queue) - idx
+                                    break
+                                inspected_unverified += 1
                                 prefix = _history_digest((instance_key, thread.native_id))[:12]
                                 if thread.native_link is not None:
                                     provider, _ = thread.native_link
@@ -719,16 +764,22 @@ def diagnose_project(descriptor, *, projects=None, sources=None):
                         if not items and warning not in reason_counts:
                             reason_counts[warning] += 1
                     items.sort(key=lambda entry: (entry["stage"], entry["reason"], entry["stable_thread_id_prefix"]))
-                    project_diag[source_id] = {
+                    entry_out = {
                         "state": report.get("state", "complete" if report["coverage_complete"] else "coverage_unverified"),
                         "coverage_complete": report["coverage_complete"],
                         "warnings": report["warnings"],
                         "verified_threads": len(rows),
                         "candidate_threads": candidate_count,
                         "unverified_candidates": report.get("unverified_project_candidates", len(items)),
+                        "diagnostic_truncated": diagnostic_truncated,
                         "reason_counts": dict(sorted(reason_counts.items())),
                         "items": items,
                     }
+                    if diagnostic_truncated:
+                        entry_out["diagnostic_truncation_reason"] = truncation_reason
+                        entry_out["inspected_unverified_candidates"] = inspected_unverified
+                        entry_out["remaining_unverified_candidates"] = remaining_unverified
+                    project_diag[source_id] = entry_out
                 matrix[project_id] = project_diag
         finally:
             legacy.close()
@@ -856,8 +907,12 @@ def main():
                 store = AgentPolicy(arguments.descriptor, mode="v2").store
                 digest = activate_preview(store, preview, arguments.preview_sha256)
             print(json.dumps({"sha256": digest}))
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        parser.exit(1, str(error) + "\n")
+    except AccessError as error:
+        parser.exit(1, f"{error}\n")
+    except OSError as error:
+        parser.exit(1, f"Operation failed ({error.strerror or type(error).__name__}).\n")
+    except (ValueError, KeyError, TypeError) as error:
+        parser.exit(1, f"Operation failed ({type(error).__name__}).\n")
 
 
 if __name__ == "__main__":

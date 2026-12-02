@@ -336,8 +336,9 @@ def _retired_sources(current, document):
 class GenerationStore:
     """Opening a store never creates or repairs operator-owned state."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
         self.path = Path(path)
+        self.read_only = bool(read_only)
         self.locations = LocationWitnesses()
         self.anchor_path = self.path.with_name("." + self.path.name + ".authorization-anchor.json")
         try:
@@ -443,17 +444,24 @@ class GenerationStore:
             if (info.st_dev, info.st_ino) != self.identity:
                 raise _invalid()
             claim = ".project-occupancy-" + key
-            try:
-                os.mkdir(claim, 0o700, dir_fd=directory)
-            except FileExistsError:
-                pass
-            slot = os.open(claim, _DIRECTORY, dir_fd=directory)
+            if self.read_only:
+                try:
+                    slot = os.open(claim, _DIRECTORY, dir_fd=directory)
+                except FileNotFoundError:
+                    return merge_windows(tuple(windows))[-256:]
+            else:
+                try:
+                    os.mkdir(claim, 0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                slot = os.open(claim, _DIRECTORY, dir_fd=directory)
             try:
                 info = os.fstat(slot)
                 if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
                     raise _invalid()
                 limit = time.monotonic() + 0.5
-                _acquire(slot, fcntl.LOCK_EX, min(deadline, limit) if deadline is not None else limit)
+                lock_mode = fcntl.LOCK_SH if self.read_only else fcntl.LOCK_EX
+                _acquire(slot, lock_mode, min(deadline, limit) if deadline is not None else limit)
                 try:
                     record = json.loads(_read_at(slot, "observed.json", 16384), object_pairs_hook=_unique)
                     if isinstance(record, list):
@@ -472,7 +480,7 @@ class GenerationStore:
                     raise _invalid() from None
                 saved = tuple(tuple(window) for window in saved)
                 retained = merge_windows((*saved, *windows))[-256:]
-                if retained and retained != saved:
+                if not self.read_only and retained and retained != saved:
                     # Preserve newly admitted native times and disjoint observations
                     # immediately. Coalesce opportunistic tail growth during a scan.
                     if (span is None or not _recent_extension(saved, retained)

@@ -196,7 +196,7 @@ def _media_entries(record):
 def _attachment_only_public_text(media_pairs):
     counts = Counter(mime for mime, _ in media_pairs)
     summary = ', '.join(f'{mime} x{cnt}' if cnt > 1 else mime for mime, cnt in sorted(counts.items()))
-    return f'[Attachment-only user message: {len(media_pairs)} attachment(s); {summary}]'
+    return f'[Attachment-only user message (native-verified): {len(media_pairs)} attachment(s); {summary}]'
 
 
 class _ReplayError(AccessError):
@@ -294,7 +294,7 @@ def _matches_truncation(compact, full):
     return len(omitted.encode('utf-8')) == int(marker[1])
 
 
-def _paired_steps(compact, full):
+def _paired_steps(compact, full, *, check_media=False):
     for left, right in zip_longest(compact, full):
         if left is None or right is None or left[:4] != right[:4]:
             raise _unsupported('Antigravity companion steps do not match the compact transcript.')
@@ -304,7 +304,7 @@ def _paired_steps(compact, full):
             raise _unsupported('Antigravity companion timestamps do not match the compact transcript.')
         if (kind, source) in VISIBLE_ROLES and status == 'DONE':
             compact_text, full_text = _text(record), _text(counterpart)
-            if _media_entries(record) != _media_entries(counterpart):
+            if check_media and _media_entries(record) != _media_entries(counterpart):
                 raise _unsupported('Antigravity companion media metadata does not match the compact transcript.')
             if _content_is_truncated(counterpart):
                 raise _unsupported('Antigravity companion still contains truncated visible text.')
@@ -326,8 +326,7 @@ def _drain(gen):
 
 
 def _project_iter(steps, manifest=None, *, media_by_step=None, placeholder_only_steps=None,
-                  preserve_raw_request=None):
-    keep_raw = (manifest is not None) if preserve_raw_request is None else bool(preserve_raw_request)
+                  include_attachment_placeholders=False):
     messages = []
     warnings = set()
     saw_expected_message = False
@@ -351,20 +350,17 @@ def _project_iter(steps, manifest=None, *, media_by_step=None, placeholder_only_
         if _content_is_truncated(record):
             warnings.add('truncated_content_omitted')
             continue
-        step_media = _media_entries(record) if role == 'user' else ()
+        step_media = _media_entries(record) if (include_attachment_placeholders and role == 'user') else ()
         if step_media and media_by_step is not None:
             media_by_step[index] = step_media
         content = _text(record)
         if not content:
-            if role == 'user' and step_media:
+            if include_attachment_placeholders and role == 'user' and step_media:
                 content = _attachment_only_public_text(step_media)
                 if placeholder_only_steps is not None:
                     placeholder_only_steps.add(index)
             else:
                 continue
-        elif (role == 'user' and step_media and not keep_raw
-              and content.startswith('<USER_REQUEST>\n\n</USER_REQUEST>')):
-            content = _attachment_only_public_text(step_media)
         visible_chars += len(content)
         if visible_chars > MAX_VISIBLE_CHARS:
             raise _budget('Antigravity transcript exceeds the visible text limit.')
@@ -378,12 +374,12 @@ def _project_iter(steps, manifest=None, *, media_by_step=None, placeholder_only_
 
 
 def _project(steps, manifest=None, *, media_by_step=None, placeholder_only_steps=None,
-             preserve_raw_request=None):
+             include_attachment_placeholders=False):
     return _drain(_project_iter(
         steps, manifest,
         media_by_step=media_by_step,
         placeholder_only_steps=placeholder_only_steps,
-        preserve_raw_request=preserve_raw_request,
+        include_attachment_placeholders=include_attachment_placeholders,
     ))
 
 
@@ -581,24 +577,26 @@ class Adapter:
             return self.snapshot(thread)
         return (yield from self._snapshot_iter(thread))
 
-    def _snapshot(self, thread, manifest=None, *, media_by_step=None, placeholder_only_steps=None):
+    def _snapshot(self, thread, manifest=None, *, media_by_step=None, placeholder_only_steps=None,
+                  include_attachment_placeholders=False):
         return _drain(self._snapshot_iter(
             thread, manifest,
             media_by_step=media_by_step,
             placeholder_only_steps=placeholder_only_steps,
+            include_attachment_placeholders=include_attachment_placeholders,
         ))
 
-    def _snapshot_iter(self, thread, manifest=None, *, media_by_step=None, placeholder_only_steps=None):
+    def _snapshot_iter(self, thread, manifest=None, *, media_by_step=None, placeholder_only_steps=None,
+                       include_attachment_placeholders=False):
         if not _native_id(thread.native_id):
             raise AccessError('Antigravity conversation is unavailable.', code='source_unavailable')
         relative = f'brain/{thread.native_id}/.system_generated/logs/transcript.jsonl'
-        keep_raw = manifest is not None
         with _transcript(self.root, relative) as compact:
             messages, warnings = yield from _project_iter(
                 compact, manifest,
                 media_by_step=media_by_step,
                 placeholder_only_steps=placeholder_only_steps,
-                preserve_raw_request=keep_raw,
+                include_attachment_placeholders=include_attachment_placeholders,
             )
         warnings.update(compact.warnings)
         revision = compact.revision
@@ -645,7 +643,7 @@ class Adapter:
                     relative, compact,
                     media_by_step=rec_media,
                     placeholder_only_steps=rec_placeholders,
-                    preserve_raw_request=keep_raw,
+                    include_attachment_placeholders=include_attachment_placeholders,
                 )
             except _ReplayError:
                 raise
@@ -716,16 +714,16 @@ class Adapter:
         raise AccessError('The session\'s complete project association is unverified.', code='association_unverified')
 
     def _recover(self, relative, original, *, media_by_step=None, placeholder_only_steps=None,
-                 preserve_raw_request=False):
+                 include_attachment_placeholders=False):
         return _drain(self._recover_iter(
             relative, original,
             media_by_step=media_by_step,
             placeholder_only_steps=placeholder_only_steps,
-            preserve_raw_request=preserve_raw_request,
+            include_attachment_placeholders=include_attachment_placeholders,
         ))
 
     def _recover_iter(self, relative, original, *, media_by_step=None, placeholder_only_steps=None,
-                      preserve_raw_request=False):
+                      include_attachment_placeholders=False):
         companion = relative.removesuffix('transcript.jsonl') + 'transcript_full.jsonl'
         with _transcript(self.root, relative) as compact, _transcript(self.root, companion) as full:
             if _stamp(compact.before) != _stamp(original.before):
@@ -734,10 +732,10 @@ class Adapter:
                 raise _unsupported('Antigravity companion contains incomplete steps.')
             try:
                 messages, warnings = yield from _project_iter(
-                    _paired_steps(compact, full),
+                    _paired_steps(compact, full, check_media=include_attachment_placeholders),
                     media_by_step=media_by_step,
                     placeholder_only_steps=placeholder_only_steps,
-                    preserve_raw_request=preserve_raw_request,
+                    include_attachment_placeholders=include_attachment_placeholders,
                 )
             except _ReplayError:
                 raise

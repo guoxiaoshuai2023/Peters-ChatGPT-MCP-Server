@@ -332,11 +332,12 @@ def reject_project_overlap(extents):
 
 
 class AgentPolicy:
-    def __init__(self, path=None, *, mode="v1"):
+    def __init__(self, path=None, *, mode="v1", read_only=False):
         if mode not in {"v1", "v2"}:
             raise _bad()
         self.mode = mode
         self.version = 2 if mode == "v2" else 1
+        self.read_only = bool(read_only)
         self.path = Path(path).absolute() if path else None
         self.scratch = self.path.parent / "agent-history-work" if self.path else None
         self.scratch_identity = None
@@ -355,16 +356,19 @@ class AgentPolicy:
             raise _bad()
         if self.mode == "v2":
             from .agent_history_generation import GenerationStore, _read_at
-            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                raw = _read_at(directory, self.path.name, _MAX_POLICY)
-            finally:
-                os.close(directory)
+                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    raw = _read_at(directory, self.path.name, _MAX_POLICY)
+                finally:
+                    os.close(directory)
+            except OSError:
+                raise _bad() from None
             descriptor = json.loads(raw, object_pairs_hook=_unique)
             if (not isinstance(descriptor, dict) or set(descriptor) != {"version", "generation_directory"}
                     or type(descriptor["version"]) is not int or descriptor["version"] != 2):
                 raise _bad()
-            self.store = GenerationStore(_path(descriptor["generation_directory"]))
+            self.store = GenerationStore(_path(descriptor["generation_directory"]), read_only=self.read_only)
             snapshot = self.store.snapshot()
             entries = validate_generation(snapshot[0])
             retired_roots = snapshot.retained_sources

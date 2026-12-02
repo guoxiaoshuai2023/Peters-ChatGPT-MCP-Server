@@ -607,7 +607,12 @@ def _decode_local_file_uri_bytes(raw_uri, *, detail=''):
     return decoded.encode('utf-8')
 
 
-def _render_slash_command_scope_item(raw):
+_MAX_USER_ITEMS = 256
+_MAX_SCOPE_TOKENS_PER_ITEM = 16
+_MAX_ITEM_MATCH_STATES = 4096
+
+
+def _render_slash_command_scope_item(raw, *, builtin_skills_root=None):
     # ContextScopeItem.27 -> SlashCommandScopeItem: strictly allow only field 1 (info);
     # reject unaudited field 2 (argument_values) or any unknown field.
     try:
@@ -616,8 +621,10 @@ def _render_slash_command_scope_item(raw):
         require(info_raw is not None, 'native_unsupported_scope_item', 'scope_item.27.1')
         # Peek SlashCommandInfo.3 (SlashCommandType):
         # - 1 (SYSTEM, e.g. /compact, /plan): strictly allow {1, 3, 4} (forbid model_facing_text & 5..8).
-        # - 2 (SKILL, e.g. /generative_ui): strictly allow {1, 2, 3, 4, 5}, requiring exact built-in
-        #   <SKILL> pointer template bound to definition_path (forbid arbitrary prompt text & 6..8).
+        # - 2 (SKILL, e.g. /generative_ui): strictly allow {1, 2, 3, 4, 5}, requiring:
+        #   (a) definition_path strictly under <antigravity_root>/builtin/skills/<folder>/SKILL.md
+        #       with folder matching the declared command name (zero disk reads), AND
+        #   (b) mandatory exact built-in <SKILL> pointer template in model_facing_text.
         probe = Fields(info_raw, {3}, allowed={1, 2, 3, 4, 5}, path='scope_item.27.1')
         cmd_type = probe.one(3, 0)
         if cmd_type == 1:
@@ -640,22 +647,38 @@ def _render_slash_command_scope_item(raw):
     if cmd_type == 2:
         def_mv = info.one(5)
         def_path = _decode_utf8_no_ctrl(def_mv, reason='native_unsupported_scope_item', detail='scope_item.27.1.5')
+        def_posix = PurePosixPath(def_path)
         require(
             def_path.startswith('/') and not def_path.startswith('//') and '\\' not in def_path
-            and '..' not in PurePosixPath(def_path).parts and def_path.endswith('/SKILL.md'),
+            and '..' not in def_posix.parts and def_posix.name == 'SKILL.md' and len(def_posix.parts) >= 5,
             'native_unsupported_scope_item', 'scope_item.27.1.5',
         )
+        folder = def_posix.parent.name
+        require(
+            bool(folder) and folder.replace('_', '-') == name_str.replace('_', '-'),
+            'native_unsupported_scope_item', 'scope_item.27.1.5',
+        )
+        if builtin_skills_root is not None:
+            require(
+                def_posix.parent.parent == PurePosixPath(str(builtin_skills_root)),
+                'native_unsupported_scope_item', 'scope_item.27.1.5',
+            )
+        else:
+            require(
+                def_posix.parts[-4:-2] == ('builtin', 'skills'),
+                'native_unsupported_scope_item', 'scope_item.27.1.5',
+            )
         mft_mv = info.one(2)
-        if mft_mv is not None:
-            mft_str = _decode_utf8_no_ctrl(
-                mft_mv, allow_newlines=True,
-                reason='native_unsupported_scope_item', detail='scope_item.27.1.2',
-            )
-            expected_mft = (
-                f'<SKILL>The user requested you read and use the "{name_str}" skill. '
-                f'The path to the skill file is:\n{def_path}</SKILL>'
-            )
-            require(mft_str == expected_mft, 'native_unsupported_scope_item', 'scope_item.27.1.2')
+        require(mft_mv is not None and len(mft_mv) > 0, 'native_unsupported_scope_item', 'scope_item.27.1.2')
+        mft_str = _decode_utf8_no_ctrl(
+            mft_mv, allow_newlines=True,
+            reason='native_unsupported_scope_item', detail='scope_item.27.1.2',
+        )
+        expected_mft = (
+            f'<SKILL>The user requested you read and use the "{name_str}" skill. '
+            f'The path to the skill file is:\n{def_path}</SKILL>'
+        )
+        require(mft_str == expected_mft, 'native_unsupported_scope_item', 'scope_item.27.1.2')
     return (b'/' + bytes(name_mv),)
 
 
@@ -679,6 +702,8 @@ def _render_link_scope_item(raw):
 
 def _render_path_scope_item(raw, *, field_no):
     # ContextScopeItem.{1: file, 2: directory} -> PathScopeItem: closed path-reference metadata {1..6}, zero file content.
+    # Require every present representation (URI, absolute path, and workspace-relative maps) to resolve
+    # to the exact same canonical POSIX target path (fail closed on contradictory spellings).
     path = f'scope_item.{field_no}'
     try:
         item = Fields(raw, {1, 2, 3, 4, 5, 6}, allowed={1, 2, 3, 4, 5, 6}, path=path)
@@ -691,19 +716,29 @@ def _render_path_scope_item(raw, *, field_no):
         if val is not None:
             require(type(val) is int and 0 <= val < 2**63, 'native_unsupported_scope_item', f'{path}.{num_field}')
     tokens = []
+    canonical_target = None
     uri_mv = item.one(5)
     if uri_mv is not None:
         decoded_path = _decode_local_file_uri_bytes(uri_mv, detail=f'{path}.5')
+        canonical_target = PurePosixPath(decoded_path.decode('utf-8'))
         tokens.append(b'@[' + decoded_path + b']')
     abs_mv = item.one(1)
     if abs_mv is not None:
         abs_str = _decode_utf8_no_ctrl(abs_mv, reason='native_unsupported_scope_item', detail=f'{path}.1')
+        abs_target = PurePosixPath(abs_str)
         require(abs_str.startswith('/') and not abs_str.startswith('//') and '\\' not in abs_str
-                and '..' not in PurePosixPath(abs_str).parts,
+                and '..' not in abs_target.parts,
                 'native_unsupported_scope_item', f'{path}.1')
+        if canonical_target is not None:
+            require(abs_target == canonical_target, 'native_unsupported_scope_item', f'{path}.1')
+        else:
+            canonical_target = abs_target
         tokens.append(b'@[' + abs_str.encode('utf-8') + b']')
     for map_field in (6, 2):
-        for entry_raw in item.many(map_field):
+        entries = item.many(map_field)
+        if len(entries) > _MAX_SCOPE_TOKENS_PER_ITEM:
+            raise AccessError('Antigravity path reference exceeds verification token limit.', code='resource_exhausted')
+        for entry_raw in entries:
             try:
                 ent = Fields(entry_raw, {1, 2}, allowed={1, 2}, path=f'{path}.{map_field}')
             except EvidenceIssue as exc:
@@ -712,29 +747,48 @@ def _render_path_scope_item(raw, *, field_no):
                 raise
             k_mv = ent.one(1)
             v_mv = ent.one(2)
-            if k_mv is not None and len(k_mv) > 0:
-                _decode_utf8_no_ctrl(k_mv, reason='native_unsupported_scope_item', detail=f'{path}.{map_field}.1')
-            if v_mv is not None and len(v_mv) > 0:
-                rel_str = _decode_utf8_no_ctrl(v_mv, reason='native_unsupported_scope_item', detail=f'{path}.{map_field}.2')
-                require(not rel_str.startswith('/') and '\\' not in rel_str and '..' not in PurePosixPath(rel_str).parts,
-                        'native_unsupported_scope_item', f'{path}.{map_field}.2')
-                tokens.append(b'@[' + rel_str.encode('utf-8') + b']')
+            require(k_mv is not None and len(k_mv) > 0, 'native_unsupported_scope_item', f'{path}.{map_field}.1')
+            require(v_mv is not None and len(v_mv) > 0, 'native_unsupported_scope_item', f'{path}.{map_field}.2')
+            if map_field == 6:
+                ws_bytes = _decode_local_file_uri_bytes(k_mv, detail=f'{path}.6.1')
+                ws_target = PurePosixPath(ws_bytes.decode('utf-8'))
+            else:
+                ws_str = _decode_utf8_no_ctrl(k_mv, reason='native_unsupported_scope_item', detail=f'{path}.2.1')
+                ws_target = PurePosixPath(ws_str)
+                require(ws_str.startswith('/') and not ws_str.startswith('//') and '\\' not in ws_str
+                        and '..' not in ws_target.parts,
+                        'native_unsupported_scope_item', f'{path}.2.1')
+            rel_str = _decode_utf8_no_ctrl(v_mv, reason='native_unsupported_scope_item', detail=f'{path}.{map_field}.2')
+            rel_posix = PurePosixPath(rel_str)
+            require(not rel_str.startswith('/') and '\\' not in rel_str and '..' not in rel_posix.parts
+                    and rel_str != '.',
+                    'native_unsupported_scope_item', f'{path}.{map_field}.2')
+            resolved_target = PurePosixPath(ws_target / rel_posix)
+            if canonical_target is not None:
+                require(resolved_target == canonical_target, 'native_unsupported_scope_item', f'{path}.{map_field}')
+            else:
+                canonical_target = resolved_target
+            tokens.append(b'@[' + rel_str.encode('utf-8') + b']')
     unique_tokens = tuple(dict.fromkeys(tokens))
+    if len(unique_tokens) > _MAX_SCOPE_TOKENS_PER_ITEM:
+        raise AccessError('Antigravity path reference exceeds verification token limit.', code='resource_exhausted')
     require(bool(unique_tokens), 'native_unsupported_scope_item', path)
     return unique_tokens
 
 
 # Registry of audited ContextScopeItem oneof handlers (extensible, fail-closed on unknown chips).
 _SCOPE_ITEM_RENDERERS = {
-    1: lambda raw: _render_path_scope_item(raw, field_no=1),
-    2: lambda raw: _render_path_scope_item(raw, field_no=2),
+    1: lambda raw, **_: _render_path_scope_item(raw, field_no=1),
+    2: lambda raw, **_: _render_path_scope_item(raw, field_no=2),
     27: _render_slash_command_scope_item,
-    29: _render_link_scope_item,
+    29: lambda raw, **_: _render_link_scope_item(raw),
 }
 
 
-def _parse_user_items(raw_items):
-    """Parse CortexStepUserInput.3 (`TextOrScopeItem`) into ordered token choices (fail-closed)."""
+def _parse_user_items(raw_items, *, builtin_skills_root=None):
+    """Parse CortexStepUserInput.3 (`TextOrScopeItem`) into ordered token choices (fail-closed, bounded)."""
+    if len(raw_items) > _MAX_USER_ITEMS:
+        raise AccessError('Antigravity structured user input exceeds verification item limit.', code='resource_exhausted')
     parsed = []
     for raw_item in raw_items:
         try:
@@ -764,7 +818,7 @@ def _parse_user_items(raw_items):
             field_no = present[0]
             val_mv = scope_f.one(field_no)
             require(val_mv is not None, 'native_unsupported_scope_item', f'scope_item.{field_no}')
-            tokens = _SCOPE_ITEM_RENDERERS[field_no](val_mv)
+            tokens = _SCOPE_ITEM_RENDERERS[field_no](val_mv, builtin_skills_root=builtin_skills_root)
             parsed.append((True, tokens))
         else:
             raise EvidenceIssue('native_unsupported_scope_item', 'user_input.items.empty_or_both')
@@ -772,9 +826,11 @@ def _parse_user_items(raw_items):
 
 
 def _items_match_body(parsed_items, body):
-    """Verify ordered byte-for-byte equivalence between parsed TextOrScopeItem tokens and body."""
+    """Verify ordered byte-for-byte equivalence iteratively with strict state/work bounds (zero recursion)."""
     if not parsed_items:
         return False
+    if len(parsed_items) > _MAX_USER_ITEMS:
+        raise AccessError('Antigravity structured user input exceeds verification item limit.', code='resource_exhausted')
     has_scope = any(is_scope for is_scope, _ in parsed_items)
     if not has_scope:
         plain = [tokens[0] for _, tokens in parsed_items]
@@ -782,24 +838,28 @@ def _items_match_body(parsed_items, body):
             return body == plain[0]
         return body in plain or body == b''.join(plain)
 
-    n = len(parsed_items)
     target_len = len(body)
-    memo = {}
-
-    def match(idx, pos):
-        if idx == n:
-            return pos == target_len
-        state = (idx, pos)
-        if state in memo:
-            return memo[state]
-        for tok in parsed_items[idx][1]:
-            if body.startswith(tok, pos) and match(idx + 1, pos + len(tok)):
-                memo[state] = True
-                return True
-        memo[state] = False
-        return False
-
-    return match(0, 0)
+    positions = {0}
+    work = 0
+    for _, tokens in parsed_items:
+        next_positions = set()
+        for pos in positions:
+            for tok in tokens:
+                work += 1
+                if work > _MAX_ITEM_MATCH_STATES:
+                    raise AccessError('Antigravity structured user input exceeds verification budget.',
+                                      code='resource_exhausted')
+                if body.startswith(tok, pos):
+                    next_pos = pos + len(tok)
+                    if next_pos <= target_len:
+                        next_positions.add(next_pos)
+                        if len(next_positions) > _MAX_ITEM_MATCH_STATES:
+                            raise AccessError('Antigravity structured user input exceeds verification budget.',
+                                              code='resource_exhausted')
+        if not next_positions:
+            return False
+        positions = next_positions
+    return target_len in positions
 
 
 def _extract_native_media(raw_media_list):
@@ -816,13 +876,13 @@ def _extract_native_media(raw_media_list):
 
 
 def _attachment_only_public_text(media_pairs):
-    """Deterministic, path-free placeholder for verified attachment-only user turns (never raw user text)."""
+    """Deterministic, path-free placeholder for native SQLite-verified attachment-only user turns."""
     counts = Counter(mime for mime, _ in media_pairs)
     summary = ', '.join(f'{mime} x{cnt}' if cnt > 1 else mime for mime, cnt in sorted(counts.items()))
-    return f'[Attachment-only user message: {len(media_pairs)} attachment(s); {summary}]'
+    return f'[Attachment-only user message (native-verified): {len(media_pairs)} attachment(s); {summary}]'
 
 
-def _user_body(raw, text, *, status=3, transcript_media=()):
+def _user_body(raw, text, *, status=3, transcript_media=(), builtin_skills_root=None):
     # Tolerate benign artifact comments (field 7) and attachment metadata (field 9)
     # while enforcing all workspace-override (12, 13) and desktop-spec (18) invariants.
     user = Fields(raw, {2, 3, 7, 9, 12, 13, 18})
@@ -841,7 +901,8 @@ def _user_body(raw, text, *, status=3, transcript_media=()):
         # Checkpoint-compacted USER_INPUT: Antigravity clears field 2/12/13/18
         # while retaining field 3 items. Cross-check against transcript_full.
         spec = _desktop_spec(spec_raw) if spec_raw is not None else None
-        parsed_items = _parse_user_items(raw_items) if raw_items else []
+        parsed_items = _parse_user_items(raw_items, builtin_skills_root=builtin_skills_root) if raw_items else []
+        has_scope = any(is_scope for is_scope, _ in parsed_items)
         if body_mv is not None and len(body_mv) > 0:
             body = bytes(body_mv)
             if parsed_items:
@@ -854,7 +915,14 @@ def _user_body(raw, text, *, status=3, transcript_media=()):
             wrapped_match = _USER_REQUEST_WRAP.match(text)
             if wrapped_match:
                 inner = wrapped_match.group(1)
-                if inner == body or (inner.startswith(b'/') and inner.endswith(body)):
+                if inner == body:
+                    try:
+                        return True, body.decode('utf-8'), spec, True
+                    except UnicodeError:
+                        raise EvidenceIssue('native_visible_message_mismatch') from None
+                # Restrict legacy slash-prefix suffix compatibility strictly to plain-text-only items;
+                # structured scope items must match the complete public request byte-for-byte.
+                if not has_scope and inner.startswith(b'/') and inner.endswith(body):
                     try:
                         return True, inner.decode('utf-8'), spec, True
                     except UnicodeError:
@@ -880,7 +948,7 @@ def _user_body(raw, text, *, status=3, transcript_media=()):
                     except UnicodeError:
                         raise EvidenceIssue('native_visible_message_mismatch') from None
                 # Also tolerate legacy compacted plain-text suffix after a slash-command prefix inside <USER_REQUEST>.
-                if not any(is_scope for is_scope, _ in parsed_items):
+                if not has_scope:
                     joined = b''.join(toks[0] for _, toks in parsed_items)
                     if joined and inner.startswith(b'/') and inner.endswith(joined):
                         try:
@@ -951,7 +1019,7 @@ def _user_body(raw, text, *, status=3, transcript_media=()):
 
     body = bytes(body_mv)
     if raw_items:
-        parsed_items = _parse_user_items(raw_items)
+        parsed_items = _parse_user_items(raw_items, builtin_skills_root=builtin_skills_root)
         require(_items_match_body(parsed_items, body), 'native_visible_message_mismatch')
     try:
         public = body.decode('utf-8')
@@ -1109,7 +1177,8 @@ def _is_builtin_compact_input(slot_raw, pub_text):
 
 
 def _steps_iter(db, trajectory, native_id, count, messages, digest, birth, *,
-                is_running=False, manifest_indices=None, media_by_step=None, placeholder_only_steps=None):
+                is_running=False, manifest_indices=None, media_by_step=None,
+                placeholder_only_steps=None, builtin_skills_root=None):
     last_commit = birth
     last_created = birth
     require(0 < count <= MAX_STEPS, 'native_transcript_incomplete')
@@ -1256,6 +1325,7 @@ def _steps_iter(db, trajectory, native_id, count, messages, digest, birth, *,
                 try:
                     paired_prompt, pub_text, spec, was_compacted = _user_body(
                         slot_raw, raw_text, status=status, transcript_media=step_media,
+                        builtin_skills_root=builtin_skills_root,
                     )
                 except EvidenceIssue as exc:
                     if not exc.detail:
@@ -1342,11 +1412,13 @@ def _steps_iter(db, trajectory, native_id, count, messages, digest, birth, *,
 
 
 def _steps(db, trajectory, native_id, count, messages, digest, birth, *,
-           is_running=False, manifest_indices=None, media_by_step=None, placeholder_only_steps=None):
+           is_running=False, manifest_indices=None, media_by_step=None,
+           placeholder_only_steps=None, builtin_skills_root=None):
     return _drain(_steps_iter(
         db, trajectory, native_id, count, messages, digest, birth,
         is_running=is_running, manifest_indices=manifest_indices,
         media_by_step=media_by_step, placeholder_only_steps=placeholder_only_steps,
+        builtin_skills_root=builtin_skills_root,
     ))
 
 
@@ -1642,6 +1714,7 @@ def capture_iter(adapter, thread, *, excluded_related=()):
     manifest = []
     media_by_step = {}
     placeholder_only_steps = set()
+    builtin_skills_root = PurePosixPath(str(root.path)) / 'builtin' / 'skills'
     if patched or not hasattr(adapter, '_snapshot_iter'):
         projection = adapter._snapshot(thread, manifest)
     else:
@@ -1649,6 +1722,7 @@ def capture_iter(adapter, thread, *, excluded_related=()):
             thread, manifest,
             media_by_step=media_by_step,
             placeholder_only_steps=placeholder_only_steps,
+            include_attachment_placeholders=True,
         )
     # Reject corrupted or truncated transcripts; allow missing_steps (non-public
     # steps omitted by Antigravity) and unfinished_messages_omitted on active threads.
@@ -1684,6 +1758,7 @@ def capture_iter(adapter, thread, *, excluded_related=()):
             db, trajectory, thread.native_id, count, messages, digest, birth,
             is_running=is_running, manifest_indices=manifest_indices,
             media_by_step=media_by_step, placeholder_only_steps=placeholder_only_steps,
+            builtin_skills_root=builtin_skills_root,
         )
         yield {'phase': 'scanning'}
         discarded = verify_discarded_proposals(
@@ -1747,6 +1822,7 @@ def capture_iter(adapter, thread, *, excluded_related=()):
                 thread, [],
                 media_by_step=recheck_media,
                 placeholder_only_steps=recheck_placeholders,
+                include_attachment_placeholders=True,
             )
     else:
         if patched or not hasattr(adapter, 'snapshot_iter'):

@@ -250,18 +250,29 @@ class G1StructuredUserInputTests(unittest.TestCase):
         self.assertIn('steps[0]', obs.detail)
 
         # 2. Forbidden / unaudited scope subfields MUST fail closed as unsupported_format.
+        valid_skill_path = str(self._fixture().db_path.parent.parent / 'builtin' / 'skills' / 'demo_skill' / 'SKILL.md')
         bad_cases = [
             ('slash_argument_values_2', '/compact ',
              (_scope_slash('compact', extra_outer=((2, 'secret-arg'),)), _scope_text(' '))),
             ('slash_model_facing_text_2', '/compact ',
              (_scope_slash('compact', extra_info=((2, 'hidden prompt override'),)), _scope_text(' '))),
             ('slash_skill_forged_model_text', '/demo_skill ',
-             (_scope_slash('demo_skill', cmd_type=2, extra_info=(
+             (_scope_slash('demo_skill', cmd_type=2, icon='', extra_info=(
                  (2, 'FORGED PROMPT OVERRIDE'),
-                 (5, '/opt/skills/demo_skill/SKILL.md'),
+                 (5, valid_skill_path),
+             )), _scope_text(' '))),
+            ('slash_skill_missing_model_text', '/demo_skill ',
+             (_scope_slash('demo_skill', cmd_type=2, icon='', extra_info=(
+                 (5, valid_skill_path),
+             )), _scope_text(' '))),
+            ('slash_skill_outside_builtin_root', '/demo_skill ',
+             (_scope_slash('demo_skill', cmd_type=2, icon='', extra_info=(
+                 (2, '<SKILL>The user requested you read and use the "demo_skill" skill. The path to the skill file is:\n/opt/other/builtin/skills/demo_skill/SKILL.md</SKILL>'),
+                 (5, '/opt/other/builtin/skills/demo_skill/SKILL.md'),
              )), _scope_text(' '))),
             ('slash_skill_bad_def_path', '/demo_skill ',
-             (_scope_slash('demo_skill', cmd_type=2, extra_info=(
+             (_scope_slash('demo_skill', cmd_type=2, icon='', extra_info=(
+                 (2, '<SKILL>The user requested you read and use the "demo_skill" skill. The path to the skill file is:\n/opt/skills/demo_skill/not_skill.txt</SKILL>'),
                  (5, '/opt/skills/demo_skill/not_skill.txt'),
              )), _scope_text(' '))),
             ('slash_unaudited_info_6', '/compact ',
@@ -272,6 +283,14 @@ class G1StructuredUserInputTests(unittest.TestCase):
              (_scope_path(field_no=1, uri='file:///tmp/../etc/passwd'),)),
             ('path_remote_host_uri', '@[/etc/passwd]',
              (_scope_path(field_no=1, uri='file://remote-host/etc/passwd'),)),
+            ('path_conflicting_uri_vs_abs', '@[/workspace/a.md]',
+             (_scope_path(field_no=1, uri='file:///workspace/a.md', abs_path='/workspace/b.md'),)),
+            ('path_conflicting_map_target', '@[docs/specs]',
+             (_scope_path(field_no=2, uri='file:///workspace/alpha/docs/specs',
+                          rel_map=(('file:///workspace/other', 'docs/specs'),)),)),
+            ('path_empty_map_key', '@[docs/specs]',
+             (_scope_path(field_no=2, uri='file:///workspace/alpha/docs/specs',
+                          rel_map=(('', 'docs/specs'),)),)),
             ('link_control_char', '@[L:T]',
              (_scope_link('L\n', 'T'),)),
         ]
@@ -291,15 +310,104 @@ class G1StructuredUserInputTests(unittest.TestCase):
                     fx2.reader.snapshot_for_inheritance(fx2.thread)
                 self.assertEqual(exc.exception.code, 'unsupported_format', label)
 
+        # 3. Skill folder mismatch inside the real profile builtin/skills root MUST also fail closed.
+        fx3 = self._fixture()
+        mismatch_path = str(fx3.db_path.parent.parent / 'builtin' / 'skills' / 'other_skill' / 'SKILL.md')
+        mismatch_mft = (
+            f'<SKILL>The user requested you read and use the "demo_skill" skill. '
+            f'The path to the skill file is:\n{mismatch_path}</SKILL>'
+        )
+        m_body = '/demo_skill hi'
+        m_wrap = f'<USER_REQUEST>\n{m_body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'
+        _set_user_step(fx3, 0, FIRST, 0, body=m_body, items=(
+            _scope_slash('demo_skill', cmd_type=2, icon='', extra_info=((2, mismatch_mft), (5, mismatch_path))),
+            _scope_text(' hi'),
+        ))
+        fx3.db.execute('UPDATE gen_metadata SET data=? WHERE idx=0', (fx3.invocation(FIRST, 1, m_wrap, 0),))
+        fx3.db.commit()
+        fx3.logs[0]['content'] = m_wrap
+        fx3.write_logs()
+        self.assertEqual(fx3.result().reason, 'native_unsupported_scope_item')
+
+    def test_status5_structured_vs_plain_compacted_consistency_both_branches(self):
+        # Verify BOTH status=5 branches (body retained vs body omitted):
+        # - Structured items MUST match the complete <USER_REQUEST> byte-for-byte (reject extra slash prefix).
+        # - Legacy v0.5.8 plain-text-only compacted items retain slash-prefix suffix compatibility.
+        for retain_body in (True, False):
+            with self.subTest(retain_body=retain_body):
+                # 1. Structured chip + extra slash prefix in transcript MUST fail closed.
+                fx = self._fixture()
+                base_body = '@[Spec:Doc] check'
+                drifted_wrap = f'<USER_REQUEST>\n/extra {base_body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'
+                items = (_scope_link('Spec', 'Doc'), _scope_text(' check'))
+                _set_user_step(fx, 0, FIRST, 0, body=(base_body if retain_body else None), items=items, status=5)
+                fx.logs[0]['content'] = drifted_wrap
+                fx.write_logs()
+                obs = fx.result()
+                self.assertEqual(obs.state, 'unverified', (retain_body, obs))
+                self.assertEqual(obs.reason, 'native_visible_message_mismatch', (retain_body, obs))
+
+                # 2. Structured chip matching full transcript byte-for-byte MUST succeed.
+                exact_wrap = f'<USER_REQUEST>\n{base_body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'
+                fx.logs[0]['content'] = exact_wrap
+                fx.write_logs()
+                obs_ok = fx.result()
+                self.assertEqual(obs_ok.state, 'workspace_verified', (retain_body, obs_ok))
+                self.assertEqual(fx.reader.snapshot_for_inheritance(fx.thread).messages[0].text, base_body)
+
+                # 3. Legacy plain-text-only compacted step with slash prefix in transcript remains compatible.
+                fx_plain = self._fixture()
+                plain_body = 'follow up text'
+                plain_wrap = f'<USER_REQUEST>\n/plan {plain_body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'
+                _set_user_step(
+                    fx_plain, 0, FIRST, 0,
+                    body=(plain_body if retain_body else None),
+                    items=(_scope_text(plain_body),), status=5,
+                )
+                fx_plain.logs[0]['content'] = plain_wrap
+                fx_plain.write_logs()
+                obs_plain = fx_plain.result()
+                self.assertEqual(obs_plain.state, 'workspace_verified', (retain_body, obs_plain))
+                self.assertEqual(fx_plain.reader.snapshot_for_inheritance(fx_plain.thread).messages[0].text,
+                                 f'/plan {plain_body}')
+
+    def test_structured_item_matching_enforces_bounded_iterative_resource_limits(self):
+        from peters_mcp.agent_history_antigravity_native import _MAX_USER_ITEMS, _items_match_body
+
+        # 1. Exceeding _MAX_USER_ITEMS fails cleanly as resource_exhausted (zero RecursionError!).
+        fx = self._fixture()
+        too_many_count = _MAX_USER_ITEMS + 5
+        many_items = tuple(_scope_text('a') for _ in range(too_many_count))
+        many_body = 'a' * too_many_count
+        many_wrap = f'<USER_REQUEST>\n{many_body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'
+        _set_user_step(fx, 0, FIRST, 0, body=many_body, items=many_items, status=3)
+        fx.db.execute('UPDATE gen_metadata SET data=? WHERE idx=0', (fx.invocation(FIRST, 1, many_wrap, 0),))
+        fx.db.commit()
+        fx.logs[0]['content'] = many_wrap
+        fx.write_logs()
+        obs = fx.result()
+        self.assertEqual(obs.state, 'unverified')
+        self.assertEqual(obs.reason, 'resource_exhausted')
+        with self.assertRaises(AccessError) as exc:
+            fx.reader.snapshot_for_inheritance(fx.thread)
+        self.assertEqual(exc.exception.code, 'resource_exhausted')
+
+        # 2. Iterative matcher work-budget overflow raises resource_exhausted cleanly without recursion.
+        ambiguous = [(True, (b'a', b'aa', b'aaa', b'aaaa')) for _ in range(120)]
+        with self.assertRaises(AccessError) as work_exc:
+            _items_match_body(ambiguous, b'a' * 240)
+        self.assertEqual(work_exc.exception.code, 'resource_exhausted')
+
     def test_builtin_compact_checkpoint_execution_and_builtin_skill_slash_command(self):
         # Verify real Antigravity `/compact ` 2-step execution (USER_INPUT + CHECKPOINT,
         # executor termination_reason=9, invocations=0) AND built-in SKILL slash command (type=2)
+        # bound strictly under <antigravity_root>/builtin/skills/<folder>/SKILL.md,
         # while keeping non-compact termination_reason=9 strictly fail-closed.
         fx = self._fixture()
         third_exec = str(uuid.UUID(int=99))
 
-        # Turn 0 uses a built-in SKILL slash command (`type=2`) with exact <SKILL> template.
-        def_path = '/opt/antigravity/builtin/skills/demo_skill/SKILL.md'
+        # Turn 0 uses a built-in SKILL slash command (`type=2`) under the profile's builtin/skills/ dir.
+        def_path = str(fx.db_path.parent.parent / 'builtin' / 'skills' / 'demo_skill' / 'SKILL.md')
         skill_mft = (
             f'<SKILL>The user requested you read and use the "demo_skill" skill. '
             f'The path to the skill file is:\n{def_path}</SKILL>'
@@ -368,7 +476,7 @@ class G2PureAttachmentEndToEndTests(unittest.TestCase):
         ]
         media_json = [{'mime_type': m, 'uri': u} for m, u in media_pairs]
         media_protos = tuple(_media_proto(m, u) for m, u in media_pairs)
-        expected_placeholder = '[Attachment-only user message: 2 attachment(s); application/pdf, image/png]'
+        expected_placeholder = '[Attachment-only user message (native-verified): 2 attachment(s); application/pdf, image/png]'
 
         for form, transcript_content in (
             ('wrapped_empty', '<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>h</ADDITIONAL_METADATA>'),
@@ -415,6 +523,115 @@ class G2PureAttachmentEndToEndTests(unittest.TestCase):
                 self.assertNotIn('<USER_REQUEST>', read['entries'][0]['text'])
                 self.assertNotIn('/Users/alice', read['entries'][0]['text'])
                 self.assertNotIn('file:///', read['entries'][0]['text'])
+
+    def test_pure_attachment_three_real_paths_preserve_v058_static_exception_pin_and_distinguish_evidence(self):
+        # Verify ALL THREE real code paths on the exact same pure-attachment fixture (empty content + media):
+        # 1. v2 automatic inheritance: SQLite-verified 4 messages (step:0..3) with (native-verified) summary.
+        # 2. v2 approved v0.5.8 static exception pin: preserves exact original 3-message cut (step:1..3), ZERO silent expansion.
+        # 3. v1 explicit thread: remains readable (3 messages, transcript-only) without fabricating native-verified summary.
+        fx = self._fixture(live_clock=True)
+        media_pairs = [
+            ('image/png', 'file:///Users/alice/private-uploads/a.png'),
+            ('image/png', 'file:///Users/alice/private-uploads/b.png'),
+            ('application/pdf', 'file:///Users/alice/private-uploads/c.pdf'),
+        ]
+        media_json = [{'mime_type': m, 'uri': u} for m, u in media_pairs]
+        media_protos = tuple(_media_proto(m, u) for m, u in media_pairs)
+        _set_user_step(fx, 0, FIRST, 0, body=None, items=(), media=media_protos, status=3)
+        fx.db.execute(
+            'UPDATE gen_metadata SET data=? WHERE idx=0',
+            (fx.invocation(FIRST, 1, '<USER_REQUEST>\n\n</USER_REQUEST>', 0),),
+        )
+        fx.db.commit()
+        fx.logs[0]['content'] = ''
+        fx.logs[0]['media'] = media_json
+        fx.write_logs()
+        _write_jsonl(fx.transcript.with_name('transcript_full.jsonl'), fx.logs)
+
+        base = fx.project.parent
+        ag_root = fx.db_path.parent.parent
+        expected_native = '[Attachment-only user message (native-verified): 3 attachment(s); application/pdf, image/png x2]'
+
+        # Path 1: v2 automatic inheritance -> 4 messages including native-verified step:0.
+        _, _, _, _, _, legacy_auto, core_auto, actor = _build_v2_core(
+            base,
+            [{'id': 'alpha', 'name': 'Alpha', 'root': str(fx.project),
+              'directory_identity': persistent_identity(fx.project)}],
+            {'antigravity': {
+                'adapter': 'antigravity', 'root': str(ag_root), 'format': '2.33.0',
+                'enabled': True, 'instance_id': 'ag-auto',
+                'root_identity': persistent_identity(ag_root),
+            }},
+        )
+        self.addCleanup(legacy_auto.close)
+        found_auto = _drain(core_auto._find('alpha', '', '', 'antigravity', '', 10, actor, 'local'))
+        self.assertEqual(len(found_auto['threads']), 1)
+        read_auto = _drain(core_auto._read(found_auto['threads'][0]['thread_ref'], 'all', '', '', 20, 4000, actor, 'local'))
+        self.assertEqual(len(read_auto['entries']), 4)
+        self.assertEqual(read_auto['entries'][0]['text'], expected_native)
+
+        # Path 2: v2 approved v0.5.8 static exception pin (same identity/revision as ordinary snapshot!).
+        # Ordinary snapshot yields 3 messages (steps 1, 2, 3) — exact v0.5.8 projection.
+        ordinary_proj = fx.reader.snapshot(fx.thread)
+        self.assertEqual([m.position for m in ordinary_proj.messages], ['step:1', 'step:2', 'step:3'])
+        proj_fp = Catalog._from_document({'projects': [
+            {'id': 'alpha', 'name': 'Alpha', 'root': str(fx.project),
+             'directory_identity': persistent_identity(fx.project)},
+        ]}, unified=True).repositories.discover_all()['alpha']['fingerprint']
+        _, _, _, _, _, legacy_pin, core_pin, actor_pin = _build_v2_core(
+            base,
+            [{'id': 'alpha', 'name': 'Alpha', 'root': str(fx.project),
+              'directory_identity': persistent_identity(fx.project)}],
+            {'antigravity': {
+                'adapter': 'antigravity', 'root': str(ag_root), 'format': '2.33.0',
+                'enabled': True, 'instance_id': 'ag-pin',
+                'root_identity': persistent_identity(ag_root),
+                'exceptions': {
+                    SESSION: {
+                        'project_id': 'alpha',
+                        'source_identity': ordinary_proj.identity,
+                        'source_revision': ordinary_proj.revision,
+                        'project_fingerprint': proj_fp,
+                    },
+                },
+            }},
+        )
+        self.addCleanup(legacy_pin.close)
+        found_pin = _drain(core_pin._find('alpha', '', '', 'antigravity', '', 10, actor_pin, 'local'))
+        self.assertEqual(len(found_pin['threads']), 1)
+        read_pin = _drain(core_pin._read(found_pin['threads'][0]['thread_ref'], 'all', '', '', 20, 4000, actor_pin, 'local'))
+        self.assertEqual(len(read_pin['entries']), 3)
+        self.assertNotIn('native-verified', json.dumps(read_pin))
+
+        # Path 3: v1 explicit thread -> continues to work cleanly as transcript-only (3 messages, no native-verified claim).
+        v1_policy_path = base / 'v1-media-policy.json'
+        v1_policy_path.write_text(json.dumps({
+            'version': 1,
+            'sources': {
+                'antigravity': {
+                    'adapter': 'antigravity', 'format': '2.33.0', 'root': str(ag_root),
+                    'enabled': True, 'inherit_projects': False,
+                    'actors': {'local': ['alpha']},
+                    'threads': {SESSION: 'alpha'},
+                    'denied_threads': [],
+                },
+            },
+        }))
+        v1_policy = AgentPolicy(v1_policy_path, mode='v1')
+        v1_scratch = base / 'v1-media-scratch'
+        v1_scratch.mkdir(mode=0o700)
+        v1_policy.scratch = v1_scratch
+        v1_policy.scratch_identity = SourceRoot(v1_scratch).identity
+        v1_cat = Catalog([Project(id='alpha', name='Alpha', root=fx.project)])
+        v1_cat.set_agent_history_policy(v1_policy)
+        v1_legacy = HistoryAccess(catalog=v1_cat)
+        self.addCleanup(v1_legacy.close)
+        v1_core = AgentHistoryCore(v1_policy, v1_cat, v1_legacy, secrets.token_bytes(32))
+        found_v1 = _drain(v1_core._find('alpha', '', '', 'antigravity', '', 10, actor, 'local'))
+        self.assertEqual(len(found_v1['threads']), 1)
+        read_v1 = _drain(v1_core._read(found_v1['threads'][0]['thread_ref'], 'all', '', '', 20, 4000, actor, 'local'))
+        self.assertEqual(len(read_v1['entries']), 3)
+        self.assertNotIn('native-verified', json.dumps(read_v1))
 
     def test_pure_attachment_negative_controls_and_status5_pruned_fail_closed(self):
         media_json = [{'mime_type': 'image/png', 'uri': 'file:///tmp/synthetic.png'}]
@@ -711,7 +928,17 @@ class G6V2LifecycleAndContentFreeDiagnoseTests(unittest.TestCase):
         self.assertEqual(collected[0]['text'], body0)
         self.assertEqual(len(collected), 4)
 
-        # 4. Local content-free `diagnose_project` on a redline-blocked session (inject field 41).
+        # 4. Local read-only, bounded, path-safe `diagnose_project` (ZERO mutations to generations/observed.json!).
+        def _snapshot_tree_digests(root_dir: Path):
+            import hashlib
+            return {
+                str(p.relative_to(root_dir)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(root_dir.rglob('*')) if p.is_file()
+            }
+
+        gen_dir = descriptor.parent / 'generations'
+        before_gen_tree = _snapshot_tree_digests(gen_dir)
+
         secret_title = 'SECRET_TITLE_CANARY_DO_NOT_LEAK'
         fx.index.execute('UPDATE conversation_summaries SET title=? WHERE conversation_id=?', (secret_title, SESSION))
         fx.index.commit()
@@ -720,9 +947,11 @@ class G6V2LifecycleAndContentFreeDiagnoseTests(unittest.TestCase):
         fx.db.commit()
 
         diag = diagnose_project(descriptor, projects=['alpha'], sources=['antigravity'])
+        self.assertEqual(_snapshot_tree_digests(gen_dir), before_gen_tree)
         diag_json = json.dumps(diag, ensure_ascii=False)
         entry = diag['projects']['alpha']['antigravity']
         self.assertFalse(entry['coverage_complete'])
+        self.assertFalse(entry['diagnostic_truncated'])
         self.assertEqual(entry['verified_threads'], 0)
         self.assertEqual(entry['reason_counts'], {'native_prompt_override_unverified': 1})
         self.assertEqual(len(entry['items']), 1)
@@ -735,7 +964,26 @@ class G6V2LifecycleAndContentFreeDiagnoseTests(unittest.TestCase):
         self.assertNotIn(SESSION, diag_json)
         self.assertNotIn(str(fx.project), diag_json)
 
-        # Also verify CLI `diagnose` entrypoint works cleanly.
+        # Verify bounded Pass 2 truncation reports honestly when unverified candidates exceed budget.
+        second_unverified = str(uuid.UUID(int=777))
+        fx.index.execute(
+            "INSERT INTO conversation_summaries VALUES(?,?,?,?, '',0,?,4,0,0,'CASCADE_RUN_STATUS_IDLE')",
+            (second_unverified, 'Second unverified thread', fx.log_time, json.dumps([fx.project.as_uri()]), PROJECT),
+        )
+        fx.index.commit()
+        diag_capped = diagnose_project(
+            descriptor, projects=['alpha'], sources=['antigravity'], max_inspect_candidates=1,
+        )
+        capped_entry = diag_capped['projects']['alpha']['antigravity']
+        self.assertTrue(capped_entry['diagnostic_truncated'])
+        self.assertEqual(capped_entry['diagnostic_truncation_reason'], 'candidate_limit')
+        self.assertEqual(capped_entry['inspected_unverified_candidates'], 1)
+        self.assertEqual(capped_entry['remaining_unverified_candidates'], 1)
+        self.assertEqual(_snapshot_tree_digests(gen_dir), before_gen_tree)
+        fx.index.execute('DELETE FROM conversation_summaries WHERE conversation_id=?', (second_unverified,))
+        fx.index.commit()
+
+        # Also verify CLI `diagnose` entrypoint works cleanly AND never leaks private parent path on missing dir!
         proc = subprocess.run(
             [sys.executable, '-B', '-m', 'peters_mcp.agent_history_admin', 'diagnose',
              '--descriptor', str(descriptor), '--project', 'alpha', '--source', 'antigravity'],
@@ -745,6 +993,18 @@ class G6V2LifecycleAndContentFreeDiagnoseTests(unittest.TestCase):
         cli_diag = json.loads(proc.stdout)
         self.assertEqual(cli_diag['projects']['alpha']['antigravity']['reason_counts'],
                          {'native_prompt_override_unverified': 1})
+        self.assertEqual(_snapshot_tree_digests(gen_dir), before_gen_tree)
+
+        missing_parent = base / 'private-removed-parent-canary'
+        missing_proc = subprocess.run(
+            [sys.executable, '-B', '-m', 'peters_mcp.agent_history_admin', 'diagnose',
+             '--descriptor', str(missing_parent / 'policy.json')],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(missing_proc.returncode, 1)
+        self.assertNotIn('private-removed-parent-canary', missing_proc.stderr)
+        self.assertNotIn('Traceback', missing_proc.stderr)
 
         # 5. Revoke via denied_threads -> find excludes and old thread_ref read fails with unauthorized.
         fx.db.execute('UPDATE executor_metadata SET data=? WHERE idx=0', (fx.executor(FIRST, 1),))

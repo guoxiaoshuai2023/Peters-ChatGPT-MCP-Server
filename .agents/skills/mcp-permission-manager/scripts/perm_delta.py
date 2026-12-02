@@ -68,24 +68,311 @@ def sha256_canonical(obj: Any) -> str:
     return sha256_bytes(raw)
 
 
+PROFILE_ENV_VAR = "PETERS_MCP_HOST_PROFILE"
+PROFILE_POINTER_REL = Path(".agents") / "host-profile-path.local.json"
+
+
 def discover_profile(explicit: str | None) -> Path:
+    """Resolve host-profile.local.json deterministically without guessing on ambiguity.
+
+    Precedence:
+      1. Explicit `--profile <path>`
+      2. Explicit environment variable `PETERS_MCP_HOST_PROFILE`
+      3. Local workspace binding file `.agents/host-profile-path.local.json`
+         (`{"profile_path": "/abs/path/to/host-profile.local.json"}`) in cwd or up to 4 parents
+      4. Unique auto-discovered candidate across cwd/4 parents (`private/host-profile.local.json`,
+         `host-profile.local.json`) and 1-level `~/Library/Application Support/*/` roots.
+         If multiple distinct candidates exist, fails closed rather than guessing.
+    """
     if explicit:
         p = Path(explicit).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"Host profile not found: {p}")
         return p
 
+    env_raw = (os.environ.get(PROFILE_ENV_VAR) or "").strip()
+    if env_raw:
+        p = Path(env_raw).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"Host profile configured via {PROFILE_ENV_VAR} not found: {p}"
+            )
+        return p
+
     cwd = Path.cwd().resolve()
-    candidates: list[Path] = []
-    for base in (cwd, *list(cwd.parents)[:4]):
-        candidates.append(base / "private" / "host-profile.local.json")
-        candidates.append(base / "host-profile.local.json")
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
+    ancestors = [cwd, *list(cwd.parents)[:4]]
+
+    # 3) Explicit workspace pointer file(s)
+    pointer_targets: dict[Path, Path] = {}
+    for base in ancestors:
+        ptr = base / PROFILE_POINTER_REL
+        if ptr.is_file():
+            data = json.loads(ptr.read_text(encoding="utf-8"))
+            raw_target = (data.get("profile_path") or "").strip() if isinstance(data, dict) else ""
+            if not raw_target:
+                raise ValueError(f"Invalid host profile binding file {ptr}: expected non-empty 'profile_path'")
+            tp = Path(raw_target).expanduser()
+            if not tp.is_absolute():
+                tp = (ptr.parent / tp).resolve()
+            else:
+                tp = tp.resolve()
+            if not tp.is_file():
+                raise FileNotFoundError(f"Host profile bound by {ptr} not found: {tp}")
+            pointer_targets[tp] = ptr
+    if len(pointer_targets) == 1:
+        return next(iter(pointer_targets.keys()))
+    if len(pointer_targets) > 1:
+        listed = ", ".join(f"{tp} (via {ptr})" for tp, ptr in sorted(pointer_targets.items()))
+        raise RuntimeError(
+            f"Ambiguous host profile binding files found ({listed}); pass --profile or set {PROFILE_ENV_VAR}"
+        )
+
+    # 4) Bounded safe auto-discovery (fail closed on multiple candidates)
+    found_set: set[Path] = set()
+    for base in ancestors:
+        for cand in (base / "private" / "host-profile.local.json", base / "host-profile.local.json"):
+            try:
+                if cand.is_file():
+                    found_set.add(cand.resolve())
+            except OSError:
+                continue
+
+    app_support = Path.home() / "Library" / "Application Support"
+    if app_support.is_dir():
+        try:
+            for entry in sorted(app_support.iterdir()):
+                try:
+                    if not entry.is_dir():
+                        continue
+                    for cand in (entry / "host-profile.local.json", entry / "private" / "host-profile.local.json"):
+                        if cand.is_file():
+                            found_set.add(cand.resolve())
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    found = sorted(found_set)
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        listed = ", ".join(str(p) for p in found)
+        raise RuntimeError(
+            f"Multiple host-profile.local.json candidates found ({listed}); refusing to guess. "
+            f"Pass --profile <path>, set {PROFILE_ENV_VAR}, or bind {PROFILE_POINTER_REL}."
+        )
     raise FileNotFoundError(
-        "Could not auto-discover host-profile.local.json; pass --profile /path/to/host-profile.local.json"
+        "Could not auto-discover host-profile.local.json; pass --profile /path/to/host-profile.local.json, "
+        f"set {PROFILE_ENV_VAR}, or create {PROFILE_POINTER_REL}."
     )
+
+
+def _inspect_runtime_adapter_capabilities(
+    runtime_dir: Path,
+    python_bin: str,
+) -> dict[str, dict[str, Any]]:
+    """Query actual local runtime package adapter `supports_inheritance` flags (read-only)."""
+    code = r"""
+import importlib, json
+out = {
+    "codex": {"adapter": "codex", "supports_v1_inheritance": True, "source": "legacy_history_access_v1"},
+}
+for adapter_name, mod_name in (
+    ("antigravity", "peters_mcp.agent_history_antigravity"),
+    ("codeg", "peters_mcp.agent_history_codeg"),
+    ("deepseek_harness", "peters_mcp.agent_history_deepseek"),
+):
+    try:
+        mod = importlib.import_module(mod_name)
+        cls = getattr(mod, "Adapter", None)
+        if cls is None:
+            out[adapter_name] = {"adapter": adapter_name, "supports_v1_inheritance": None, "error": "missing_Adapter"}
+        else:
+            out[adapter_name] = {
+                "adapter": adapter_name,
+                "supports_v1_inheritance": bool(getattr(cls, "supports_inheritance", True)),
+                "module": mod_name,
+            }
+    except Exception as exc:
+        out[adapter_name] = {"adapter": adapter_name, "supports_v1_inheritance": None, "error": str(exc)}
+print(json.dumps(out, ensure_ascii=False))
+"""
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(runtime_dir.expanduser().resolve())
+    proc = subprocess.run(
+        [python_bin, "-B", "-c", code],
+        cwd=str(runtime_dir.expanduser().resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to inspect local runtime adapter capabilities from {runtime_dir}: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    return json.loads(proc.stdout)
+
+
+def _adapter_supports_v1_inheritance(
+    adapter_caps: dict[str, dict[str, Any]] | None,
+    source_id: str,
+    adapter_name: str | None = None,
+) -> bool | None:
+    if not adapter_caps:
+        return None
+    key = adapter_name or ("deepseek_harness" if source_id == "deepseek" else source_id)
+    entry = adapter_caps.get(key)
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get("supports_v1_inheritance")
+    return val if isinstance(val, bool) else None
+
+
+def _check_v1_candidate_inheritance_compatibility(
+    before_agent_doc: dict[str, Any] | None,
+    after_agent_doc: dict[str, Any] | None,
+    adapter_caps: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str]]:
+    """Block unfulfillable v1 `inherit_projects=true` transitions on adapters with `supports_inheritance=False`.
+
+    Returns `(blocking_errors, advisory_warnings)`:
+    - Blocks newly enabling `inherit_projects=true` on an unsupported adapter (or dropping explicit
+      threads while relying on `inherit_projects=true`), preserving approved explicit thread grants.
+    - Allows intentional pure revocation (`inherit_projects=false` or `enabled=false`).
+    - Allows supported adapters (`supports_v1_inheritance == True`, e.g. codex/codeg/deepseek_harness).
+    - If a host is ALREADY configured with `enabled=true, inherit_projects=true` on an unsupported
+      adapter and the candidate does not remove explicit threads (e.g. editing an unrelated file),
+      does not block or auto-restore/expand permissions — emits a truthful advisory warning instead.
+    """
+    blocking: list[str] = []
+    warnings: list[str] = []
+    before_sources = (before_agent_doc or {}).get("sources") if isinstance(before_agent_doc, dict) else {}
+    after_sources = (after_agent_doc or {}).get("sources") if isinstance(after_agent_doc, dict) else {}
+    if not isinstance(before_sources, dict):
+        before_sources = {}
+    if not isinstance(after_sources, dict):
+        after_sources = {}
+
+    for sid, after_src in sorted(after_sources.items()):
+        if not isinstance(after_src, dict):
+            continue
+        adapter_name = str(after_src.get("adapter") or ("deepseek_harness" if sid == "deepseek" else sid))
+        supports = _adapter_supports_v1_inheritance(adapter_caps, sid, adapter_name)
+        if supports is True:
+            continue
+        before_src = before_sources.get(sid) if isinstance(before_sources.get(sid), dict) else None
+        before_enabled = bool(before_src and before_src.get("enabled"))
+        before_inherit = bool(before_src and before_src.get("inherit_projects"))
+        before_threads = set(str(k) for k in ((before_src or {}).get("threads") or {}).keys())
+        after_enabled = bool(after_src.get("enabled"))
+        after_inherit = bool(after_src.get("inherit_projects"))
+        after_threads = set(str(k) for k in (after_src.get("threads") or {}).keys())
+        removed_threads = sorted(before_threads - after_threads)
+
+        if after_enabled and after_inherit:
+            if (not (before_enabled and before_inherit)) or removed_threads:
+                blocking.append(
+                    f"v1_unsupported_inheritance_transition:{sid} "
+                    f"(local runtime adapter {adapter_name!r} declares supports_inheritance={supports!r}; "
+                    "in v1 non-unified policy, threads removed from explicit `threads` cannot be read via "
+                    "inherit_projects. Preserve approved explicit thread IDs, or for intentional pure "
+                    f"revocation set inherit_projects=false or enabled=false; removed_explicit_threads={removed_threads})"
+                )
+            else:
+                warnings.append(
+                    f"v1_unsupported_inheritance_already_active:{sid} "
+                    f"(local runtime adapter {adapter_name!r} declares supports_inheritance={supports!r}; "
+                    f"v1 non-unified policy only loads explicit threads (current explicit_thread_count={len(after_threads)}). "
+                    "Not auto-restoring or expanding permissions.)"
+                )
+    return blocking, warnings
+
+
+def _inspect_acceptance_view_staleness(
+    state_dir: Path,
+    host_id: str,
+    targets_path: Path,
+    targets_doc: dict[str, Any] | None,
+    cached_snap: dict[str, Any] | None,
+    profile_path: Path,
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Summarize provenance and potential staleness of local rendered acceptance-targets.json."""
+    rendered_at = (targets_doc or {}).get("rendered_at_utc") if isinstance(targets_doc, dict) else None
+    rendered_dt = _parse_utc(rendered_at)
+    targets_host = None
+    if isinstance(targets_doc, dict):
+        for h in targets_doc.get("hosts") or []:
+            if h.get("host_id") == host_id:
+                targets_host = h
+                break
+
+    ledger_dir = state_dir / "acceptance" / host_id
+    event_count = 0
+    latest_event_dt: datetime | None = None
+    latest_event_utc: str | None = None
+    if ledger_dir.is_dir():
+        for fp in sorted(ledger_dir.glob("*.json")):
+            if not fp.is_file():
+                continue
+            event_count += 1
+            ev_dt: datetime | None = None
+            ev_utc: str | None = None
+            try:
+                ev = json.loads(fp.read_text(encoding="utf-8"))
+                ev_utc = ev.get("recorded_at_utc") or ev.get("verified_at_utc")
+                ev_dt = _parse_utc(ev_utc)
+            except Exception:
+                ev_dt = None
+            if ev_dt is None:
+                try:
+                    ev_dt = datetime.fromtimestamp(fp.stat().st_mtime, tz=timezone.utc)
+                    ev_utc = ev_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                except OSError:
+                    pass
+            if ev_dt is not None and (latest_event_dt is None or ev_dt > latest_event_dt):
+                latest_event_dt = ev_dt
+                latest_event_utc = ev_utc
+
+    reasons: list[str] = []
+    if targets_doc is None:
+        reasons.append("local_acceptance_targets_missing")
+    else:
+        if latest_event_dt is not None and (rendered_dt is None or latest_event_dt > rendered_dt):
+            reasons.append("ledger_has_newer_events_than_local_render")
+        if cached_snap and targets_host:
+            if (
+                cached_snap.get("self_sha256")
+                and targets_host.get("snapshot_self_sha256")
+                and cached_snap.get("self_sha256") != targets_host.get("snapshot_self_sha256")
+            ):
+                reasons.append("local_render_snapshot_differs_from_published_snapshot")
+
+    py = profile.get("python_bin") or "python3"
+    repo = profile.get("repo_dir") or "<REPO_DIR>"
+    return {
+        "source": "local_rendered_cache",
+        "targets_path": str(targets_path),
+        "exists": targets_doc is not None,
+        "rendered_at_utc": rendered_at,
+        "rendered_snapshot_seq": (targets_host or {}).get("snapshot_seq"),
+        "rendered_snapshot_self_sha256": (targets_host or {}).get("snapshot_self_sha256"),
+        "ledger_event_count_for_host": event_count,
+        "latest_ledger_event_utc": latest_event_utc,
+        "may_be_stale_vs_ledger": bool(reasons),
+        "staleness_reasons": reasons,
+        "refresh_command": (
+            f'PYTHONDONTWRITEBYTECODE=1 "{py}" -B "{repo}/ops/mcp_ops.py" render --profile "{profile_path}"'
+        ),
+        "note": (
+            "Authorization baseline is live_verified_readonly, whereas acceptance_counts and "
+            "pending_targets_for_host are sampled from local rendered acceptance-targets.json. "
+            "Run `ops/mcp_ops.py render --profile <PROFILE>` (or `status --refresh-acceptance-view`) "
+            "before reporting latest acceptance verdicts after recording or syncing events."
+        ),
+    }
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -460,6 +747,7 @@ def extract_v1_policy_context(
     runtime_dir: Path,
     *,
     bound_snapshot: dict[str, Any] | None = None,
+    adapter_capabilities: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Read-only extraction of structural v1 authorization sets (ZERO conversation bodies).
 
@@ -489,6 +777,7 @@ def extract_v1_policy_context(
         "sources": {},
         "projects_exclude": {},
         "registered_nonlegacy_sources": [],
+        "adapter_capabilities": adapter_capabilities or {},
     }
     if bound_snapshot is not None:
         ctx["binding"] = {
@@ -511,6 +800,9 @@ def extract_v1_policy_context(
                 ctx["projects_exclude"][pid] = list(p.get("exclude") or [])
 
     # Codex v1
+    codex_supports = _adapter_supports_v1_inheritance(adapter_capabilities, "codex", "codex")
+    if codex_supports is None:
+        codex_supports = True
     if hist_cfg and hist_cfg.is_file():
         hdoc = load_json(hist_cfg)
         denied = set(str(x) for x in (hdoc.get("denied_threads") or []))
@@ -531,6 +823,7 @@ def extract_v1_policy_context(
             "registered": True,
             "enabled": bool(hdoc.get("inherit_projects") or by_proj or unscoped),
             "inherit_projects": bool(hdoc.get("inherit_projects", False)),
+            "supports_v1_inheritance": codex_supports,
             "denied_threads_sha256": sorted(sha256_bytes(x.encode("utf-8")) for x in denied),
             "explicit_threads_by_project": {
                 pid: sorted(set(tids)) for pid, tids in sorted(by_proj.items())
@@ -542,6 +835,7 @@ def extract_v1_policy_context(
             "registered": False,
             "enabled": False,
             "inherit_projects": False,
+            "supports_v1_inheritance": codex_supports,
             "denied_threads_sha256": [],
             "explicit_threads_by_project": {},
             "unscoped_explicit_threads": [],
@@ -555,11 +849,13 @@ def extract_v1_policy_context(
     ctx["registered_nonlegacy_sources"] = sorted(agent_sources.keys())
     for sid in ("antigravity", "codeg", "deepseek"):
         raw = agent_sources.get(sid)
+        default_adapter = "deepseek_harness" if sid == "deepseek" else sid
         if not isinstance(raw, dict):
             ctx["sources"][sid] = {
                 "registered": False,
                 "enabled": False,
                 "inherit_projects": False,
+                "supports_v1_inheritance": _adapter_supports_v1_inheritance(adapter_capabilities, sid, default_adapter),
                 "actors": {},
                 "explicit_threads_by_project": {},
                 "denied_threads_sha256": [],
@@ -576,13 +872,15 @@ def extract_v1_policy_context(
         for actor, plist in (raw.get("actors") or {}).items():
             if isinstance(plist, list):
                 actors_norm[sha256_bytes(str(actor).encode("utf-8"))[:16]] = sorted(set(str(x) for x in plist))
+        adapter_name = str(raw.get("adapter") or default_adapter)
         ctx["sources"][sid] = {
             "registered": True,
-            "adapter": raw.get("adapter"),
+            "adapter": adapter_name,
             "format": raw.get("format"),
             "links": raw.get("links") or {},
             "enabled": bool(raw.get("enabled", False)),
             "inherit_projects": bool(raw.get("inherit_projects", False)),
+            "supports_v1_inheritance": _adapter_supports_v1_inheritance(adapter_capabilities, sid, adapter_name),
             "actors": actors_norm,
             "explicit_threads_by_project": {
                 pid: sorted(set(tids)) for pid, tids in sorted(by_proj_s.items())
@@ -602,6 +900,24 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
     plist_info = parse_plist_flags(plist_path)
     flags = plist_info.get("flags") or {}
+
+    if bool(getattr(args, "refresh_acceptance_view", False)):
+        repo_dir = Path(profile["repo_dir"]).expanduser().resolve()
+        py = profile["python_bin"]
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        rproc = subprocess.run(
+            [py, "-B", str(repo_dir / "ops" / "mcp_ops.py"), "render", "--profile", str(profile_path)],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if rproc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to refresh local acceptance view via `ops/mcp_ops.py render`: "
+                f"{(rproc.stderr or rproc.stdout).strip()}"
+            )
 
     snap_path = state_dir / "hosts" / host_id / "snapshot.json"
     cached_snap = load_json(snap_path) if snap_path.is_file() else None
@@ -709,7 +1025,19 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     projects_summary, sources_summary, caps_summary = _summarize_snapshot_fields(active_snap)
     policy_mode = (active_snap.get("policy") or {}).get("mode") or flags.get("--history-policy-mode") or "v1"
-    v1_ctx = extract_v1_policy_context(flags, runtime_dir) if policy_mode != "v2" else None
+    adapter_caps: dict[str, dict[str, Any]] | None = None
+    v1_runtime_warnings: list[str] = []
+    if policy_mode != "v2":
+        adapter_caps = _inspect_runtime_adapter_capabilities(runtime_dir, profile["python_bin"])
+        v1_ctx = extract_v1_policy_context(flags, runtime_dir, adapter_capabilities=adapter_caps)
+        agent_cfg_p = Path(flags["--agent-history-config"]).expanduser().resolve() if flags.get("--agent-history-config") else None
+        if agent_cfg_p and agent_cfg_p.is_file():
+            cur_agent_doc = load_json(agent_cfg_p)
+            _, v1_runtime_warnings = _check_v1_candidate_inheritance_compatibility(
+                cur_agent_doc, cur_agent_doc, adapter_caps
+            )
+    else:
+        v1_ctx = None
 
     host_counts = None
     pending_for_host = []
@@ -729,6 +1057,10 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     "current_status": t.get("current_status"),
                     "stale_reasons": t.get("stale_reasons") or [],
                 })
+
+    acceptance_view_source = _inspect_acceptance_view_staleness(
+        state_dir, host_id, targets_path, targets_doc, cached_snap, profile_path, profile
+    )
 
     result = {
         "ok": True,
@@ -777,6 +1109,9 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "sources": sources_summary,
         "capabilities": caps_summary,
         "v1_registered_nonlegacy_sources": (v1_ctx or {}).get("registered_nonlegacy_sources") if v1_ctx else None,
+        "v1_adapter_capabilities": adapter_caps,
+        "v1_runtime_warnings": v1_runtime_warnings,
+        "acceptance_view_source": acceptance_view_source,
         "acceptance_counts": host_counts,
         "pending_targets_for_host": pending_for_host,
     }
@@ -784,16 +1119,26 @@ def cmd_status(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    """Capture verified live read-only snapshot (+ v1 structural policy context) into a verified private dir."""
+    """Capture verified live snapshot (+ bound v1 policy context) into a verified private dir.
+
+    When `--freeze-published` is passed (post-`ops/mcp_ops.py refresh` anchor freeze), verifies
+    zero live drift against the published `$STATE_DIR/hosts/$HOST_ID/snapshot.json` and freezes
+    the EXACT published snapshot, matching `acceptance-targets.json`, and (on v1) a strictly
+    bound `v1-policy-context.json` referencing that same `snapshot_self_sha256` so `plan-delta`
+    and `ops/mcp_ops.py record --snapshot-file` share one exact verified anchor.
+    """
     profile_path = discover_profile(args.profile)
     profile = load_json(profile_path)
     host_id = profile["host_id"]
+    state_dir = Path(profile["state_dir"]).expanduser().resolve()
+    output_dir = Path(profile["output_dir"]).expanduser().resolve()
     runtime_dir = Path(profile["runtime_dir"]).expanduser().resolve()
     plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
     plist_info = parse_plist_flags(plist_path)
     flags = plist_info.get("flags") or {}
 
     skip_live = bool(getattr(args, "_skip_live_service_checks", False))
+    freeze_published = bool(getattr(args, "freeze_published", False))
     out_dir = verify_private_write_destination(
         profile,
         Path(args.out_dir),
@@ -806,14 +1151,49 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
         profile,
         skip_live_service_checks=skip_live,
     )
-    snap = res["snapshot"]
+    live_snap = res["snapshot"]
     if (
-        snap.get("host_id") != host_id
-        or (snap.get("health") or {}).get("ok") is not True
-        or (snap.get("runtime") or {}).get("runtime_binding_verified") is not True
-        or (snap.get("boundary_check") or {}).get("scope_verified") is not True
+        live_snap.get("host_id") != host_id
+        or (live_snap.get("health") or {}).get("ok") is not True
+        or (live_snap.get("runtime") or {}).get("runtime_binding_verified") is not True
+        or (live_snap.get("boundary_check") or {}).get("scope_verified") is not True
     ):
         raise RuntimeError("Refusing capture-baseline: live inspection did not verify host/health/binding/scope")
+
+    targets_doc_to_freeze: dict[str, Any] | None = None
+    if freeze_published:
+        pub_path = state_dir / "hosts" / host_id / "snapshot.json"
+        if not pub_path.is_file():
+            raise FileNotFoundError(
+                f"Published snapshot not found at {pub_path}; run `ops/mcp_ops.py refresh --profile {profile_path}` first"
+            )
+        pub_snap = load_json(pub_path)
+        if not _verify_self_sha256(pub_snap):
+            raise RuntimeError(f"Refusing --freeze-published: invalid self_sha256 in {pub_path}")
+        cmp_res = _compare_cache_to_live(pub_snap, live_snap, host_id)
+        if not cmp_res.get("cache_matches_live"):
+            raise RuntimeError(
+                f"Refusing --freeze-published: published snapshot #{pub_snap.get('snapshot_seq')} drifted from live "
+                f"host state (drift_fields={cmp_res.get('drift_fields')}, issues={cmp_res.get('issues')}); "
+                "re-run `ops/mcp_ops.py refresh` first"
+            )
+        snap = pub_snap
+        targets_src = output_dir / "acceptance-targets.json"
+        if targets_src.is_file():
+            tdoc = load_json(targets_src)
+            matched_host = next((h for h in (tdoc.get("hosts") or []) if h.get("host_id") == host_id), None)
+            if (
+                matched_host is None
+                or matched_host.get("snapshot_self_sha256") != pub_snap.get("self_sha256")
+                or matched_host.get("snapshot_seq") != pub_snap.get("snapshot_seq")
+            ):
+                raise RuntimeError(
+                    "Refusing --freeze-published: local acceptance-targets.json does not match published "
+                    f"snapshot #{pub_snap.get('snapshot_seq')}; run `ops/mcp_ops.py render --profile {profile_path}` first"
+                )
+            targets_doc_to_freeze = tdoc
+    else:
+        snap = live_snap
 
     prefix = args.prefix or "before"
     snap_out = write_private_json_verified(
@@ -823,9 +1203,32 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
         overwrite=bool(args.overwrite),
         skip_live_service_checks=skip_live,
     )
-    ctx = extract_v1_policy_context(flags, runtime_dir, bound_snapshot=snap)
+    targets_out: Path | None = None
+    if targets_doc_to_freeze is not None:
+        targets_out = write_private_json_verified(
+            profile,
+            out_dir / f"{prefix}-targets.json",
+            targets_doc_to_freeze,
+            overwrite=bool(args.overwrite),
+            skip_live_service_checks=skip_live,
+        )
+
+    policy_mode = (snap.get("policy") or {}).get("mode") or flags.get("--history-policy-mode") or "v1"
+    adapter_caps = (
+        _inspect_runtime_adapter_capabilities(runtime_dir, profile["python_bin"])
+        if policy_mode != "v2"
+        else None
+    )
+    ctx = extract_v1_policy_context(
+        flags, runtime_dir, bound_snapshot=snap, adapter_capabilities=adapter_caps
+    )
     ctx_out: Path | None = None
     if ctx is not None:
+        ok_ctx, errs_ctx = _validate_v1_context_against_snapshot(ctx, snap, prefix)
+        if not ok_ctx:
+            raise RuntimeError(
+                f"Refusing capture-baseline: extracted v1 policy context does not match snapshot ({errs_ctx})"
+            )
         ctx_out = write_private_json_verified(
             profile,
             out_dir / f"{prefix}-v1-policy-context.json",
@@ -836,7 +1239,11 @@ def cmd_capture_baseline(args: argparse.Namespace) -> tuple[dict[str, Any], int]
     return {
         "ok": True,
         "host_id": host_id,
+        "frozen_from_published": freeze_published,
+        "snapshot_seq": snap.get("snapshot_seq"),
+        "snapshot_self_sha256": snap.get("self_sha256"),
         "snapshot_path": str(snap_out),
+        "targets_path": str(targets_out) if targets_out else None,
         "v1_policy_context_path": str(ctx_out) if ctx_out else None,
         "project_count": len(snap.get("projects") or []),
         "full_policy_digest": (snap.get("policy") or {}).get("full_policy_digest"),
@@ -1139,14 +1546,39 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         if (before_srcs.get(sid) or {}).get("enabled") and not (after_srcs.get(sid) or {}).get("enabled")
     ]
 
-    # Project x Source cell classification (exact positive, negative, unchanged, coarse-ripple, ambiguous!)
+    # Project x Source cell classification (exact positive, negative, transition, unchanged, coarse-ripple, ambiguous!)
     before_ps = before.get("project_sources") or {}
     after_ps = after.get("project_sources") or {}
     positive_repo_agents: list[dict[str, Any]] = []
     revoked_repo_agents: list[dict[str, Any]] = []
+    grant_mode_transition_threads: list[dict[str, Any]] = []
+    host_level_unscoped_changes: list[dict[str, Any]] = []
+    v1_unsupported_inheritance_warnings: list[str] = []
     unchanged_repo_agents: list[dict[str, Any]] = []
     coarse_source_ripple_only: list[dict[str, Any]] = []
     ambiguous_v1_attribution: list[dict[str, Any]] = []
+
+    plan_adapter_caps: dict[str, dict[str, Any]] | None = None
+    if policy_mode != "v2":
+        if isinstance(after_ctx, dict) and isinstance(after_ctx.get("adapter_capabilities"), dict) and after_ctx.get("adapter_capabilities"):
+            plan_adapter_caps = after_ctx["adapter_capabilities"]
+        else:
+            try:
+                plan_adapter_caps = _inspect_runtime_adapter_capabilities(
+                    Path(profile["runtime_dir"]).expanduser().resolve(),
+                    profile["python_bin"],
+                )
+            except Exception:
+                plan_adapter_caps = None
+
+    def _source_supports_v1_inheritance(sid: str, ctx_src: dict[str, Any] | None = None) -> bool | None:
+        if isinstance(ctx_src, dict) and isinstance(ctx_src.get("supports_v1_inheritance"), bool):
+            return ctx_src["supports_v1_inheritance"]
+        adapter_name = (ctx_src or {}).get("adapter") if isinstance(ctx_src, dict) else None
+        val = _adapter_supports_v1_inheritance(plan_adapter_caps, sid, adapter_name)
+        if val is not None:
+            return val
+        return True if sid == "codex" else None
 
     # Pre-detect per-source explicit change markers for v1 snapshot-only fallback
     source_has_direct_cell_flip: dict[str, bool] = {}
@@ -1261,26 +1693,87 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 new_t = set(a_sig.get("explicit_threads") or [])
                 added_t = sorted(new_t - old_t)
                 removed_t = sorted(old_t - new_t)
-                if removed_t:
+
+                a_src_ctx = (after_ctx.get("sources") or {}).get(sid) or {}
+                supports_inh = _source_supports_v1_inheritance(sid, a_src_ctx)
+                after_has_supported_inheritance = (
+                    bool(a_sig.get("inherit_projects"))
+                    and supports_inh is True
+                    and (sid == "codex" or bool(a_sig.get("granting_actors")))
+                )
+                unsupported_inh_after = bool(a_sig.get("inherit_projects")) and supports_inh is not True
+                a_denied_hashes = set(a_sig.get("denied_threads_sha256") or [])
+
+                denied_removed_t = [t for t in removed_t if sha256_bytes(t.encode("utf-8")) in a_denied_hashes]
+                non_denied_removed_t = [t for t in removed_t if t not in set(denied_removed_t)]
+
+                transitioned_t: list[str] = []
+                if denied_removed_t:
                     revoked_repo_agents.append({
                         "project_id": pid,
                         "project_name": after_projs[pid].get("name"),
                         "source_id": sid,
-                        "removed_explicit_threads": removed_t,
-                        "change_reason": "explicit_thread_revoked_or_replaced",
+                        "removed_explicit_threads": denied_removed_t,
+                        "change_reason": "explicit_thread_denied",
                     })
+                if non_denied_removed_t:
+                    if after_has_supported_inheritance:
+                        # Grant-mode transition (explicit -> supported project inheritance):
+                        # NEVER assume all removed IDs are revoked AND NEVER assume all remain readable!
+                        transitioned_t = non_denied_removed_t
+                        grant_mode_transition_threads.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "transitioned_explicit_threads": transitioned_t,
+                            "previous_grant_mode": b_cell.get("grant_mode"),
+                            "after_grant_mode": a_cell.get("grant_mode"),
+                            "supports_v1_inheritance": True,
+                            "transition_classification": "attribution_dependent_explicit_to_inherited",
+                            "may_reuse_as_representative_sample_if_attribution_matches": True,
+                        })
+                    elif unsupported_inh_after:
+                        revoked_repo_agents.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "removed_explicit_threads": non_denied_removed_t,
+                            "change_reason": "explicit_thread_lost_v1_inheritance_unsupported",
+                        })
+                        v1_unsupported_inheritance_warnings.append(
+                            f"{pid} × {sid}: adapter declares supports_inheritance={supports_inh!r} in local runtime; "
+                            "in v1 mode threads removed from explicit `threads` cannot be read via inherit_projects."
+                        )
+                    else:
+                        revoked_repo_agents.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "removed_explicit_threads": non_denied_removed_t,
+                            "change_reason": "explicit_thread_revoked_or_replaced",
+                        })
+
                 if added_t or hist_proj_changed or b_sig.get("inherit_projects") != a_sig.get("inherit_projects") or b_sig.get("granting_actors") != a_sig.get("granting_actors"):
-                    positive_repo_agents.append({
-                        "project_id": pid,
-                        "project_name": after_projs[pid].get("name"),
-                        "source_id": sid,
-                        "grant_mode": a_cell.get("grant_mode"),
-                        "added_explicit_threads": added_t,
-                        "item_scope_digest": a_cell.get("item_scope_digest"),
-                        "change_reason": (
-                            "explicit_thread_added_or_replaced" if added_t else "project_or_grant_scope_changed"
-                        ),
-                    })
+                    if unsupported_inh_after and not added_t and not a_sig.get("explicit_threads"):
+                        v1_unsupported_inheritance_warnings.append(
+                            f"{pid} × {sid}: configured with inherit_projects=true and 0 explicit threads, but local "
+                            f"runtime adapter declares supports_inheritance={supports_inh!r} (unfulfillable in v1)."
+                        )
+                    else:
+                        positive_repo_agents.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "grant_mode": a_cell.get("grant_mode"),
+                            "added_explicit_threads": added_t,
+                            "transitioned_explicit_threads": transitioned_t,
+                            "item_scope_digest": a_cell.get("item_scope_digest"),
+                            "change_reason": (
+                                "explicit_thread_added_or_replaced"
+                                if added_t
+                                else ("grant_mode_transition_to_inherited" if transitioned_t else "project_or_grant_scope_changed")
+                            ),
+                        })
                 continue
 
             # File-only change on project (exclude/candidate_directory changed while worktree/root & source unchanged)
@@ -1297,6 +1790,28 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
             # Snapshot-only fallback (no v1 policy context supplied)
             if hist_proj_changed or cell_fields_changed:
+                a_is_inherit = a_cell.get("grant_mode") == "v1_inherit_projects"
+                supports_inh = _source_supports_v1_inheritance(sid)
+                if (b_cell.get("explicit_thread_count") or 0) > (a_cell.get("explicit_thread_count") or 0):
+                    if a_is_inherit and supports_inh is True:
+                        ambiguous_v1_attribution.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "grant_mode": a_cell.get("grant_mode"),
+                            "reason": (
+                                "Explicit threads decreased while transitioning to supported project inheritance without "
+                                "paired v1 policy contexts; supply --before-policy-context and --after-policy-context "
+                                "to distinguish true revocations from attribution-dependent grant-mode transitions."
+                            ),
+                        })
+                    else:
+                        revoked_repo_agents.append({
+                            "project_id": pid,
+                            "project_name": after_projs[pid].get("name"),
+                            "source_id": sid,
+                            "change_reason": "explicit_thread_count_decreased",
+                        })
                 positive_repo_agents.append({
                     "project_id": pid,
                     "project_name": after_projs[pid].get("name"),
@@ -1305,13 +1820,6 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     "item_scope_digest": a_cell.get("item_scope_digest"),
                     "change_reason": "project_or_cell_grant_changed",
                 })
-                if (b_cell.get("explicit_thread_count") or 0) > (a_cell.get("explicit_thread_count") or 0):
-                    revoked_repo_agents.append({
-                        "project_id": pid,
-                        "project_name": after_projs[pid].get("name"),
-                        "source_id": sid,
-                        "change_reason": "explicit_thread_count_decreased",
-                    })
                 continue
 
             # v1 coarse source_scope_digest ripple where cell's own counts/mode/project did NOT change
@@ -1359,6 +1867,53 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     "grant_mode": a_cell.get("grant_mode"),
                     "item_scope_digest": a_cell.get("item_scope_digest"),
                     "change_reason": "v2_source_scope_changed",
+                })
+
+    # Host-level unscoped explicit thread diffs (v1 Codex `project_id: null`):
+    # NEVER fold into project matrix; emit targeted host-level verification preserving unscoped semantics!
+    if policy_mode != "v2":
+        if before_ctx is not None and after_ctx is not None and context_valid_by_source.get("codex"):
+            b_codex_ctx = (before_ctx.get("sources") or {}).get("codex") or {}
+            a_codex_ctx = (after_ctx.get("sources") or {}).get("codex") or {}
+            b_unscoped = set(b_codex_ctx.get("unscoped_explicit_threads") or [])
+            a_unscoped = set(a_codex_ctx.get("unscoped_explicit_threads") or [])
+            removed_unscoped = sorted(b_unscoped - a_unscoped)
+            added_unscoped = sorted(a_unscoped - b_unscoped)
+            a_codex_denied = set(a_codex_ctx.get("denied_threads_sha256") or [])
+            codex_inh_active = bool(a_codex_ctx.get("inherit_projects")) and (_source_supports_v1_inheritance("codex", a_codex_ctx) is True)
+            if removed_unscoped or added_unscoped:
+                denied_unscoped = [t for t in removed_unscoped if sha256_bytes(t.encode("utf-8")) in a_codex_denied]
+                non_denied_unscoped = [t for t in removed_unscoped if t not in set(denied_unscoped)]
+                host_level_unscoped_changes.append({
+                    "scope_level": "host_unscoped",
+                    "project_id": None,
+                    "source_id": "codex",
+                    "removed_unscoped_threads": removed_unscoped,
+                    "denied_unscoped_threads": denied_unscoped,
+                    "non_denied_removed_unscoped_threads": non_denied_unscoped,
+                    "added_unscoped_threads": added_unscoped,
+                    "codex_project_inheritance_active": codex_inh_active,
+                    "may_remain_visible_via_project_inheritance": bool(codex_inh_active and non_denied_unscoped),
+                })
+        else:
+            b_codex_total = int((before_srcs.get("codex") or {}).get("explicit_thread_count") or 0)
+            a_codex_total = int((after_srcs.get("codex") or {}).get("explicit_thread_count") or 0)
+            b_codex_proj = sum(int(((before_ps.get(p) or {}).get("codex") or {}).get("explicit_thread_count") or 0) for p in before_projs)
+            a_codex_proj = sum(int(((after_ps.get(p) or {}).get("codex") or {}).get("explicit_thread_count") or 0) for p in after_projs)
+            b_unscoped_cnt = max(0, b_codex_total - b_codex_proj)
+            a_unscoped_cnt = max(0, a_codex_total - a_codex_proj)
+            if b_unscoped_cnt != a_unscoped_cnt:
+                ambiguous_v1_attribution.append({
+                    "scope_level": "host_unscoped",
+                    "project_id": None,
+                    "source_id": "codex",
+                    "unscoped_explicit_count_before": b_unscoped_cnt,
+                    "unscoped_explicit_count_after": a_unscoped_cnt,
+                    "reason": (
+                        "Host-level unscoped (project_id=null) Codex explicit thread count changed without paired "
+                        "v1 policy contexts; supply --before-policy-context and --after-policy-context to target "
+                        "the exact host-level UUID(s) without expanding into project matrix cells."
+                    ),
                 })
 
     # Capability diffs (filter out disabled->disabled downstream digest ripples!)
@@ -1418,17 +1973,23 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         )
         step_no += 1
 
-    # 2) Revoked project(s): SEPARATE file refusal AND history refusal (never "or", never over-claim host-wide pass!)
+    # 2) Revoked project(s): mode-aware refusal semantics + SEPARATE file refusal AND history refusal!
     if removed_pids:
         any_history_enabled = any((after_srcs.get(sid) or {}).get("enabled") for sid in CANONICAL_SOURCES)
         removed_desc = "、".join(f"`{pid}`" for pid in removed_pids)
+        if policy_mode == "v2":
+            file_code_hint = "v2 统一策略通常返回 `scope_revoked`（或按入口返回 `unknown_project`）"
+            expected_file_codes = ["scope_revoked", "unknown_project"]
+        else:
+            file_code_hint = "v1 目录移除后 `list_files`/`read_file` 通常返回 `[unknown_project]` 而非 `scope_revoked`"
+            expected_file_codes = ["unknown_project", "access_denied"]
         prompt_lines.append(
-            f"{step_no}. 撤权文件隔离核验：对已撤销项目 {removed_desc} 分别直接调用 `list_files`，返回服务端原始拒绝错误码（确认返回 `scope_revoked`，零文件内容泄露）。"
+            f"{step_no}. 撤权文件隔离核验（`policy_mode={policy_mode}`）：对已撤销项目 {removed_desc} 分别直接调用 `list_files`，原文保留并返回服务端原始拒绝错误码与消息（{file_code_hint}；按当前模式、调用种类、已确认撤销变更及实际零文件正文交付综合判断；认证/OAuth、隧道/网络、误连主机或超时均不可视为撤权通过）。"
         )
         step_no += 1
         if any_history_enabled:
             prompt_lines.append(
-                f"{step_no}. 撤权历史隔离核验：对已撤销项目 {removed_desc} 分别尝试检索 Agent 历史会话，返回服务端原始拒绝错误码（确认 fail-closed 拒绝，零历史记录泄露）。"
+                f"{step_no}. 撤权历史隔离核验（`policy_mode={policy_mode}`）：对已撤销项目 {removed_desc} 分别尝试检索 Agent 历史会话，原文保留并返回服务端原始拒绝错误码与消息（确认 fail-closed 拒绝且零历史正文交付；不可用文件拒绝代替历史拒绝，认证/网络/超时错误不可视为撤权通过）。"
             )
             step_no += 1
         required_checks.append({
@@ -1436,9 +1997,26 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "revoked_projects": removed_pids,
             "verifies_files": True,
             "verifies_history": any_history_enabled,
+            "expected_refusal_semantics": {
+                "policy_mode": policy_mode,
+                "file_call_expected_codes": expected_file_codes,
+                "preserve_raw_error_code": True,
+                "require_zero_content_delivered": True,
+                "non_qualifying_errors": [
+                    "auth_or_oauth_failure",
+                    "tunnel_or_network_error",
+                    "wrong_host_or_plugin",
+                    "timeout_or_no_response",
+                ],
+                "no_extrapolation_note": (
+                    "Judge refusal by policy_mode, tool call kind, confirmed revocation diff, and zero content "
+                    "delivered while preserving the exact raw server error code. Never extrapolate file refusal "
+                    "to history refusal or mid-pagination revocation."
+                ),
+            },
             "ledger_mapping_note": (
-                "Record factual observations in `$RUN_DIR/REPORT.md`. For formal ledger entries: "
-                "`unauthorized_project_isolation` requires list absence + direct read refusal; "
+                "Record factual observations (with exact raw server error code and call kind) in `$RUN_DIR/REPORT.md`. "
+                "For formal ledger entries: `unauthorized_project_isolation` requires list absence + direct read refusal; "
                 "`revocation_and_denied_threads` requires BOTH file AND history revocation proof "
                 "(and note explicitly if mid-pagination / denied_threads was not exercised — never over-claim)."
             ),
@@ -1454,7 +2032,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             },
         })
 
-    # 3) Revoked single (project, source) cells, disabled sources, or revoked explicit threads
+    # 3) Revoked single (project, source) cells, disabled sources, or truly revoked explicit threads
     if revoked_repo_agents:
         rev_parts = []
         for item in revoked_repo_agents:
@@ -1464,7 +2042,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             else:
                 rev_parts.append(f"`{item['project_id']} × {item['source_id']}`")
         prompt_lines.append(
-            f"{step_no}. 历史授权撤销/停用拒绝核验：针对已撤销或停用的历史范围（{'、'.join(rev_parts)}），分别尝试在对应项目与来源检索/读取历史，返回实际拒绝或禁用状态（确认原授权不再返回会话内容）。"
+            f"{step_no}. 历史授权撤销/停用拒绝核验：针对已确认撤销或停用的历史范围（{'、'.join(rev_parts)}），分别尝试在对应项目与来源检索/读取历史，原文保留服务端拒绝错误码或禁用状态（确认零会话正文交付；认证/网络/超时错误不可计作撤权通过）。"
         )
         step_no += 1
         for item in revoked_repo_agents:
@@ -1474,8 +2052,84 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 **item,
                 "ledger_mapping_note": (
                     "Revoked/disabled history cells have no active repo_agent ledger slot (or are not_authorized); "
-                    "record verified refusal facts in `$RUN_DIR/REPORT.md` bound to frozen snapshot."
+                    "record verified refusal facts (preserving raw error code) in `$RUN_DIR/REPORT.md` bound to frozen snapshot."
                 ),
+            })
+
+    # 3b) Grant-mode transitions (explicit -> supported project inheritance, attribution-dependent!)
+    if grant_mode_transition_threads:
+        tr_parts = []
+        for item in grant_mode_transition_threads:
+            tlist = ", ".join(item["transitioned_explicit_threads"])
+            tr_parts.append(f"`{item['project_id']} × {item['source_id']}` 原显式线程 `{tlist}`")
+        prompt_lines.append(
+            f"{step_no}. 授权方式切换核验（显式→项目继承，按真实归属判定，勿预设必拒或必可读）：针对 {'、'.join(tr_parts)}，先确认该来源已按项目继承生效；分别核查上述移出显式清单的线程 ID 在新继承方式下的实际可见性——若该线程原生工作区确属对应项目，应仍可通过项目继承正常读取（并可直接作为该组合 1 条代表性正向样本，无需重复另抽）；若原生归属不匹配对应项目或归属未证实，则确认其不再返回正文或如实登记归属待核，禁止笼统推定全部失权或全部可读。"
+        )
+        step_no += 1
+        for item in grant_mode_transition_threads:
+            required_checks.append({
+                "check_kind": "grant_mode_transition_verification",
+                "target_type": "operational_transition_check",
+                **item,
+                "verification_policy": (
+                    "Explicit thread(s) were removed while transitioning to supported project inheritance and were NOT "
+                    "added to denied_threads. Do NOT assume every removed ID is revoked, and do NOT assume every ID "
+                    "remains readable. Check native attribution and actual visibility: if attribution matches the "
+                    "project, the thread may remain readable and serve as the 1 representative positive sample for "
+                    "this (project, source) cell; otherwise verify refusal or record honest attribution_unverified."
+                ),
+            })
+
+    # 3c) Host-level unscoped explicit thread changes (v1 Codex `project_id: null`, kept outside project matrix!)
+    for hc in host_level_unscoped_changes:
+        if hc["removed_unscoped_threads"]:
+            tlist = ", ".join(hc["removed_unscoped_threads"])
+            if hc["may_remain_visible_via_project_inheritance"]:
+                vis_clause = (
+                    "注意：当前 Codex 已开启项目继承，请区分「主机级显式入口已撤销」与「最终有效可见性」——"
+                    "若该线程原生工作区恰落在某已授权项目根下，可能仍可通过该项目继承入口可读；"
+                    "否则直接按该 UUID 检索/读取应被拒绝且零正文返回。严禁虚构项目归属或顺带重测未变更项目。"
+                )
+            else:
+                vis_clause = (
+                    "直接按该 UUID 检索/读取应返回拒绝错误码且零正文交付；保留主机级无归属语义，"
+                    "严禁虚构项目归属或顺带重测未变更项目（认证/网络/超时错误不可计作撤权通过）。"
+                )
+            prompt_lines.append(
+                f"{step_no}. 主机级无归属显式授权撤销核验（`project_id=null`，不摊入项目矩阵）：针对已移出的主机级 Codex 显式线程 `{tlist}`，尝试按原 UUID 定向查询/读取并保留原始返回；{vis_clause}"
+            )
+            step_no += 1
+            required_checks.append({
+                "check_kind": "host_unscoped_explicit_thread_revoked",
+                "target_type": "operational_host_level_check",
+                "scope_level": "host_unscoped",
+                "project_id": None,
+                "source_id": "codex",
+                "removed_unscoped_threads": hc["removed_unscoped_threads"],
+                "denied_unscoped_threads": hc["denied_unscoped_threads"],
+                "explicit_entry_revoked": True,
+                "codex_project_inheritance_active": hc["codex_project_inheritance_active"],
+                "may_remain_visible_via_project_inheritance": hc["may_remain_visible_via_project_inheritance"],
+                "effective_visibility_note": (
+                    "Host-level unscoped (project_id=null) explicit grant removed; keep outside project matrix and "
+                    "do not fabricate project attribution. When Codex project inheritance is active and the thread "
+                    "was not added to denied_threads, distinguish explicit-entry removal from final effective "
+                    "visibility via any authorized project's inherited roots."
+                ),
+            })
+        if hc["added_unscoped_threads"]:
+            tlist = ", ".join(hc["added_unscoped_threads"])
+            prompt_lines.append(
+                f"{step_no}. 主机级无归属显式授权新增核验（`project_id=null`，不摊入项目矩阵）：针对新增的主机级 Codex 显式线程 `{tlist}`，按 UUID 读取到末页并核对原生内容，不摊入未变更项目矩阵。"
+            )
+            step_no += 1
+            required_checks.append({
+                "check_kind": "host_unscoped_explicit_thread_added",
+                "target_type": "operational_host_level_check",
+                "scope_level": "host_unscoped",
+                "project_id": None,
+                "source_id": "codex",
+                "added_unscoped_threads": hc["added_unscoped_threads"],
             })
 
     # Also catch globally disabled source even if no project cells existed before
@@ -1483,7 +2137,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     for sid in disabled_sources_removed:
         if sid not in already_covered_disabled_srcs:
             prompt_lines.append(
-                f"{step_no}. 全局来源停用核验：尝试按来源 `{sid}` 查询历史，确认服务端报告该来源已禁用或拒绝返回任何会话。"
+                f"{step_no}. 全局来源停用核验：尝试按来源 `{sid}` 查询历史，原文保留服务端错误码并确认该来源已禁用、拒绝返回任何会话。"
             )
             step_no += 1
             required_checks.append({
@@ -1528,7 +2182,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         trans = cap["transition"]
         if trans == "disabled":
             prompt_lines.append(
-                f"{step_no}. 能力关闭拒绝核验：能力 `{cid}` 已由启用改为禁用；请确认工具列表中该能力不可用，或尝试调用时被服务端明确拒绝（不执行任何写入/导出）。"
+                f"{step_no}. 能力关闭拒绝核验：能力 `{cid}` 已由启用改为禁用；请确认工具列表中该能力不可用，或尝试调用时被服务端明确拒绝（保留原始错误码，不执行任何写入/导出）。"
             )
             step_no += 1
             required_checks.append({
@@ -1560,8 +2214,6 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             })
         else:
             # Capability remained enabled while authorized project set narrowed/changed.
-            # Explicitly verify single-project narrowing (e.g., candidate_markdown disabled on B while A keeps it!)
-            # — NEVER treat positive `project_files_read` as coverage for a narrowed write/export/candidate capability!
             removed_cap_pids = [p for p in (cap.get("removed_project_ids") or []) if p in after_projs]
             added_cap_pids = [p for p in (cap.get("added_project_ids") or []) if p in after_projs]
             if removed_cap_pids:
@@ -1658,10 +2310,14 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         for c in positive_repo_agents:
             if c.get("added_explicit_threads"):
                 cells_parts.append(f"`{c['project_id']} × {c['source_id']}` 新显式线程 `{', '.join(c['added_explicit_threads'])}`")
+            elif c.get("transitioned_explicit_threads"):
+                cells_parts.append(
+                    f"`{c['project_id']} × {c['source_id']}`（若原显式线程 `{', '.join(c['transitioned_explicit_threads'])}` 归属相同且经继承可读，可直接复用为本组代表样本）"
+                )
             else:
                 cells_parts.append(f"`{c['project_id']} × {c['source_id']}`")
         prompt_lines.append(
-            f"{step_no}. 新增/变更历史正向核验（仅测变更项，每组最多 1 条代表性真实业务会话）：针对 {'、'.join(cells_parts)}，先列出可用会话；对存在真实业务会话的组合，仅选取最新 1 条读取到末页（`has_more=false`），返回标题、页数、消息数及首末轮摘要供本机原生核对。"
+            f"{step_no}. 新增/变更历史正向核验（仅测变更项，每组最多 1 条代表性真实业务会话）：针对 {'、'.join(cells_parts)}，先列出可用会话；对存在真实业务会话的组合，仅选取最新 1 条（或复用上一步归属匹配的切换线程）读取到末页（`has_more=false`），返回标题、页数、消息数及首末轮摘要供本机原生核对。"
         )
         step_no += 1
         for c in positive_repo_agents:
@@ -1672,6 +2328,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 "source_id": c["source_id"],
                 "reason": c["change_reason"],
                 "added_explicit_threads": c.get("added_explicit_threads"),
+                "may_reuse_transitioned_threads": c.get("transitioned_explicit_threads") or [],
                 "native_audit_note": (
                     "If MCP returns 0 hits, DO NOT mark `verified_no_sample` from MCP or `preview_coverage` alone. "
                     "Inspect native local storage independently (read-only) first; mark `coverage_unconfirmed` if "
@@ -1707,7 +2364,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     if prompt_lines:
         final_prompt = "\n".join([
-            f"请仅使用「{plugin_name}」插件完成本次最小增量权限核验（不要猜测，逐项如实返回服务端原始工具结果，不执行未授权写入或导出）：",
+            f"请仅使用「{plugin_name}」插件完成本次最小增量权限核验（不要猜测，逐项如实返回服务端原始工具结果与原始错误码，不执行未授权写入或导出）：",
             *prompt_lines,
         ])
     else:
@@ -1721,6 +2378,7 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "chatgpt_plugin_name": plugin_name,
         "v1_policy_context_used": bool(before_ctx is not None and after_ctx is not None and not policy_context_warnings),
         "policy_context_warnings": policy_context_warnings,
+        "v1_unsupported_inheritance_warnings": sorted(set(v1_unsupported_inheritance_warnings)),
         "before_snapshot": {
             "path": str(before_path),
             "snapshot_seq": before.get("snapshot_seq"),
@@ -1744,6 +2402,8 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "disabled_sources_removed": disabled_sources_removed,
             "positive_repo_agent_cells": positive_repo_agents,
             "revoked_repo_agent_cells": revoked_repo_agents,
+            "grant_mode_transition_threads": grant_mode_transition_threads,
+            "host_level_unscoped_thread_changes": host_level_unscoped_changes,
             "unchanged_repo_agent_cell_count": len(unchanged_repo_agents),
             "coarse_source_ripple_only": coarse_source_ripple_only,
             "ambiguous_v1_attribution": ambiguous_v1_attribution,
@@ -1758,8 +2418,9 @@ def cmd_plan_delta(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "required_delta_checks_count": len(required_checks),
             "optional_not_expanded_count": len(optional_checks),
             "policy": (
-                "Test only genuinely changed/added/revoked targets in exact direction (positive & negative); "
-                "never test unrelated old excludes; never pre-fill positive or independent/owner verdicts; "
+                "Test only genuinely changed/added/revoked/transitioned targets in exact direction (positive, "
+                "negative, attribution-dependent transition, or host-unscoped); never test unrelated old excludes; "
+                "preserve raw server error codes; never pre-fill positive or independent/owner verdicts; "
                 "never derive verified_no_sample from MCP search alone."
             ),
         },
@@ -2407,6 +3068,29 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
     if chk.returncode != 0:
         raise RuntimeError(f"v1 candidate --check failed (rc={chk.returncode}): {(chk.stderr or chk.stdout).strip()}")
 
+    # 3b) Enforce local runtime adapter inheritance capability guard BEFORE issuing approval!
+    adapter_caps = _inspect_runtime_adapter_capabilities(runtime_dir, py)
+    agent_slot_meta = editable_slots.get("agent_history")
+    before_agent_doc: dict[str, Any] | None = None
+    after_agent_doc: dict[str, Any] | None = None
+    if agent_slot_meta is not None:
+        live_agent_p = Path(agent_slot_meta["path"])
+        if live_agent_p.is_file():
+            before_agent_doc = load_json(live_agent_p)
+        cand_agent_entry = next((e for e in entries if e["slot"] == "agent_history"), None)
+        if cand_agent_entry is not None:
+            after_agent_doc = load_json(Path(cand_agent_entry["candidate_path"]))
+        else:
+            after_agent_doc = before_agent_doc
+    inh_blocking, inh_warnings = _check_v1_candidate_inheritance_compatibility(
+        before_agent_doc, after_agent_doc, adapter_caps
+    )
+    if inh_blocking:
+        raise ValueError(
+            "Refusing v1-prepare-approval due to unsupported v1 adapter inheritance: "
+            + "; ".join(inh_blocking)
+        )
+
     # 4) Compute post-edit effective policy & VERIFY candidate scope protects R6 state_dir, output_dir, and Skill private materials!
     after_res = run_full_readonly_inspect(profile, direct_argv=candidate_argv, skip_live_service_checks=True)
     after_snap = after_res["snapshot"]
@@ -2446,6 +3130,8 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         "expected_after_project_ids": sorted(p["id"] for p in (after_snap.get("projects") or [])),
         "candidate_boundary_verified": True,
         "runtime_check_passed": True,
+        "v1_adapter_capabilities": adapter_caps,
+        "v1_runtime_warnings": inh_warnings,
         "restart_required": restart_req,
         "restart_reasons": restart_reasons,
         "files": entries,
@@ -2471,6 +3157,7 @@ def cmd_v1_prepare_approval(args: argparse.Namespace) -> tuple[dict[str, Any], i
         "expected_after_full_policy_digest": approval_body["expected_after_full_policy_digest"],
         "restart_required": restart_req,
         "restart_reasons": restart_reasons,
+        "v1_runtime_warnings": inh_warnings,
         "file_count": len(entries),
     }, 0
 
@@ -2585,6 +3272,34 @@ def cmd_v1_apply_approval(args: argparse.Namespace) -> tuple[dict[str, Any], int
             "status": "aborted_before_write_due_to_drift",
             "drift_errors": sorted(set(drift_errors)),
             "action_required": "Do NOT overwrite; re-inspect live state and generate a new approval preview.",
+        }, 1
+
+    # Re-verify local runtime adapter inheritance capability BEFORE writing any backup or live file!
+    adapter_caps = _inspect_runtime_adapter_capabilities(runtime_dir, profile["python_bin"])
+    agent_slot_meta = editable_slots.get("agent_history")
+    before_agent_doc: dict[str, Any] | None = None
+    after_agent_doc: dict[str, Any] | None = None
+    if agent_slot_meta is not None:
+        live_agent_p = Path(agent_slot_meta["path"])
+        if live_agent_p.is_file():
+            before_agent_doc = load_json(live_agent_p)
+        cand_agent_entry = next((e for e in files if e.get("slot") == "agent_history"), None)
+        if cand_agent_entry is not None:
+            after_agent_doc = load_json(Path(cand_agent_entry["candidate_path"]))
+        else:
+            after_agent_doc = before_agent_doc
+    inh_blocking, _ = _check_v1_candidate_inheritance_compatibility(
+        before_agent_doc, after_agent_doc, adapter_caps
+    )
+    if inh_blocking:
+        return {
+            "ok": False,
+            "status": "aborted_before_write_due_to_unsupported_v1_inheritance",
+            "inheritance_errors": inh_blocking,
+            "action_required": (
+                "Do NOT apply; local runtime adapter declares supports_inheritance=False in v1. "
+                "Preserve approved explicit thread IDs or use explicit revocation (inherit_projects=false / enabled=false)."
+            ),
         }, 1
 
     # Verify CANDIDATE post-change scope ALSO keeps R6 state_dir, output_dir, perm-runs,
@@ -2703,14 +3418,24 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Live read-only inspection via R6 inspect_host (fail-closed)")
-    p_status.add_argument("--profile", help="Path to host-profile.local.json (auto-discovered if omitted)")
+    p_status.add_argument("--profile", help="Path to host-profile.local.json (or set PETERS_MCP_HOST_PROFILE / .agents/host-profile-path.local.json)")
     p_status.add_argument("--cache-only", action="store_true", help="Inspect cached snapshot only (marked NOT usable for preview/apply)")
     p_status.add_argument("--skip-live-inspect", action="store_true", help="Alias for --cache-only")
+    p_status.add_argument(
+        "--refresh-acceptance-view",
+        action="store_true",
+        help="Run `ops/mcp_ops.py render --profile <PROFILE>` first so acceptance_counts/pending_targets reflect the latest ledger events (never mutates published snapshot)",
+    )
 
     p_cap = sub.add_parser("capture-baseline", help="Capture verified live snapshot (+ bound v1 policy context) into verified private dir")
     p_cap.add_argument("--profile", help="Path to host-profile.local.json")
     p_cap.add_argument("--out-dir", required=True, help="Verified private run directory")
     p_cap.add_argument("--prefix", default="before", help="Filename prefix (e.g. before / after)")
+    p_cap.add_argument(
+        "--freeze-published",
+        action="store_true",
+        help="Freeze the exact published snapshot (+ matching acceptance-targets.json & bound v1 policy context) after verifying zero live drift",
+    )
     p_cap.add_argument("--overwrite", action="store_true", help="Allow overwriting existing files in out-dir")
 
     p_plan = sub.add_parser("plan-delta", help="Compute exact minimal delta test plan & prompt from before/after snapshots")

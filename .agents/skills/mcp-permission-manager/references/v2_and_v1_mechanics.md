@@ -18,9 +18,9 @@ Distinguish **adapters supported by `v0.5.8`** (`codex`, `antigravity`, `codeg`,
 
 ---
 
-## 2. Exact `v1` Schema Reference (`agent-history-access.json`)
+## 2. Exact `v1` Schema & Adapter Inheritance Reference (`agent-history-access.json`)
 
-Per `versions/0.5.8/peters_mcp/agent_history_policy.py`, each non-legacy source key (`antigravity`, `codeg`, `deepseek` — never `codex`, which lives in `history-access.json`) uses this exact schema:
+Per `versions/0.5.8/peters_mcp/agent_history_policy.py` and `agent_history.py`, each non-legacy source key (`antigravity`, `codeg`, `deepseek` — never `codex`, which lives in `history-access.json`) uses this exact schema:
 
 ```json
 {
@@ -30,18 +30,24 @@ Per `versions/0.5.8/peters_mcp/agent_history_policy.py`, each non-legacy source 
       "adapter": "antigravity",
       "root": "/Users/<user>/.gemini/antigravity",
       "enabled": true,
-      "inherit_projects": true,
+      "inherit_projects": false,
       "actors": {
         "<verified-remote-principal-or-local>": ["project-a", "project-b"]
       },
-      "threads": {},
+      "threads": {
+        "<explicit-thread-uuid>": "project-a"
+      },
       "denied_threads": []
     }
   }
 }
 ```
 
-- **CRITICAL**: `actors.<actor>` MUST be a **JSON array of project ID strings** (`["project-a", "project-b"]`). A nested object like `{"projects": [...]}` fails with `agent_policy_invalid`!
+- **CRITICAL (`v1` adapter `supports_inheritance`)**: In `v0.5.8`, `antigravity` declares `supports_inheritance = False` (`agent_history_antigravity.py`), and non-unified `v1` policy (`agent_history.py`) denies any thread not present in explicit `threads` when `supports_inheritance` is `False`. By contrast, `codex`, `codeg`, and `deepseek_harness` support `inherit_projects: true` in `v1`.
+  - **NEVER replace approved explicit AntiGravity `threads` with `inherit_projects: true` + empty `threads` on a `v1` host** — `v1-prepare-approval` and `v1-apply-approval` query the local runtime package's real adapter capability and block unfulfillable inheritance transitions before writing any file.
+  - Intentional pure revocation on `v1` AntiGravity (`inherit_projects: false` or `enabled: false` while removing explicit thread IDs) remains allowed through normal approval.
+  - If a host is already in `enabled: true, inherit_projects: true` on an unsupported adapter, `status` and `v1-prepare-approval` surface a truthful advisory warning without auto-restoring or silently expanding permissions.
+- **CRITICAL (`actors` schema)**: `actors.<actor>` MUST be a **JSON array of project ID strings** (`["project-a", "project-b"]`). A nested object like `{"projects": [...]}` fails with `agent_policy_invalid`!
 - Always inspect the host's actual existing `agent-history-access.json` to preserve real remote authenticated actor principal(s) — never invent or drop an existing principal without Owner confirmation.
 - For `codeg` / `deepseek_harness` sources, check `format` and optional `links` (`{"codex": "codex", "deepseek_harness": "deepseek"}` on `codeg`).
 
@@ -114,9 +120,9 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --out "$RUN_DIR/v1-approval.json"
    ```
    - Every `LIVE_FILE` MUST be a unique, active, editable `v1` permission config used by the running host (explicit plist flag or `v0.5.8` default `runtime/projects.json` / `runtime/history-access.json`; arbitrary paths, `access_config`, and `origin_plist` are rejected).
-   - Binds live verified `runtime_fingerprint`, `baseline_full_policy_digest`, `baseline_security_boundary_digest`, `baseline_project_ids`, SHA-256 of **ALL** active config files (edited and unedited dependencies alike), `expected_after_*` digests, live `run_release.py ... --check` (covering every candidate including default-path overrides), **candidate-scope boundary protection** (verifying R6 `state_dir`, `output_dir`, host profile, `perm-runs/`, and approval file stay protected under the candidate's post-change roots/worktrees/excludes), and `restart_required`.
+   - Binds live verified `runtime_fingerprint`, `baseline_full_policy_digest`, `baseline_security_boundary_digest`, `baseline_project_ids`, SHA-256 of **ALL** active config files (edited and unedited dependencies alike), `expected_after_*` digests, live `run_release.py ... --check` (covering every candidate including default-path overrides), **local runtime adapter `supports_inheritance` compatibility** (blocking unfulfillable `inherit_projects=true` transitions on unsupported adapters such as `v0.5.8` AntiGravity), **candidate-scope whole-subtree boundary protection** (verifying R6 `state_dir`, `output_dir`, host profile, `perm-runs/`, and approval file stay protected under the candidate's post-change roots/worktrees/excludes), and `restart_required`.
 4. **Present exact diff, `approval_sha256`, baseline/after scope, and `restart_required` to Owner** and wait for confirmation.
-5. **Apply atomically with full-baseline drift guard, candidate-scope boundary re-check & pre-verified journaling**:
+5. **Apply atomically with full-baseline drift guard, adapter inheritance re-check, candidate-scope boundary re-check & pre-verified journaling**:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" v1-apply-approval \
      --profile "$PROFILE" \
@@ -125,7 +131,7 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
      --backup-dir "$RUN_DIR/backups" \
      --receipt "$RUN_DIR/v1-apply-receipt.json"
    ```
-   - **Pre-write candidate-scope boundary guard**: re-checks `state_dir`, `output_dir`, `perm-runs/`, `approval`, `backup_dir`, and `receipt` against the **candidate's** post-change roots/worktrees/excludes BEFORE writing any backup or live config (`aborted_before_write_due_to_candidate_boundary` if unsafe or unverified).
+   - **Pre-write adapter & boundary guards**: re-checks local runtime adapter `supports_inheritance` (`aborted_before_write_due_to_unsupported_v1_inheritance`) AND whole-subtree protection for `state_dir`, `output_dir`, `perm-runs/`, `approval`, `backup_dir`, and `receipt` against the **candidate's** post-change roots/worktrees/excludes BEFORE writing any backup or live config (`aborted_before_write_due_to_candidate_boundary` if unsafe or unverified).
    - **Concurrent drift before write** (in ANY active config file, live runtime binding, or candidate): aborts with zero bytes modified (`status: "aborted_before_write_due_to_drift"`). Re-inspect and re-preview; never overwrite concurrent valid edits.
    - **Partial write failure or pending restart**: `backup_dir` and `receipt` are boundary-verified BEFORE modifying any live file, so readable `0600` backups and `$RUN_DIR/v1-apply-receipt.json` are ALWAYS preserved even if live config is half-applied or awaiting restart. On partial failure (`status: "partial_failure_halt_and_reconcile"`), HALT immediately, reconcile live hashes vs backups with the Owner, and do NOT record any passing verdict.
 6. **Restart ONLY when `restart_required == true`**:
@@ -133,17 +139,11 @@ Never edit `v1` files directly without approval binding and pre-write drift chec
 
 ---
 
-## 5. Post-Change Refresh & Anchor Freeze (Both `v2` and `v1`)
+## 5. Post-Change Refresh & Single-State Anchor Freeze (Both `v2` and `v1`)
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$PROFILE"
-cp "$STATE_DIR/hosts/$HOST_ID/snapshot.json" "$RUN_DIR/frozen-snapshot.json"
-cp "$OUTPUT_DIR/acceptance-targets.json" "$RUN_DIR/frozen-targets.json"
-chmod 600 "$RUN_DIR/frozen-snapshot.json" "$RUN_DIR/frozen-targets.json"
-```
-On `v1` hosts, also capture post-change structural context for exact `plan-delta` attribution:
-```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" capture-baseline \
-  --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix after
+  --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix after --freeze-published
 ```
-Verify `refresh` returns `ok: true`, `health.ok: true`, `runtime_binding_verified: true`, and `boundary_check.scope_verified: true`.
+Verify `refresh` returns `ok: true`, `health.ok: true`, `runtime_binding_verified: true`, and `boundary_check.scope_verified: true`. `capture-baseline --freeze-published` verifies zero live drift against the just-published snapshot and freezes `$RUN_DIR/after-snapshot.json` (identical `self_sha256` to published `snapshot.json`), `$RUN_DIR/after-targets.json`, and (on `v1`) `$RUN_DIR/after-v1-policy-context.json` bound to that exact `snapshot_self_sha256` — eliminating snapshot/context SHA mismatch while keeping strict digest verification intact. Use `$RUN_DIR/after-snapshot.json` consistently for both `plan-delta --after` and `ops/mcp_ops.py record --snapshot-file`.

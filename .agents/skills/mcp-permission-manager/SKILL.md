@@ -47,8 +47,11 @@ Run the bundled helper script (works under both macOS system `python3` and the h
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" status
 ```
 
+- **External profile resolution (zero guessing)**: Profile lookup precedence is (1) explicit `--profile /path/to/host-profile.local.json`, (2) env var `PETERS_MCP_HOST_PROFILE`, (3) local workspace pointer `.agents/host-profile-path.local.json` (`{"profile_path": "/abs/path/to/host-profile.local.json"}`), (4) unique auto-discovery across cwd/4 parents and 1-level `~/Library/Application Support/*/`. If multiple candidates exist, `perm_delta.py` fails closed rather than guessing — pass `--profile` or bind `.agents/host-profile-path.local.json` (recommended for external Application Support profiles).
 - Confirm `ok == true` and `baseline_usable_for_preview == true` before proceeding.
 - If `cached_snapshot_comparison.cache_matches_live == false`, trust the **live baseline** (never the stale cache) and note the cache drift clearly.
+- On `v1` hosts, inspect `v1_adapter_capabilities` and `v1_runtime_warnings`: in `v0.5.8`, AntiGravity declares `supports_inheritance=False`, so `v1` non-unified policy only loads explicit `threads` (not `inherit_projects`). If a host is already in that state, report it truthfully — never auto-restore or silently expand permissions.
+- **Acceptance view freshness**: `baseline_source: "live_verified_readonly"` applies to live authorization, whereas `acceptance_counts` and `pending_targets_for_host` are sampled from local rendered `acceptance-targets.json` (explicitly labeled under `acceptance_view_source`). If `acceptance_view_source.may_be_stale_vs_ledger == true` or after recording/syncing events, run `ops/mcp_ops.py render --profile "$PROFILE"` (or `perm_delta.py status --refresh-acceptance-view`) before reporting latest acceptance verdicts.
 - If `status` fails (`ok == false` / non-zero exit), STOP immediately and resolve the health/binding/scope/host issue first.
 - `--cache-only` is for offline diagnostics only and is explicitly marked `baseline_usable_for_preview: false`.
 
@@ -64,7 +67,7 @@ Compare the Owner's request against the live `status` output:
        --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix before
      ```
    - On `v2`: export active policy, build candidate JSON (`0600`), run `lint` (`findings: []`), `preview` -> obtain `preview_sha256`, AND run `perm_delta.py v2-check-candidate-boundaries --profile "$PROFILE" --preview "$RUN_DIR/preview.json" --run-dir "$RUN_DIR"` (must return `candidate_boundary_verified: true` before requesting confirmation or activating).
-   - On `v1`: build candidate config file(s) (`0600`) and run `perm_delta.py v1-prepare-approval` -> runs live `run_release.py ... --check`, verifies candidate scope protects R6 `state_dir` / `output_dir` / Skill private paths, detects `restart_required`, and outputs `approval_sha256`.
+   - On `v1`: build candidate config file(s) (`0600`) and run `perm_delta.py v1-prepare-approval` -> runs live `run_release.py ... --check`, verifies local runtime adapter `supports_inheritance` compatibility (blocks replacing explicit threads with unfulfillable `inherit_projects=true` on unsupported adapters such as `v0.5.8` AntiGravity while still allowing intentional pure revocation via `inherit_projects=false`/`enabled=false`), verifies candidate scope protects R6 `state_dir` / `output_dir` / Skill private subtrees, detects `restart_required`, and outputs `approval_sha256`.
 3. **Consolidate into ONE concise confirmation turn**:
    - Always render the concise **Keep / Add / Revoke / Modify** table + capability/write boundary check + `preview_sha256` (v2) or `approval_sha256` (v1) + exact restart requirement (`none` vs `origin-only restart`) + **Minimal Delta Test Plan** visibly in your message BEFORE or alongside the confirmation prompt.
    - Wait for Owner's single go/no-go confirmation before modifying live files.
@@ -75,33 +78,47 @@ Follow exact mode-specific steps in [references/v2_and_v1_mechanics.md](./refere
 
 1. Activate the Owner-confirmed preview:
    - `v2`: `agent_history_admin activate --descriptor ... --preview ... --preview-sha256 ...` (fails closed on `generation_conflict`).
-   - `v1`: `perm_delta.py v1-apply-approval --approval ... --approval-sha256 ... --backup-dir ... --receipt ...` (aborts before touching any file on concurrent drift; halts with traceable journal on partial failure).
+   - `v1`: `perm_delta.py v1-apply-approval --approval ... --approval-sha256 ... --backup-dir ... --receipt ...` (aborts before touching any file on concurrent drift, unsupported `v1` inheritance transition, or unsafe candidate boundary; halts with traceable journal on partial failure).
 2. Restart ONLY if `restart_required == true` (origin-only restart; NEVER touch Cloudflare tunnel; if restart fails, halt & reconcile — never claim pass).
 3. Immediately publish updated state and redraw local outputs:
    ```sh
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$PROFILE"
    ```
-4. Immediately capture/freeze post-change verification anchors (`0600`) inside `$RUN_DIR`:
-   - Copy `$STATE_DIR/hosts/$HOST_ID/snapshot.json` -> `$RUN_DIR/frozen-snapshot.json`
-   - Copy `$OUTPUT_DIR/acceptance-targets.json` -> `$RUN_DIR/frozen-targets.json`
-   - On `v1` hosts, also run `perm_delta.py capture-baseline --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix after` to capture `after-v1-policy-context.json` for exact per-project attribution.
+4. Immediately freeze the **exact published post-change anchor set** (`0600`) inside `$RUN_DIR` in ONE command (verifies zero live drift against published `snapshot.json`, freezes `$RUN_DIR/after-snapshot.json` with identical `self_sha256`, matching `$RUN_DIR/after-targets.json`, and on `v1` `$RUN_DIR/after-v1-policy-context.json` strictly bound to that exact published snapshot):
+   ```sh
+   PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" capture-baseline \
+     --profile "$PROFILE" --out-dir "$RUN_DIR" --prefix after --freeze-published
+   ```
 
 ### Phase 3 — Compute Exact Minimal Delta Test Plan
 
-Run `plan-delta` (passing `--before-policy-context` and `--after-policy-context` on `v1` hosts):
+Run `plan-delta` against the exact frozen anchors (on `v1` hosts, ALWAYS include `--before-policy-context` and `--after-policy-context`):
 
 ```sh
+# v2 host:
 PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" plan-delta \
   --profile "$PROFILE" \
   --before "$RUN_DIR/before-snapshot.json" \
-  --after "$RUN_DIR/frozen-snapshot.json" \
-  --targets "$RUN_DIR/frozen-targets.json" \
+  --after "$RUN_DIR/after-snapshot.json" \
+  --targets "$RUN_DIR/after-targets.json" \
+  --out "$RUN_DIR/delta-plan.json"
+
+# v1 host (exact per-project & host-unscoped attribution bound to the same frozen snapshot):
+PYTHONDONTWRITEBYTECODE=1 python3 -B "<SKILL_DIR>/scripts/perm_delta.py" plan-delta \
+  --profile "$PROFILE" \
+  --before "$RUN_DIR/before-snapshot.json" \
+  --after "$RUN_DIR/after-snapshot.json" \
+  --targets "$RUN_DIR/after-targets.json" \
+  --before-policy-context "$RUN_DIR/before-v1-policy-context.json" \
+  --after-policy-context "$RUN_DIR/after-v1-policy-context.json" \
   --out "$RUN_DIR/delta-plan.json"
 ```
 
 Strict guardrails enforced by `plan-delta`:
-- **Exact direction**: Tests newly authorized items (positive) AND revoked projects / revoked `(project, source)` cells / disabled sources / disabled capabilities / single-project capability narrowing / added excludes / revoked `!allowlist` exceptions (negative/read-only refusal — never substituting positive file reads for a narrowing).
-- **Exact target & bound context**: Tests ONLY the project(s) and rule(s) that actually changed (never tests an unrelated project's old exclude rule; validates `v1-policy-context.json` bindings against snapshots and falls back to `ambiguous_v1_attribution` if stale/mismatched or unable to localize same-count replacements).
+- **Exact direction & mode-aware refusals**: Tests newly authorized items (positive) AND revoked projects / revoked `(project, source)` cells / disabled sources / disabled capabilities / single-project capability narrowing / added excludes / revoked `!allowlist` exceptions (negative/read-only refusal — never substituting positive file reads for a narrowing). Preserves raw server error codes (`v1` `[unknown_project]` vs `v2` `scope_revoked`) and never counts auth/OAuth, tunnel/network, wrong-host, or timeout errors as revocation proof.
+- **Grant-mode transition accuracy (`v1`)**: When a supported source (`codex`, `codeg`, `deepseek`) moves explicit thread(s) to project inheritance without adding them to `denied_threads`, classifies them as attribution-dependent transitions rather than assuming every removed ID is revoked or readable; a matching-attribution old thread may serve as the 1 representative positive sample.
+- **Host-level unscoped grants (`v1` Codex `project_id=null`)**: Targets removed/added unscoped explicit UUID(s) directly at host scope without folding them into the project matrix or re-testing unchanged projects, distinguishing explicit-entry removal from final effective visibility when project inheritance is active.
+- **Exact target & bound context**: Tests ONLY the project(s) and rule(s) that actually changed (never tests an unrelated project's old exclude rule; strictly validates `v1-policy-context.json` `snapshot_self_sha256` & digests and falls back to `ambiguous_v1_attribution` on mismatch).
 - **Separated file vs history refusal**: Whole-project revocation verifies discovery absence, file refusal, AND history refusal separately — never letting file refusal alone stand in for history/denied-thread revocation.
 - **Zero fake samples & zero unapproved writes**: Max 1 representative real business session per changed `(project, source)`; newly enabled write/export capabilities default to read-only availability check unless Owner explicitly approves actual delivery.
 
@@ -121,11 +138,11 @@ See [references/testing_and_recording.md](./references/testing_and_recording.md)
 
 ### Phase 5 — Explicit Owner Sign-Off, Honest Recording & Dashboard Refresh
 
-1. **Present item-by-item observed results & cross-checks to the Owner** (including any non-ledger operational observations such as revoked sources/disabled capabilities recorded in `$RUN_DIR/REPORT.md`).
+1. **Present item-by-item observed results & cross-checks to the Owner** (including any non-ledger operational observations such as revoked sources/disabled capabilities or host-level unscoped revocations recorded in `$RUN_DIR/REPORT.md`).
 2. **Sign formal ledger entries ONLY according to actual provenance**:
-   - If the Owner explicitly confirms the per-item verdicts after reviewing the results -> record ONLY the actually proven targets using `--snapshot-file "$RUN_DIR/frozen-snapshot.json"`, `--verification-started-at`, `--verifier-role independent --verified-by owner` (matching each claim's exact `ACCEPTANCE_SPEC.md` threshold; never over-claiming partial observations).
+   - If the Owner explicitly confirms the per-item verdicts after reviewing the results -> record ONLY the actually proven targets using `--snapshot-file "$RUN_DIR/after-snapshot.json"`, `--verification-started-at`, `--verifier-role independent --verified-by owner` (matching each claim's exact `ACCEPTANCE_SPEC.md` threshold; never over-claiming partial observations).
    - If the Owner has NOT yet signed off per-item verdicts (or wants Codex to adjudicate) -> do NOT write `--verifier-role independent --verified-by owner`; preserve factual evidence in `$RUN_DIR/REPORT.md` (optional `--verifier-role developer_self_check` dev note only).
-3. Update sync probe and render final dashboard:
+3. Update sync probe and render final dashboard (ALWAYS `render` before reporting latest acceptance verdicts via `status` or `acceptance-targets.json`):
    ```sh
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" probe-sync --profile "$PROFILE"
    PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" render --profile "$PROFILE"

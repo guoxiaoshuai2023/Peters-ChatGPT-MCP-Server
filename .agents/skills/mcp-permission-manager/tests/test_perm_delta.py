@@ -655,13 +655,15 @@ class PermDeltaSyntheticTests(unittest.TestCase):
                 }
             },
         }
-        # Same AG candidate enabling inheritance under 1-project vs 2-project catalog MUST yield DIFFERENT approval_sha256!
-        ag_inherit_cand = _write_json(env["priv_dir"] / "cand-ag-inherit.json", {
+        # Same valid AG explicit-thread candidate under 1-project vs 2-project catalog MUST yield DIFFERENT approval_sha256!
+        ag_inherit_cand = _write_json(env["priv_dir"] / "cand-ag-explicit.json", {
             "version": 1,
             "sources": {
                 "antigravity": {
-                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": True,
-                    "actors": {"local": ["proj-a", "proj-b"]}, "threads": {}, "denied_threads": [],
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": False,
+                    "actors": {"local": ["proj-a", "proj-b"]},
+                    "threads": {"01999999-aaaa-7bbb-8ccc-111111111111": "proj-a"},
+                    "denied_threads": [],
                 }
             },
         })
@@ -1139,6 +1141,531 @@ class PermDeltaSyntheticTests(unittest.TestCase):
             any("allowlist_intersects_protected_subtree" in v for v in res_v2_bad["violations"]),
             res_v2_bad["violations"],
         )
+
+    # ------------------------------------------------------------------
+    # 6. MBP v1 field feedback regressions (Items 1 through 7, isolated)
+    # ------------------------------------------------------------------
+    def test_a1_v1_unsupported_antigravity_inheritance_blocked_vs_pure_revoke_and_supported_adapter(self) -> None:
+        env = self._make_env()
+        pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"])}
+        t_ag = "01999999-aaaa-7bbb-8ccc-111111111111"
+        t_cx = "01999999-aaaa-7bbb-8ccc-222222222222"
+
+        codex_exp = {
+            "version": 2,
+            "codex_home": str(env["src_codex"]),
+            "state_db": "state_5.sqlite",
+            "inherit_projects": False,
+            "threads": [{"id": t_cx, "project_id": "proj-a"}],
+            "denied_threads": [],
+        }
+        ag_exp = {
+            "version": 1,
+            "sources": {
+                "antigravity": {
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": False,
+                    "actors": {"local": ["proj-a"]}, "threads": {t_ag: "proj-a"}, "denied_threads": [],
+                }
+            },
+        }
+        prof, _, _ = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=codex_exp, agent_doc=ag_exp, tag="a1")
+        flags = perm_delta.parse_plist_flags(Path(json.loads(prof.read_text())["origin_plist"]))["flags"]
+        live_ag = Path(flags["--agent-history-config"])
+        live_cx = Path(flags["--history-config"])
+        live_proj = Path(flags["--config"])
+        orig_ag_bytes = live_ag.read_bytes()
+
+        # 1a) Replacing explicit AG UUID with inherit_projects=True + empty threads -> BLOCKED at prepare!
+        cand_ag_inh = _write_json(env["priv_dir"] / "cand-a1-ag-inh.json", {
+            "version": 1,
+            "sources": {
+                "antigravity": {
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": True,
+                    "actors": {"local": ["proj-a"]}, "threads": {}, "denied_threads": [],
+                }
+            },
+        })
+        app_blocked = env["priv_dir"] / "app-a1-blocked.json"
+        with self.assertRaises(ValueError) as cm:
+            perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+                profile=str(prof), file_pair=[f"{live_ag}={cand_ag_inh}"],
+                out=str(app_blocked), overwrite=False, _skip_live_service_checks=True,
+            ))
+        self.assertIn("v1_unsupported_inheritance_transition:antigravity", str(cm.exception))
+        self.assertFalse(app_blocked.exists())
+        self.assertEqual(live_ag.read_bytes(), orig_ag_bytes)
+
+        # 1a-apply) Even a crafted approval attempting AG inherit_projects=True is ABORTED in v1-apply-approval before backup/write!
+        res_ok_base, rc_ok_base = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof), file_pair=[f"{live_ag}={live_ag}"],
+            out=str(env["priv_dir"] / "app-a1-base.json"), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_ok_base, 0, res_ok_base)
+        crafted_doc = json.loads((env["priv_dir"] / "app-a1-base.json").read_text(encoding="utf-8"))
+        crafted_doc.pop("approval_sha256")
+        crafted_doc["files"][0]["candidate_path"] = str(cand_ag_inh)
+        crafted_doc["files"][0]["expected_after_sha256"] = perm_delta.sha256_file(cand_ag_inh)
+        crafted_sha = perm_delta.sha256_canonical(crafted_doc)
+        crafted_p = _write_json(env["priv_dir"] / "app-a1-crafted.json", {**crafted_doc, "approval_sha256": crafted_sha})
+        bad_bkp = env["priv_dir"] / "bkp-a1-crafted"
+        res_ab, rc_ab = perm_delta.cmd_v1_apply_approval(argparse.Namespace(
+            profile=str(prof), approval=str(crafted_p), approval_sha256=crafted_sha,
+            backup_dir=str(bad_bkp), receipt=str(env["priv_dir"] / "rec-a1-crafted.json"),
+            overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertNotEqual(rc_ab, 0)
+        self.assertEqual(res_ab["status"], "aborted_before_write_due_to_unsupported_v1_inheritance")
+        self.assertFalse(bad_bkp.exists())
+        self.assertEqual(live_ag.read_bytes(), orig_ag_bytes)
+
+        # 1b) Intentional pure revocation on AG (inherit_projects=False, threads={}) -> PASSES prepare!
+        cand_ag_pure_revoke = _write_json(env["priv_dir"] / "cand-a1-ag-revoke.json", {
+            "version": 1,
+            "sources": {
+                "antigravity": {
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": False,
+                    "actors": {"local": ["proj-a"]}, "threads": {}, "denied_threads": [],
+                }
+            },
+        })
+        res_rev, rc_rev = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof), file_pair=[f"{live_ag}={cand_ag_pure_revoke}"],
+            out=str(env["priv_dir"] / "app-a1-revoke.json"), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_rev, 0, res_rev)
+
+        # 1c) Supported adapter (Codex) switching explicit -> inherit_projects=True -> PASSES prepare!
+        cand_cx_inh = _write_json(env["priv_dir"] / "cand-a1-cx-inh.json", {
+            "version": 2,
+            "codex_home": str(env["src_codex"]),
+            "state_db": "state_5.sqlite",
+            "inherit_projects": True,
+            "threads": [],
+            "denied_threads": [],
+        })
+        res_cx, rc_cx = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof), file_pair=[f"{live_cx}={cand_cx_inh}"],
+            out=str(env["priv_dir"] / "app-a1-cx-inh.json"), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_cx, 0, res_cx)
+
+        # 1d) Host ALREADY configured with AG inherit_projects=True, threads={}:
+        #     `status` surfaces truthful warning (no auto-restore/expand), and unrelated projects.json edit passes with warning!
+        ag_already_inh = {
+            "version": 1,
+            "sources": {
+                "antigravity": {
+                    "adapter": "antigravity", "root": str(env["src_ag"]), "enabled": True, "inherit_projects": True,
+                    "actors": {"local": ["proj-a"]}, "threads": {}, "denied_threads": [],
+                }
+            },
+        }
+        prof_alr, _, _ = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=codex_exp, agent_doc=ag_already_inh, tag="a1-alr")
+        st_res, st_rc = perm_delta.cmd_status(argparse.Namespace(
+            profile=str(prof_alr), cache_only=False, skip_live_inspect=False,
+            refresh_acceptance_view=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(st_rc, 0, st_res)
+        self.assertFalse(st_res["v1_adapter_capabilities"]["antigravity"]["supports_v1_inheritance"])
+        self.assertTrue(any("v1_unsupported_inheritance_already_active:antigravity" in w for w in st_res["v1_runtime_warnings"]))
+
+        flags_alr = perm_delta.parse_plist_flags(Path(json.loads(prof_alr.read_text())["origin_plist"]))["flags"]
+        live_proj_alr = Path(flags_alr["--config"])
+        cand_proj_alr = _write_json(env["priv_dir"] / "cand-a1-proj-only.json", {
+            "projects": [{**pa, "exclude": ["tmp_secret"]}],
+        })
+        res_unrel, rc_unrel = perm_delta.cmd_v1_prepare_approval(argparse.Namespace(
+            profile=str(prof_alr), file_pair=[f"{live_proj_alr}={cand_proj_alr}"],
+            out=str(env["priv_dir"] / "app-a1-unrel.json"), overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_unrel, 0, res_unrel)
+        self.assertTrue(any("v1_unsupported_inheritance_already_active:antigravity" in w for w in res_unrel["v1_runtime_warnings"]))
+
+    def test_a2_freeze_published_single_state_anchor_and_a6_acceptance_view_staleness(self) -> None:
+        env = self._make_env()
+        pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"])}
+        t1 = "01999999-aaaa-7bbb-8ccc-333333333333"
+        codex_doc = {
+            "version": 2,
+            "codex_home": str(env["src_codex"]), "state_db": "state_5.sqlite", "inherit_projects": False,
+            "threads": [{"id": t1, "project_id": "proj-a"}], "denied_threads": [],
+        }
+        prof, _, _ = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=codex_doc, agent_doc=None, tag="a2a6")
+        prof_doc = json.loads(prof.read_text(encoding="utf-8"))
+        state_dir = Path(prof_doc["state_dir"])
+        output_dir = Path(prof_doc["output_dir"])
+        flags = perm_delta.parse_plist_flags(Path(prof_doc["origin_plist"]))["flags"]
+
+        # Capture pre-change baseline
+        run_dir = env["priv_dir"] / "run-a2a6"
+        run_dir.mkdir(exist_ok=True)
+        os.chmod(run_dir, 0o700)
+        cap_before, rc_b = perm_delta.cmd_capture_baseline(argparse.Namespace(
+            profile=str(prof), out_dir=str(run_dir), prefix="before",
+            freeze_published=False, overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_b, 0, cap_before)
+
+        # Publish snapshot #1 + render acceptance-targets.json using real R6 functions (isolated)
+        bridge = r"""
+import json, sys
+from pathlib import Path
+from ops.acceptance import compute_dashboard_model, load_state_bundle
+from ops.inspect_host import inspect_host
+from ops.releases import load_releases
+from ops.render_dashboard import write_dashboard_outputs
+
+req = json.loads(sys.stdin.read())
+profile = req["profile"]
+state_dir = Path(profile["state_dir"])
+output_dir = Path(profile["output_dir"])
+snap = inspect_host(profile, write_snapshot=True, skip_live_service_checks=True)
+releases_doc = load_releases(Path(profile["repo_dir"]) / "RELEASES.json")
+bundle = load_state_bundle(
+    state_dir,
+    materialize_icloud=False,
+    watermark_path=output_dir / ".observed-watermarks.json",
+    persist_watermarks=True,
+    local_status_path=output_dir / ".local-inspect-status.json",
+    local_host_id=profile["host_id"],
+)
+model = compute_dashboard_model(bundle, releases_doc)
+write_dashboard_outputs(model, output_dir)
+print(json.dumps({"snapshot_seq": snap["snapshot_seq"], "self_sha256": snap["self_sha256"], "rendered_at_utc": model["rendered_at_utc"]}))
+"""
+        pub_info = perm_delta._run_ops_bridge(prof_doc, bridge, {"profile": prof_doc})
+        pub_snap_path = state_dir / "hosts" / prof_doc["host_id"] / "snapshot.json"
+        pub_snap_bytes_before = pub_snap_path.read_bytes()
+
+        # A2: capture-baseline --prefix after --freeze-published freezes EXACT published #1 + targets + bound v1 context!
+        cap_after, rc_a = perm_delta.cmd_capture_baseline(argparse.Namespace(
+            profile=str(prof), out_dir=str(run_dir), prefix="after",
+            freeze_published=True, overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_a, 0, cap_after)
+        self.assertTrue(cap_after["frozen_from_published"])
+        self.assertEqual(cap_after["snapshot_seq"], pub_info["snapshot_seq"])
+        self.assertEqual(cap_after["snapshot_self_sha256"], pub_info["self_sha256"])
+        self.assertIsNotNone(cap_after["targets_path"])
+        self.assertIsNotNone(cap_after["v1_policy_context_path"])
+
+        # plan-delta with frozen published after-snapshot + after-v1-policy-context succeeds with ZERO mismatch warnings!
+        plan, rc_p = perm_delta.cmd_plan_delta(argparse.Namespace(
+            profile=str(prof),
+            before=cap_before["snapshot_path"],
+            after=cap_after["snapshot_path"],
+            targets=cap_after["targets_path"],
+            before_policy_context=cap_before["v1_policy_context_path"],
+            after_policy_context=cap_after["v1_policy_context_path"],
+            out=None, overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_p, 0, plan)
+        self.assertTrue(plan["v1_policy_context_used"])
+        self.assertEqual(plan["policy_context_warnings"], [])
+
+        # Mixing snapshot #1 with a separately captured live context #2 STILL triggers after_context_snapshot_sha256_mismatch!
+        cap_sep, _ = perm_delta.cmd_capture_baseline(argparse.Namespace(
+            profile=str(prof), out_dir=str(run_dir), prefix="separate",
+            freeze_published=False, overwrite=False, _skip_live_service_checks=True,
+        ))
+        plan_mix, _ = perm_delta.cmd_plan_delta(argparse.Namespace(
+            profile=str(prof),
+            before=cap_before["snapshot_path"],
+            after=cap_after["snapshot_path"],
+            targets=cap_after["targets_path"],
+            before_policy_context=cap_before["v1_policy_context_path"],
+            after_policy_context=cap_sep["v1_policy_context_path"],
+            out=None, overwrite=False, _skip_live_service_checks=True,
+        ))
+        self.assertFalse(plan_mix["v1_policy_context_used"])
+        self.assertIn("after_context_snapshot_sha256_mismatch", plan_mix["policy_context_warnings"])
+
+        # A6: Append a newer R6 ledger failure event WITHOUT running render -> status marks acceptance_view_source stale!
+        rec_bridge = r"""
+import json, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+from ops.acceptance import write_acceptance_record
+
+time.sleep(0.02)
+req = json.loads(sys.stdin.read())
+profile = req["profile"]
+snap = json.loads(Path(req["snapshot_path"]).read_text(encoding="utf-8"))
+now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+record = {
+    "schema_version": 1,
+    "acceptance_contract_version": "v1",
+    "host_id": profile["host_id"],
+    "target_type": "repo_agent",
+    "project_id": "proj-a",
+    "source_id": "codex",
+    "verdict": "failed",
+    "evidence_tier": "l4_isolated",
+    "verifier_role": "independent",
+    "verified_by": "synthetic-only",
+    "verified_at_utc": now_iso,
+    "recorded_at_utc": now_iso,
+    "verification_started_at_utc": snap["captured_at_utc"],
+    "bound_snapshot_seq": snap["snapshot_seq"],
+    "bound_snapshot_sha256": snap["self_sha256"],
+    "verified_runtime_fingerprint": snap["runtime"]["content_fingerprint"],
+    "verified_policy_digest": snap["policy"]["full_policy_digest"],
+    "verified_item_scope_digest": snap["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+    "verified_security_boundary_digest": snap["policy"]["host_security_boundary_digest"],
+    "failure_reason": "mcp_missing_native_session",
+    "sample_summary": "synthetic failure test",
+    "report_path": req["snapshot_path"],
+}
+p, saved = write_acceptance_record(Path(profile["state_dir"]), record)
+print(json.dumps({"record_path": str(p), "record_id": saved["record_id"]}))
+"""
+        perm_delta._run_ops_bridge(prof_doc, rec_bridge, {"profile": prof_doc, "snapshot_path": cap_after["snapshot_path"]})
+
+        st_stale, rc_s1 = perm_delta.cmd_status(argparse.Namespace(
+            profile=str(prof), cache_only=False, skip_live_inspect=False,
+            refresh_acceptance_view=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_s1, 0, st_stale)
+        self.assertEqual(st_stale["acceptance_view_source"]["source"], "local_rendered_cache")
+        self.assertTrue(st_stale["acceptance_view_source"]["may_be_stale_vs_ledger"])
+        self.assertIn("ledger_has_newer_events_than_local_render", st_stale["acceptance_view_source"]["staleness_reasons"])
+        self.assertEqual(st_stale["acceptance_view_source"]["ledger_event_count_for_host"], 1)
+        # Before render, cached acceptance_targets still says unverified
+        t_before = [t for t in st_stale["pending_targets_for_host"] if t["target_type"] == "repo_agent" and t["project_id"] == "proj-a" and t["source_id"] == "codex"][0]
+        self.assertEqual(t_before["current_status"], "unverified")
+
+        # After render (preserving published snapshot bytes!), status reports failed & not stale!
+        ren_bridge = r"""
+import json, sys
+from pathlib import Path
+from ops.acceptance import compute_dashboard_model, load_state_bundle
+from ops.releases import load_releases
+from ops.render_dashboard import write_dashboard_outputs
+
+req = json.loads(sys.stdin.read())
+profile = req["profile"]
+state_dir = Path(profile["state_dir"])
+output_dir = Path(profile["output_dir"])
+releases_doc = load_releases(Path(profile["repo_dir"]) / "RELEASES.json")
+bundle = load_state_bundle(
+    state_dir,
+    materialize_icloud=False,
+    watermark_path=output_dir / ".observed-watermarks.json",
+    persist_watermarks=True,
+    local_status_path=output_dir / ".local-inspect-status.json",
+    local_host_id=profile["host_id"],
+)
+model = compute_dashboard_model(bundle, releases_doc)
+write_dashboard_outputs(model, output_dir)
+print(json.dumps({"ok": True}))
+"""
+        perm_delta._run_ops_bridge(prof_doc, ren_bridge, {"profile": prof_doc})
+        st_fresh, rc_s2 = perm_delta.cmd_status(argparse.Namespace(
+            profile=str(prof), cache_only=False, skip_live_inspect=False,
+            refresh_acceptance_view=False, _skip_live_service_checks=True,
+        ))
+        self.assertEqual(rc_s2, 0, st_fresh)
+        self.assertFalse(st_fresh["acceptance_view_source"]["may_be_stale_vs_ledger"])
+        t_after = [t for t in st_fresh["pending_targets_for_host"] if t["target_type"] == "repo_agent" and t["project_id"] == "proj-a" and t["source_id"] == "codex"][0]
+        self.assertEqual(t_after["current_status"], "failed")
+        self.assertEqual(pub_snap_path.read_bytes(), pub_snap_bytes_before)
+
+        # Mutating live config after publish causes --freeze-published to FAIL CLOSED!
+        live_proj = Path(flags["--config"])
+        _write_json(live_proj, {"projects": [{**pa, "exclude": ["drifted"]}]})
+        with self.assertRaises(RuntimeError):
+            perm_delta.cmd_capture_baseline(argparse.Namespace(
+                profile=str(prof), out_dir=str(run_dir), prefix="drifted",
+                freeze_published=True, overwrite=False, _skip_live_service_checks=True,
+            ))
+
+    def test_a3_supported_grant_mode_transition_and_a4_host_unscoped_revocation(self) -> None:
+        env = self._make_env()
+        pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"])}
+        t_proj = "01999999-aaaa-7bbb-8ccc-444444444444"
+        t_unscoped = "01999999-aaaa-7bbb-8ccc-555555555555"
+
+        # Baseline: Codex explicit on proj-a + one host-level unscoped thread (project_id=None)
+        cx_before = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": False,
+            "threads": [{"id": t_proj, "project_id": "proj-a"}, {"id": t_unscoped}],
+            "denied_threads": [],
+        }
+        # A3a: Supported Codex switches proj-a from explicit -> inherit_projects=True (t_proj NOT denied)
+        cx_inherit = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": True,
+            "threads": [{"id": t_unscoped}],
+            "denied_threads": [],
+        }
+        # A3b: Same switch BUT t_proj explicitly added to denied_threads -> MUST be true revocation!
+        cx_inherit_denied = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": True,
+            "threads": [{"id": t_unscoped}],
+            "denied_threads": [t_proj],
+        }
+        # A4a: Remove ONLY host-level unscoped thread (inherit_projects=False), keep proj-a untouched!
+        cx_rm_unscoped_no_inh = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": False,
+            "threads": [{"id": t_proj, "project_id": "proj-a"}],
+            "denied_threads": [],
+        }
+        # A4b: Remove ONLY host-level unscoped thread while inherit_projects=True!
+        cx_rm_unscoped_with_inh_before = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": True,
+            "threads": [{"id": t_unscoped}],
+            "denied_threads": [],
+        }
+        cx_rm_unscoped_with_inh_after = {
+            "codex_home": str(env["src_codex"]),
+            "inherit_projects": True,
+            "threads": [],
+            "denied_threads": [],
+        }
+
+        prof, s_b, c_b = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_before, agent_doc=None, tag="a34-b")
+        _, s_inh, c_inh = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_inherit, agent_doc=None, tag="a3-inh")
+        _, s_inh_den, c_inh_den = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_inherit_denied, agent_doc=None, tag="a3-den")
+        _, s_rm_u1, c_rm_u1 = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_rm_unscoped_no_inh, agent_doc=None, tag="a4-noinh")
+        _, s_u2_b, c_u2_b = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_rm_unscoped_with_inh_before, agent_doc=None, tag="a4-inh-b")
+        _, s_u2_a, c_u2_a = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=cx_rm_unscoped_with_inh_after, agent_doc=None, tag="a4-inh-a")
+
+        # Verify A3a: NOT blindly classified as revoked; classified as attribution-dependent transition!
+        rc1, p_a3a = self._run_cli([
+            "plan-delta", "--profile", str(prof), "--before", str(s_b), "--after", str(s_inh),
+            "--before-policy-context", str(c_b), "--after-policy-context", str(c_inh),
+        ])
+        self.assertEqual(rc1, 0, p_a3a)
+        self.assertEqual(p_a3a["diff"]["revoked_repo_agent_cells"], [])
+        self.assertEqual(len(p_a3a["diff"]["grant_mode_transition_threads"]), 1)
+        tr = p_a3a["diff"]["grant_mode_transition_threads"][0]
+        self.assertEqual(tr["project_id"], "proj-a")
+        self.assertEqual(tr["source_id"], "codex")
+        self.assertEqual(tr["transitioned_explicit_threads"], [t_proj])
+        self.assertTrue(tr["may_reuse_as_representative_sample_if_attribution_matches"])
+        kinds_a3a = {c["check_kind"] for c in p_a3a["required_delta_checks"]}
+        self.assertIn("grant_mode_transition_verification", kinds_a3a)
+        self.assertIn("repo_agent_positive_history", kinds_a3a)
+        self.assertNotIn("revoked_history_access", kinds_a3a)
+        self.assertIn("授权方式切换核验", p_a3a["chatgpt_web_prompt"])
+
+        # Verify A3b: Denied thread during switch IS classified as true revocation!
+        rc2, p_a3b = self._run_cli([
+            "plan-delta", "--profile", str(prof), "--before", str(s_b), "--after", str(s_inh_den),
+            "--before-policy-context", str(c_b), "--after-policy-context", str(c_inh_den),
+        ])
+        self.assertEqual(rc2, 0, p_a3b)
+        self.assertEqual(len(p_a3b["diff"]["revoked_repo_agent_cells"]), 1)
+        self.assertEqual(p_a3b["diff"]["revoked_repo_agent_cells"][0]["change_reason"], "explicit_thread_denied")
+        self.assertEqual(p_a3b["diff"]["grant_mode_transition_threads"], [])
+
+        # Verify A4a: Host-level unscoped removal (inherit_projects=False) -> targeted host-level check ONLY, NOT project matrix!
+        rc3, p_a4a = self._run_cli([
+            "plan-delta", "--profile", str(prof), "--before", str(s_b), "--after", str(s_rm_u1),
+            "--before-policy-context", str(c_b), "--after-policy-context", str(c_rm_u1),
+        ])
+        self.assertEqual(rc3, 0, p_a4a)
+        self.assertEqual(p_a4a["diff"]["positive_repo_agent_cells"], [])
+        self.assertEqual(p_a4a["diff"]["revoked_repo_agent_cells"], [])
+        self.assertEqual(len(p_a4a["required_delta_checks"]), 1)
+        hc1 = p_a4a["required_delta_checks"][0]
+        self.assertEqual(hc1["check_kind"], "host_unscoped_explicit_thread_revoked")
+        self.assertEqual(hc1["scope_level"], "host_unscoped")
+        self.assertIsNone(hc1["project_id"])
+        self.assertEqual(hc1["removed_unscoped_threads"], [t_unscoped])
+        self.assertFalse(hc1["may_remain_visible_via_project_inheritance"])
+        self.assertIn(t_unscoped, p_a4a["chatgpt_web_prompt"])
+        self.assertIn("project_id=null", p_a4a["chatgpt_web_prompt"])
+
+        # Verify A4b: Host-level unscoped removal while inherit_projects=True -> distinguishes explicit entry vs effective visibility!
+        rc4, p_a4b = self._run_cli([
+            "plan-delta", "--profile", str(prof), "--before", str(s_u2_b), "--after", str(s_u2_a),
+            "--before-policy-context", str(c_u2_b), "--after-policy-context", str(c_u2_a),
+        ])
+        self.assertEqual(rc4, 0, p_a4b)
+        self.assertEqual(p_a4b["diff"]["positive_repo_agent_cells"], [])
+        self.assertEqual(p_a4b["diff"]["revoked_repo_agent_cells"], [])
+        self.assertEqual(len(p_a4b["required_delta_checks"]), 1)
+        hc2 = p_a4b["required_delta_checks"][0]
+        self.assertEqual(hc2["check_kind"], "host_unscoped_explicit_thread_revoked")
+        self.assertIsNone(hc2["project_id"])
+        self.assertTrue(hc2["explicit_entry_revoked"])
+        self.assertTrue(hc2["codex_project_inheritance_active"])
+        self.assertTrue(hc2["may_remain_visible_via_project_inheritance"])
+        self.assertIn("最终有效可见性", p_a4b["chatgpt_web_prompt"])
+
+    def test_a5_external_profile_discovery_ambiguity_guard_and_a7_v1_vs_v2_refusal_semantics(self) -> None:
+        env = self._make_env()
+        # A5: External Application Support discovery + strict ambiguity guard + explicit bindings
+        home = env["root"] / "syn-home"
+        ws = home / "workspaces" / "visible-project"
+        ws.mkdir(parents=True)
+        app_prof_1 = home / "Library" / "Application Support" / "Synthetic Peters Ops" / "host-profile.local.json"
+        app_prof_1.parent.mkdir(parents=True)
+        app_prof_1.write_text("{}", encoding="utf-8")
+
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(ws)
+            with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+                os.environ.pop(perm_delta.PROFILE_ENV_VAR, None)
+                # Unique external Application Support profile -> discovered cleanly!
+                self.assertEqual(perm_delta.discover_profile(None), app_prof_1.resolve())
+
+                # Second candidate in Application Support -> REFUSES TO GUESS (fails closed)!
+                app_prof_2 = home / "Library" / "Application Support" / "Second Peters Ops" / "host-profile.local.json"
+                app_prof_2.parent.mkdir(parents=True)
+                app_prof_2.write_text("{}", encoding="utf-8")
+                with self.assertRaises(RuntimeError) as cm:
+                    perm_delta.discover_profile(None)
+                self.assertIn("refusing to guess", str(cm.exception))
+
+                # Explicit --profile resolves deterministically despite multiple candidates
+                self.assertEqual(perm_delta.discover_profile(str(app_prof_1)), app_prof_1.resolve())
+
+                # Explicit PETERS_MCP_HOST_PROFILE resolves deterministically despite multiple candidates
+                with mock.patch.dict(os.environ, {perm_delta.PROFILE_ENV_VAR: str(app_prof_2)}):
+                    self.assertEqual(perm_delta.discover_profile(None), app_prof_2.resolve())
+
+                # Explicit workspace binding file .agents/host-profile-path.local.json resolves deterministically
+                ptr = ws / ".agents" / "host-profile-path.local.json"
+                ptr.parent.mkdir(parents=True, exist_ok=True)
+                ptr.write_text(json.dumps({"profile_path": str(app_prof_1)}), encoding="utf-8")
+                self.assertEqual(perm_delta.discover_profile(None), app_prof_1.resolve())
+        finally:
+            os.chdir(old_cwd)
+
+        # A7: Mode-aware file refusal semantics (`v1` -> `unknown_project`, `v2` -> `scope_revoked`, raw code preserved)
+        pa = {"id": "proj-a", "name": "A", "root": str(env["proj_a"])}
+        pb = {"id": "proj-b", "name": "B", "root": str(env["proj_b"])}
+        prof_v1, s_v1_ab, c_v1_ab = self._make_v1_profile_and_snap(env, projects=[pa, pb], codex_doc=None, agent_doc=None, tag="a7-v1-ab")
+        _, s_v1_a, c_v1_a = self._make_v1_profile_and_snap(env, projects=[pa], codex_doc=None, agent_doc=None, tag="a7-v1-a")
+        rc_v1, p_v1 = self._run_cli([
+            "plan-delta", "--profile", str(prof_v1), "--before", str(s_v1_ab), "--after", str(s_v1_a),
+            "--before-policy-context", str(c_v1_ab), "--after-policy-context", str(c_v1_a),
+        ])
+        self.assertEqual(rc_v1, 0, p_v1)
+        rev_chk_v1 = [c for c in p_v1["required_delta_checks"] if c["check_kind"] == "revoked_project_verification"][0]
+        self.assertEqual(rev_chk_v1["expected_refusal_semantics"]["policy_mode"], "v1")
+        self.assertIn("unknown_project", rev_chk_v1["expected_refusal_semantics"]["file_call_expected_codes"])
+        self.assertTrue(rev_chk_v1["expected_refusal_semantics"]["preserve_raw_error_code"])
+        self.assertIn("unknown_project", p_v1["chatgpt_web_prompt"])
+        self.assertNotIn("确认返回 `scope_revoked`", p_v1["chatgpt_web_prompt"])
+
+        prof_v2, s_v2_ab = self._make_v2_profile_and_snap(env, projects=[pa, pb], sources_enabled={"codex": True}, tag="a7-v2-ab")
+        _, s_v2_a = self._make_v2_profile_and_snap(env, projects=[pa], sources_enabled={"codex": True}, tag="a7-v2-a")
+        rc_v2, p_v2 = self._run_cli([
+            "plan-delta", "--profile", str(prof_v2), "--before", str(s_v2_ab), "--after", str(s_v2_a),
+        ])
+        self.assertEqual(rc_v2, 0, p_v2)
+        rev_chk_v2 = [c for c in p_v2["required_delta_checks"] if c["check_kind"] == "revoked_project_verification"][0]
+        self.assertEqual(rev_chk_v2["expected_refusal_semantics"]["policy_mode"], "v2")
+        self.assertIn("scope_revoked", rev_chk_v2["expected_refusal_semantics"]["file_call_expected_codes"])
+        self.assertIn("scope_revoked", p_v2["chatgpt_web_prompt"])
 
 
 if __name__ == "__main__":

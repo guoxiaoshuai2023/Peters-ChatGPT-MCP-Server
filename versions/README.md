@@ -1,12 +1,25 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.5.8`](0.5.8/AGENT_HISTORY.md)**（正式 Tag `v0.5.8`，`main` 合并提交 `5b79fc93e47df8694773b078b51c7df7ffffb257`，L4 PASS 冻结提交 `8da55c456779c1ed71cd9db4e0e0620b967ffd38`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.5.9`](0.5.9/AGENT_HISTORY.md)**（正式 Tag `v0.5.9` 指向已验收 `main` 代码合并提交 `3edb236e4908ac5a5488d916f6b2e600dd4b163d`，L4 PASS 冻结提交 `23e4ef2f8d663e2185a212e648a598013306052a`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.5.8`](0.5.8/AGENT_HISTORY.md)**（从冻结的 `0.5.7` 派生，已完成独立 L4 R3 复验、合并 `main`、通过合并后 CI 及真实 ChatGPT L5 验收，源码保持冻结不变）：
+**当前正式版本快照：[`0.5.9`](0.5.9/AGENT_HISTORY.md)**（从冻结的 `0.5.8` 派生，已完成独立 L4 复验、合并 `main`、通过合并后 CI 及单机真实 ChatGPT Web L5 验收，源码保持冻结不变）：
+
+- **Antigravity 结构化 `USER_INPUT` 与上下文压缩健壮性（`agent_history_antigravity_native.py` / `agent_history_antigravity.py`）**：系统性补齐 `CortexStepUserInput.items` 结构化公开输入校验与正文一致性匹配（有界非递归 `_items_match_body` 配合资源上限），支持正常上下文压缩后出现的 `status=5` 项、受验 `type=2` 技能项（要求规范本地技能根路径来源证明与 `<SKILL>` 模板绑定）、`PathScopeItem` 与公开正文规范目标路径一一对应以及 `CortexStepUserInput.7` 文档审批批注，避免正常 `/compact` 或合法结构化交互导致整条会话失读；同时保留默认 `include_attachment_placeholders=False` 及既有静态路径例外与敏感/私有路径拦截红线，对来源不可证实的原生系统消息步骤（如未知生产者步骤）继续保持严格 fail-closed，不以降低归属证明换取读取成功率。
+- **DeepSeek Harness v4 历史发现与子 Agent 归属增强（`agent_history_deepseek.py`）**：兼容新创建或标题为空字符串（`""`）的 `session/title` 记录，不因空标题中断索引解析；完善同项目子 Agent 会话的父归属继承校验与只读覆盖表达，保持跨项目隔离与撤权即时生效。
+- **本机只读诊断与诚实失败分类（`agent_history_admin.py` / `agent_history_source.py`）**：新增只读、有界且路径安全的 `diagnose_project` 诊断能力与清晰的结构化原因分类，辅助运维快速区分权限未覆盖、迁移后路径归属未闭环、不可验证原生步骤与资源/格式边界；对外 MCP 仍保持不透明错误码与零私有路径泄露。
+- **正式验收与发布状态**：已完成全部历史健壮性与对抗边界回归测试（完整 bare-metal 套件 1,159 项全通过，含 `v0.5.9` 专项 13 项及独立运维层 29 项）、5 版本可复构校验（`0.5.5`–`0.5.9`）、独立 L4 PASS（`23e4ef2f8d663e2185a212e648a598013306052a`）、合并 `main`（`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、合并后 CI 绿灯与单机真实 ChatGPT Web L5 验收，正式确立为当前稳定维护基线（正式 Tag / Release `v0.5.9`，推荐安全回滚版本 `v0.5.8`）；各主机的实际部署状态与分项目验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](../ops/mcp_ops.py) 分机追踪。[构建清单](0.5.9/BUILD_SPEC.json)
+
+| `v0.5.9` 正式固定包 | SHA-256 |
+| --- | --- |
+| source content | `86df0545518031fb4859d89dbb340ca2353ce8cf5781235a9639a8c0c0547aca` |
+| candidate（正式生产运行包） | `3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01` |
+| generated inspection rollback | `cb29da61e5217daad9445ec2035188450ac37ace2d1205e5c3988616581943ad` |
+
+**冻结推荐回滚快照：[`0.5.8`](0.5.8/AGENT_HISTORY.md)**（从冻结的 `0.5.7` 派生，已完成独立 L4 R3 复验、合并 `main`、通过合并后 CI 及真实 ChatGPT L5 验收，现作为 `v0.5.9` 推荐安全回滚基线，源码保持冻结不变）：
 
 - **项目最外层目录一次授权覆盖全工作区（`workspaces.py` / `catalog.py` / `file_targets.py` / `file_discovery.py` / `file_jobs.py` / `agent_history_admin.py` / `agent_history_generation.py` / `history.py` / `agent_history.py` / `agent_history_antigravity.py` / `agent_history_codeg.py` / `agent_history_deepseek.py`）**：结合前置有界无符号链接发现（`MAX_CONTAINED_REPO_DEPTH = 32`、`MAX_CONTAINED_SCAN_DIRS = 4096`、`MAX_CONTAINED_REPOS = 128`，仅跳过重型依赖/缓存目录，不再跳过 `build`/`dist` 或普通隐藏目录）与面向全部四来源历史的**顺序无关候选驱动自底向上反向核验**（`associate()` + `linked_worktree_roots_for_paths_detailed()`，历史归属不受前置深度/兄弟目录数/仓库数限制；外部 worktree 向上回溯上限 `512` 且仅在到达终态后提交节点缓存，杜绝深层截断污染浅层兄弟路径；任意反向预筛预算截断包括 `4096` 去重路径或 DeepSeek `256` 子条目 / `256` slug 抽检上限均如实上报 `coverage_complete=false` 与 `resource_exhausted`），并通过按项目协作式 `discover_all_iter()` 让出、Codex 复用当次 `scope.worktrees` 快照及零 TTL 实时物理戳校验（`locations`/`controls`/`registrations`/`head_refs` 与 `_contained_primary_repos` 任一变化即失效重扫）消除多项目后台 QoS（`taskpolicy -b`）重复步骤超时与校验重跑活锁；自动覆盖项目根、普通子目录、任意深度自有主仓库、外层仓库内嵌套独立主仓库、自有 Git submodule（含外部 worktree 内初始化的 submodule）、工作区内 bare 仓库及其外部关联 worktree、激活后任意分支新建外部关联 worktree 以及可证实同项目分叉/子 Agent 子线程，同时保留 `main` 目录身份与创建时间连续性；支持精确非通配符 `!relative/path` `exclude` 豁免项（如 `["private", "!private/repo-main"]`）默认隔离全部私有兄弟目录及已删除私有子目录并精准放行源码仓；对嵌套在最外层目录内的自托管 `v2` 授权库要求 `store.path` 与 `store.anchor_path` 均显式落入 `exclude` 且运行时保持硬拦截；对目录内植入的外部 `.git` 指针文件、外部伪造 submodule 指针、符号链接、跨项目 worktree 重叠与热撤权保持严格 fail-closed。
 - **Antigravity Desktop 2.36 `USER_INPUT` 轨迹不变式补齐与长会话 SQLite 快照上限（`agent_history_antigravity_native.py` / `agent_history_source.py` / `agent_history_antigravity_relations.py`）**：在严格单调时间窗（`birth <= created_at <= started_at <= completed_at` 且 `step_completed >= max(last_created, last_commit)`）与默认桌面 Agent 不变式下支持跨执行排队的 `USER_INPUT`；严格校验 `CortexStepUserInput.7`（`.exa.codeium_common_pb.ArtifactComment`）文档审批（"Proceed"）与批注输入（覆盖空/非空 `user_response` 与压缩步骤），核对 `file:///` URI、`Comments on artifact URI:` 外壳及 `invocations` 提示摘要，公开正文不泄露本机 `file:///` 路径；伪造/回溯变体严格 fail-closed；同时将流式落盘 SQLite 快照字节上限（`_MAX_SQLITE`）由 96 MiB 提升至 256 MiB（子轨迹总上限 512 MiB），确保超 96 MiB 的长周期活跃 `.db` + `-wal` 会话在既有 256 MiB 工作进程 RSS 约束下仍可稳定核验与读取。
-- **正式验收与发布状态**：已完成新增最外层单次授权、深层/隐藏/`build`/嵌套仓库/submodule/bare 仓库/超前置上限回退、顺序无关反向预筛与诚实覆盖截断、实时物理戳发现缓存与协作让出、动态 worktree、跨 worktree 分叉/子 Agent 子线程、私有排除与对抗边界、Antigravity 2.36 排队/文档审批测试、完整 bare-metal 回归套件（1,146 项全通过）、双次干净构建校验、独立 L4 R3 PASS、合并 `main`（`5b79fc93e47df8694773b078b51c7df7ffffb257`）、合并后 CI 绿灯与真实 ChatGPT L5 验收，正式确立为当前稳定维护基线（正式 Tag / Release `v0.5.8`）；各主机的实际部署状态与分项目验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](../ops/mcp_ops.py) 分机追踪。[构建清单](0.5.8/BUILD_SPEC.json)
+- **正式验收与发布状态**：已完成新增最外层单次授权、深层/隐藏/`build`/嵌套仓库/submodule/bare 仓库/超前置上限回退、顺序无关反向预筛与诚实覆盖截断、实时物理戳发现缓存与协作让出、动态 worktree、跨 worktree 分叉/子 Agent 子线程、私有排除与对抗边界、Antigravity 2.36 排队/文档审批测试、完整 bare-metal 回归套件（1,146 项全通过）、双次干净构建校验、独立 L4 R3 PASS、合并 `main`（`5b79fc93e47df8694773b078b51c7df7ffffb257`）、合并后 CI 绿灯与真实 ChatGPT L5 验收，曾作为上一代稳定维护基线（正式 Tag / Release `v0.5.8`），现保留为 `v0.5.9` 推荐安全回滚基线。[构建清单](0.5.8/BUILD_SPEC.json)
 
 | `v0.5.8` 正式固定包 | SHA-256 |
 | --- | --- |

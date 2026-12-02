@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.5.8",
+  "current_stable": "0.5.9",
   "releases": {
+    "0.5.9": {
+      "version": "0.5.9",
+      "status": "approved_production",
+      "tag": "v0.5.9",
+      "git_main_commit": "3edb236e4908ac5a5488d916f6b2e600dd4b163d",
+      "l4_frozen_commit": "23e4ef2f8d663e2185a212e648a598013306052a",
+      "version_dir": "versions/0.5.9",
+      "snapshot_id": "productized-four-source-history-0.5.9-candidate",
+      "source_content_fingerprint": "86df0545518031fb4859d89dbb340ca2353ce8cf5781235a9639a8c0c0547aca",
+      "candidate_fingerprint": "3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01",
+      "rollback_fingerprint": "cb29da61e5217daad9445ec2035188450ac37ace2d1205e5c3988616581943ad",
+      "payload_file_count": 69,
+      "recommended_rollback_version": "0.5.8",
+      "summary": "History reading robustness: Antigravity structured USER_INPUT items (including compacted status=5, verified type=2 skills, path scopes, and artifact comments), DeepSeek Harness v4 empty-string session/title and subagent parent attribution, read-only local project diagnostics, and preserved fail-closed provenance and security boundaries."
+    },
     "0.5.8": {
       "version": "0.5.8",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.5.8",
       "git_main_commit": "5b79fc93e47df8694773b078b51c7df7ffffb257",
       "l4_frozen_commit": "8da55c456779c1ed71cd9db4e0e0620b967ffd38",
@@ -20,7 +35,7 @@
     },
     "0.5.7": {
       "version": "0.5.7",
-      "status": "frozen_rollback_supported",
+      "status": "frozen_archived",
       "tag": null,
       "git_main_commit": "4d7a36aab0c6be7b731a7bcd21ded4e945c9ee14",
       "l4_frozen_commit": "9cc619e9a6c3e627e837fe6794665749fa700f77",

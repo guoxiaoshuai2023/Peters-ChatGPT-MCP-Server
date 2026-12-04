@@ -470,7 +470,7 @@ class IsolatedHistory:
             if sock is not None:
                 try:
                     select.select([sock], [sock] if want_write else [], [], 0.01)
-                except (OSError, ValueError):
+                except (OSError, ValueError, TypeError):
                     time.sleep(0.01)
             else:
                 time.sleep(0.01)

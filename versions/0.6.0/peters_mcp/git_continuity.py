@@ -299,7 +299,10 @@ class ProjectGitIndex:
             info = self._projects[pid]
             return bool(live_cdir and live_cdir in info['common_dirs'])
 
-        # 1. Cryptographic commit containment (`git cat-file -e <sha>^{commit}`).
+        # Evaluate ALL commit and remote observations across ALL authorized projects before
+        # deciding attribution. Any ambiguity or contradiction across observations fails closed
+        # irrespective of input order or expected project_id.
+        observed_commit_pids: set[str] = set()
         clean_shas = [s.strip() for s in (git_shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())]
         for sha in clean_shas:
             matched_pids = []
@@ -317,20 +320,11 @@ class ProjectGitIndex:
                 # Commit exists in multiple authorized projects -> genuinely ambiguous; fail closed!
                 return None
             if len(matched_pids) == 1:
-                pid = matched_pids[0]
-                if project_id and pid != project_id:
-                    return None
-                info = self._projects[pid]
-                return {
-                    'state': 'matched',
-                    'project_id': pid,
-                    'worktree_id': 'migrated-worktree',
-                    'root': str(info['root']),
-                    'repository_id': info['repository_id'],
-                    'reason': 'git_commit_continuity',
-                }
+                observed_commit_pids.add(matched_pids[0])
+        if len(observed_commit_pids) > 1:
+            return None
 
-        # 2. Unique normalized Git remote origin URL match across ALL authorized projects.
+        observed_url_pids: set[str] = set()
         for raw_url in git_origin_urls or ():
             norm = normalize_git_url(raw_url)
             if not norm:
@@ -339,17 +333,22 @@ class ProjectGitIndex:
             if len(candidates) > 1:
                 return None
             if len(candidates) == 1:
-                pid = candidates[0]
-                if project_id and pid != project_id:
-                    return None
-                info = self._projects[pid]
-                return {
-                    'state': 'matched',
-                    'project_id': pid,
-                    'worktree_id': 'migrated-worktree',
-                    'root': str(info['root']),
-                    'repository_id': info['repository_id'],
-                    'reason': 'git_origin_continuity',
-                }
+                observed_url_pids.add(candidates[0])
+        if len(observed_url_pids) > 1:
+            return None
 
-        return None
+        reconciled = observed_commit_pids | observed_url_pids
+        if len(reconciled) != 1:
+            return None
+        pid = next(iter(reconciled))
+        if project_id and pid != project_id:
+            return None
+        info = self._projects[pid]
+        return {
+            'state': 'matched',
+            'project_id': pid,
+            'worktree_id': 'migrated-worktree',
+            'root': str(info['root']),
+            'repository_id': info['repository_id'],
+            'reason': 'git_commit_continuity' if observed_commit_pids else 'git_origin_continuity',
+        }

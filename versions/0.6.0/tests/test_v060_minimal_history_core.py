@@ -233,7 +233,8 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Table WITHOUT status column: must read field 4 from protobuf and report partial if missing/pruned.
+            # Table WITHOUT status column: must report status_column_missing even when protobuf field 4 == 3,
+            # and must report partial on invalid UTF-8, empty ArtifactComment, unknown scope item, or pruned slot.
             db = sqlite3.connect(ag / "conversations" / f"{cid}.db")
             db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)")
             u_meta = _pb_varint(3, 4)
@@ -257,7 +258,31 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             obs, proj_res = capture(adapter, found[0])
             self.assertEqual([m.text for m in proj_res.messages], ["rest"])
             self.assertEqual(obs.state, "partial")
+            self.assertIn("status_column_missing", proj_res.warnings)
             self.assertIn("partial_records_skipped", proj_res.warnings)
+
+            # Separate isolated DB tests: invalid UTF-8 tail & empty ArtifactComment MUST BOTH report partial!
+            for label, cid_case, slot_bytes, expected_len in (
+                ("bad_utf8", "22222222-3333-4444-5555-888888888881", _pb_bytes(3, _pb_bytes(1, b"hello\xff")), 1),
+                ("empty_comment", "22222222-3333-4444-5555-888888888882", _pb_bytes(7, b""), 0),
+            ):
+                with self.subTest(label=label):
+                    with sqlite3.connect(ag / "conversation_summaries.db") as cidx:
+                        cidx.execute(
+                            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (cid_case, label, 1, "2026-12-03T15:10:00Z", json.dumps([f"file://{proj}"]), "", 0, "", ""),
+                        )
+                        cidx.commit()
+                    cdb = sqlite3.connect(ag / "conversations" / f"{cid_case}.db")
+                    cdb.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)")
+                    pay = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, u_meta) + _pb_bytes(19, slot_bytes)
+                    cdb.execute("INSERT INTO steps VALUES (0, 14, 3, ?, ?)", (u_meta, pay))
+                    cdb.commit()
+                    cdb.close()
+                    obs_c, proj_c = capture(adapter, adapter.describe(cid_case))
+                    self.assertEqual(obs_c.state, "partial", (label, obs_c, proj_c.warnings))
+                    self.assertIn("partial_records_skipped", proj_c.warnings)
+                    self.assertEqual(len(proj_c.messages), expected_len)
 
     def test_db_fallback_rejects_unverified_source_and_unfinished_status_honestly(self):
         with tempfile.TemporaryDirectory(prefix="v060-ag-db-unv-", dir="/private/tmp") as td:
@@ -683,11 +708,18 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             subprocess.check_call(["git", "clone", "-q", str(ra), str(rb)])
             self._git(rb, "remote", "set-url", "origin", "https://github.com/example-org/shared-repo.git")
 
-            # Unique commit only on ra
+            # Unique commit on ra and unique commit + remote on rb
             (ra / "only-a.txt").write_text("only-a\n", encoding="utf-8")
             self._git(ra, "add", "only-a.txt")
             self._git(ra, "commit", "-m", "unique-a")
             sha_unique = self._git(ra, "rev-parse", "HEAD")
+
+            self._git(rb, "config", "user.email", "t@example.com")
+            self._git(rb, "config", "user.name", "T")
+            (rb / "only-b.txt").write_text("only-b\n", encoding="utf-8")
+            self._git(rb, "add", "only-b.txt")
+            self._git(rb, "commit", "-m", "unique-b")
+            sha_unique_b = self._git(rb, "rev-parse", "HEAD")
 
             cfg = tdp / "projects.json"
             cfg.write_text(json.dumps({"projects": [
@@ -700,11 +732,16 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             # Shared commit & shared remote MUST fail closed as ambiguous EVEN when project_id="proj-a" is passed!
             self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_shared], project_id="proj-a"))
             self.assertIsNone(gidx.match_by_git_continuity(gone, ["https://github.com/example-org/shared-repo.git"], [], project_id="proj-a"))
+            # Contradictory commit evidence (proj-a + proj-b in either order) MUST fail closed!
+            self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_unique, sha_unique_b], project_id="proj-a"))
+            self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_unique_b, sha_unique], project_id="proj-a"))
             # Unique commit only in proj-a matches proj-a and fails closed for proj-b!
             self.assertEqual(gidx.match_by_git_continuity(gone, [], [sha_unique], project_id="proj-a")["project_id"], "proj-a")
             self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_unique], project_id="proj-b"))
 
-            # Real worktree add -> move -> new turns in moved wt (sqlite cwd still old) -> remove!
+            # Real worktree add -> move -> new turns -> remove:
+            # 1) With positive per-context Git evidence (state_5.sqlite cwd=wt_new + git_sha=sha_unique): readable!
+            # 2) Without positive evidence for deleted wt_new: fails closed with association_unverified!
             wt_old, wt_new = tdp / "wt-old", tdp / "wt-new"
             self._git(ra, "worktree", "add", "-b", "feat/reloc", str(wt_old))
             self._git(ra, "worktree", "move", str(wt_old), str(wt_new))
@@ -740,7 +777,7 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             )
             sdb.execute(
                 "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (tid, str(roll), str(wt_old), "Relocated then removed", 1796350000, 0, 1796340000, sha_unique, "feat/reloc", ""),
+                (tid, str(roll), str(wt_new), "Relocated with sqlite git proof", 1796350000, 0, 1796340000, sha_unique, "feat/reloc", ""),
             )
             sdb.commit()
             sdb.close()
@@ -754,6 +791,67 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             self.assertEqual([t["thread_id"] for t in found], [tid])
             read = hist.read_codex_thread(thread_id=tid)
             self.assertEqual([e["text"] for e in read["entries"]], ["Turn 1", "Turn 2 after move"])
+
+            # Without positive provenance for deleted wt_new (sqlite still points only at wt_old): MUST fail closed with association_unverified!
+            sdb = sqlite3.connect(codex_home / "state_5.sqlite")
+            sdb.execute("UPDATE threads SET cwd = ? WHERE id = ?", (str(wt_old), tid))
+            sdb.commit()
+            sdb.close()
+            hist_unv = HistoryAccess(hcfg, cat.projects, catalog=cat)
+            with self.assertRaises(AccessError) as ctx_unv:
+                hist_unv.read_codex_thread(thread_id=tid)
+            self.assertEqual(ctx_unv.exception.code, "association_unverified")
+
+            # Same-project sparse fork after parent worktree removal: BOTH parent (2) and child (4) remain readable!
+            wt_parent = tdp / "wt-parent-fork"
+            self._git(ra, "worktree", "add", "-b", "feat/parent-fork", str(wt_parent))
+            p_id = "01a77777-2222-7222-8333-444444444441"
+            c_id = "01a77777-2222-7222-8333-444444444442"
+            p_roll = sdir / f"rollout-2026-12-04T00-02-00-{p_id}.jsonl"
+            p_lines = [
+                json.dumps({"type": "session_meta", "timestamp": "2026-12-04T00:02:00Z",
+                            "payload": {"id": p_id, "cwd": str(wt_parent), "timestamp": "2026-12-04T00:02:00Z",
+                                        "git": {"commit_hash": sha_unique}}}),
+                json.dumps({"type": "turn_context", "timestamp": "2026-12-04T00:02:01Z",
+                            "payload": {"turn_id": "p1", "cwd": str(wt_parent)}}),
+                json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:02:02Z",
+                            "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Parent Q"}]}}),
+                json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:02:03Z",
+                            "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "Parent A"}]}}),
+            ]
+            p_raw = ("\n".join(p_lines) + "\n").encode("utf-8")
+            p_roll.write_bytes(p_raw)
+            c_roll = sdir / f"rollout-2026-12-04T00-03-00-{c_id}.jsonl"
+            c_roll.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "timestamp": "2026-12-04T00:03:00Z",
+                                "payload": {"id": c_id, "cwd": str(ra), "timestamp": "2026-12-04T00:03:00Z",
+                                            "forked_from_id": p_id,
+                                            "history_base": {"thread_id": p_id, "end_ordinal_exclusive": len(p_lines), "end_byte_offset": len(p_raw)}}}),
+                    json.dumps({"type": "turn_context", "timestamp": "2026-12-04T00:03:01Z",
+                                "payload": {"turn_id": "c1", "cwd": str(ra)}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:03:02Z",
+                                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Child Q"}]}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:03:03Z",
+                                "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": [{"type": "output_text", "text": "Child A"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sdb = sqlite3.connect(codex_home / "state_5.sqlite")
+            sdb.execute("DELETE FROM threads WHERE id = ?", (tid,))
+            sdb.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (p_id, str(p_roll), str(wt_parent), "Parent", 1796350100, 0, 1796340100, sha_unique, "feat/parent-fork", ""))
+            sdb.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (c_id, str(c_roll), str(ra), "Child", 1796350200, 0, 1796340200, sha_unique, "main", ""))
+            sdb.commit()
+            sdb.close()
+            # Remove parent worktree legally -> BOTH Parent (2 msgs) and Child (4 msgs) stay readable!
+            self._git(ra, "worktree", "remove", str(wt_parent))
+            hist_fork = HistoryAccess(hcfg, cat.projects, catalog=cat)
+            found_fork = sorted(t["thread_id"] for t in hist_fork.find_codex_threads(project_id="proj-a")["threads"])
+            self.assertEqual(found_fork, sorted([p_id, c_id]))
+            self.assertEqual([e["text"] for e in hist_fork.read_codex_thread(thread_id=p_id)["entries"]], ["Parent Q", "Parent A"])
+            self.assertEqual([e["text"] for e in hist_fork.read_codex_thread(thread_id=c_id)["entries"]], ["Parent Q", "Parent A", "Child Q", "Child A"])
 
 
 class ParameterErgonomicsTests(unittest.TestCase):
@@ -946,7 +1044,10 @@ class StaticExceptionAndFindRevalidationTests(unittest.TestCase):
             )
             full_log.write_text(
                 json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Paired user"}) + "\n"
-                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Full paired assistant reply"}) + "\n",
+                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Full paired assistant reply"}) + "\n"
+                + json.dumps({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:03Z", "content": "", "media": [{"mime_type": "image/png", "uri": "file:///Users/alice/x.png"}]}) + "\n"
+                + json.dumps({"step_index": 3, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "CLEARED", "created_at": "2026-12-03T16:00:04Z", "content": "Cleared not in v059 static cut"}) + "\n"
+                + json.dumps({"step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:05Z", "content": "Uncommitted tail without newline"}),
                 encoding="utf-8",
             )
             paired_id, paired_rev = ag_adapter.paired_exception_pin(ag_adapter.describe(cid_paired))

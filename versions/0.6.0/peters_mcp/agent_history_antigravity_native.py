@@ -138,6 +138,14 @@ def _timestamp_from_meta(meta_bytes: bytes) -> tuple[str, int]:
         return '', source
 
 
+def _decode_utf8_checked(raw: bytes) -> tuple[str, bool]:
+    """Decode UTF-8 strictly; fall back to replacement characters while reporting incomplete=False."""
+    try:
+        return raw.decode('utf-8', errors='strict'), True
+    except UnicodeDecodeError:
+        return raw.decode('utf-8', errors='replace'), False
+
+
 def _decode_file_uri_path(raw_uri: bytes) -> str:
     try:
         uri = raw_uri.decode('utf-8')
@@ -157,8 +165,8 @@ def _decode_file_uri_path(raw_uri: bytes) -> str:
 def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
     """Render known ContextScopeItem oneof fields (1: file, 2: dir, 27: slash command, 29: link).
 
-    Returns (rendered_text, complete). When an unknown/unparseable scope item yields no text,
-    returns ('', False) so callers report a localized partial warning instead of claiming verified.
+    Returns (rendered_text, complete). When an unknown/unparseable scope item yields no text
+    or contains invalid UTF-8 bytes, returns complete=False so callers report partial coverage.
     """
     try:
         sf = _parse_fields(scope_bytes, {1, 2, 27, 29})
@@ -172,10 +180,11 @@ def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
             info_raw = _first_bytes(cmd, 1)
             if info_raw:
                 info = _parse_fields(info_raw, {1})
-                name = _first_bytes(info, 1).decode('ascii', errors='ignore').strip()
+                name_raw = _first_bytes(info, 1)
+                name = name_raw.decode('ascii', errors='strict').strip()
                 if name and _SLASH_CMD_RE.fullmatch(name):
                     return '/' + name, True
-        except ValueError:
+        except (ValueError, UnicodeDecodeError):
             pass
         return '', False
     # 29: LinkScopeItem -> field 2 (title), field 4 (display_label)
@@ -183,12 +192,13 @@ def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
     if link_raw:
         try:
             lf = _parse_fields(link_raw, {2, 4})
-            title = _first_bytes(lf, 2).decode('utf-8', errors='replace').strip()
-            label = _first_bytes(lf, 4).decode('utf-8', errors='replace').strip()
+            title, ok_t = _decode_utf8_checked(_first_bytes(lf, 2))
+            label, ok_l = _decode_utf8_checked(_first_bytes(lf, 4))
+            title, label = title.strip(), label.strip()
             if label and title:
-                return f'@[{label}:{title}]', True
+                return f'@[{label}:{title}]', ok_t and ok_l
             if title or label:
-                return f'@[{title or label}]', True
+                return f'@[{title or label}]', ok_t and ok_l
         except ValueError:
             pass
         return '', False
@@ -202,9 +212,10 @@ def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
                     for ent_raw in pf.get(map_f, ()):
                         if isinstance(ent_raw, (bytes, bytearray)):
                             ef = _parse_fields(bytes(ent_raw), {2})
-                            rel = _first_bytes(ef, 2).decode('utf-8', errors='replace').strip()
+                            rel, ok_r = _decode_utf8_checked(_first_bytes(ef, 2))
+                            rel = rel.strip()
                             if rel:
-                                return f'@[{rel}]', True
+                                return f'@[{rel}]', ok_r
                 uri_raw = _first_bytes(pf, 5)
                 if uri_raw:
                     decoded = _decode_file_uri_path(uri_raw)
@@ -212,9 +223,10 @@ def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
                         return f'@[{decoded}]', True
                 abs_raw = _first_bytes(pf, 1)
                 if abs_raw:
-                    abs_str = abs_raw.decode('utf-8', errors='replace').strip()
+                    abs_str, ok_a = _decode_utf8_checked(abs_raw)
+                    abs_str = abs_str.strip()
                     if abs_str:
-                        return f'@[{abs_str}]', True
+                        return f'@[{abs_str}]', ok_a
             except ValueError:
                 pass
             return '', False
@@ -230,37 +242,52 @@ def _extract_item_text(item_bytes: bytes) -> tuple[str, bool]:
     # Field 1 is plain text string on standard TextOrScopeItem.
     plain = _first_bytes(fields, 1)
     if plain:
-        return plain.decode('utf-8', errors='replace'), True
+        return _decode_utf8_checked(plain)
     scope = _first_bytes(fields, 2)
     if scope:
         return _render_scope_item(scope)
     return '', False
 
 
-def _extract_artifact_comments(raw_comments: list) -> str:
-    """Extract public approval/comment summary from USER_INPUT field 7 (ArtifactComment)."""
+def _extract_artifact_comments(raw_comments: list) -> tuple[str, bool]:
+    """Extract public approval/comment summary from USER_INPUT field 7 (ArtifactComment).
+
+    Returns (text, complete). Empty/unverifiable comment subrecords with neither readable
+    comment text nor status==1 approval return ('', False) instead of fabricating a placeholder.
+    """
     comments = []
     approved = False
+    complete = True
     for raw in raw_comments:
         if not isinstance(raw, (bytes, bytearray)):
+            complete = False
             continue
         try:
             cf = _parse_fields(bytes(raw), {4, 7})
         except ValueError:
+            complete = False
             continue
         c_bytes = _first_bytes(cf, 4)
+        has_content = False
         if c_bytes:
-            c_text = c_bytes.decode('utf-8', errors='replace').strip()
+            c_text, ok_c = _decode_utf8_checked(c_bytes)
+            if not ok_c:
+                complete = False
+            c_text = c_text.strip()
             if c_text:
                 comments.append(c_text)
+                has_content = True
         if _first_int(cf, 7, 0) == 1:
             approved = True
+            has_content = True
+        if not has_content:
+            complete = False
     if comments:
         joined = '\n'.join(comments)
-        return f'[User approved artifact]\n{joined}' if approved else joined
+        return (f'[User approved artifact]\n{joined}' if approved else joined), complete
     if approved:
-        return '[User approved artifact]'
-    return '[Artifact comment submitted]' if raw_comments else ''
+        return '[User approved artifact]', complete
+    return '', False
 
 
 def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...], bool]:
@@ -274,7 +301,10 @@ def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...], bool]:
     """
     fields = _parse_fields(slot_bytes, {2, 3, 7, 9})
     complete = True
-    text = _first_bytes(fields, 2).decode('utf-8', errors='replace')
+    raw_body = _first_bytes(fields, 2)
+    text, ok_body = _decode_utf8_checked(raw_body) if raw_body else ('', True)
+    if not ok_body:
+        complete = False
     if not text and fields.get(3):
         pieces = []
         for raw in fields[3]:
@@ -288,30 +318,40 @@ def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...], bool]:
                 complete = False
         text = ''.join(pieces)
     if not text.strip() and fields.get(7):
-        text = _extract_artifact_comments(fields[7])
+        c_text, ok_c = _extract_artifact_comments(fields[7])
+        if c_text:
+            text = c_text
+        if not ok_c:
+            complete = False
     mimes = []
     for raw in fields.get(9, ()):
         if not isinstance(raw, (bytes, bytearray)):
+            complete = False
             continue
         try:
             mf = _parse_fields(bytes(raw), {1})
-            mime = _first_bytes(mf, 1).decode('ascii', errors='ignore').strip()
+            mime = _first_bytes(mf, 1).decode('ascii', errors='strict').strip()
             if mime and _MIME_TYPE_RE.fullmatch(mime):
                 mimes.append(mime)
-        except ValueError:
+            else:
+                complete = False
+        except (ValueError, UnicodeDecodeError):
+            complete = False
             continue
     return text, tuple(mimes), complete
 
 
-def _extract_planner_response(slot_bytes: bytes) -> str:
-    """Return public assistant response text from PLANNER_RESPONSE slot (field 20).
+def _extract_planner_response(slot_bytes: bytes) -> tuple[str, bool]:
+    """Return (public_assistant_text, complete) from PLANNER_RESPONSE slot (field 20).
 
     Explicitly reads ONLY field 8 (modified_response) and field 1 (response).
     NEVER reads field 3 (thinking) or field 9 (thinking_signature).
     """
     fields = _parse_fields(slot_bytes, {1, 8})
     raw = _first_bytes(fields, 8) or _first_bytes(fields, 1)
-    return raw.decode('utf-8', errors='replace') if raw else ''
+    if not raw:
+        return '', True
+    return _decode_utf8_checked(raw)
 
 
 def _attachment_placeholder(mimes: tuple[str, ...]) -> str:
@@ -344,6 +384,8 @@ def extract_db_messages_iter(
             raise EvidenceIssue('native_format_unverified', 'steps table missing required columns')
         has_meta = 'metadata' in cols
         has_status = 'status' in cols
+        if not has_status:
+            warnings.add('status_column_missing')
         sql = (
             f"SELECT idx, step_type, {'status' if has_status else 'NULL'}, "
             f"{'metadata' if has_meta else 'NULL'}, step_payload "
@@ -409,7 +451,9 @@ def extract_db_messages_iter(
                         if source == 0:
                             warnings.add('unverified_source_omitted')
                         continue
-                    text = _extract_planner_response(slot)
+                    text, ok_resp = _extract_planner_response(slot)
+                    if not ok_resp:
+                        warnings.add('partial_records_skipped')
                     if not text.strip():
                         continue
                     if eff_status not in (3, 5):

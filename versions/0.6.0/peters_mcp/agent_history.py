@@ -580,6 +580,11 @@ class AgentHistoryCore:
                            contexts=_digest((target, link_ownership, child.contexts)),
                            source_instance=source.instance_id if unified(self.policy) else "")
         yield {"phase": "scanning"}
+        is_legacy_static_ag = (
+            unified(self.policy)
+            and source.adapter == "antigravity"
+            and thread.native_id in source.threads
+        )
         if inheritance_snapshot is not None and source.adapter == "antigravity":
             forbidden = source.denied | {key for key, project in source.threads.items() if project != scope.project}
             if hasattr(adapter, "snapshot_for_inheritance_iter") and "snapshot_for_inheritance" not in adapter.__dict__:
@@ -589,7 +594,10 @@ class AgentHistoryCore:
         elif inheritance_snapshot is not None:
             projection = inheritance_snapshot(thread)
         elif hasattr(adapter, "snapshot_iter") and "snapshot" not in adapter.__dict__:
-            projection = yield from adapter.snapshot_iter(thread)
+            if is_legacy_static_ag:
+                projection = yield from adapter.snapshot_iter(thread, legacy_static_cut=True)
+            else:
+                projection = yield from adapter.snapshot_iter(thread)
         else:
             projection = adapter.snapshot(thread)
         used_mappings = set()

@@ -66,7 +66,7 @@
     "requirements.txt",
     "tools/native_receiver_loader.py"
   ],
-  "source_content_fingerprint": "51a4f60da049319b2ad11292b6d48f30ded4d8df4f3de3d69a62a60bed368d99",
-  "candidate_fingerprint": "636feccbe18476ed475e187e16e263a438ba30431739c12be6099715d9300049",
-  "rollback_fingerprint": "ac57571f720d2c2a455fba5d68d9c9a18b7884cbc740c18f4e556cb180cf664e"
+  "source_content_fingerprint": "d4ba97b52d487f2b1e8798dc43fd8ef34ee9fb832c2933859f07d96c68d484cb",
+  "candidate_fingerprint": "f78a717eaef57838b46e47f2784434a5686eb5b3913f6797179a8828aa3af926",
+  "rollback_fingerprint": "de455ad8ec47f9c9a348eab72b3aa5439951dfdb0e31aea2d34d6a968656f66c"
 }

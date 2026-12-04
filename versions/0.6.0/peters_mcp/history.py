@@ -544,22 +544,6 @@ class HistoryAccess:
         all_contexts = list(dict.fromkeys((*recorded["contexts"], *extra_contexts)))
         if not all_contexts:
             return None, "missing_recorded_working_directory"
-        own_turn_cwds = set(recorded.get("own_turn_cwds") or ())
-        own_sess_cwd = recorded.get("own_session_cwd")
-        relocated_session_match = None
-        if (isinstance(own_sess_cwd, str) and own_sess_cwd.startswith("/")
-                and not Path(own_sess_cwd).exists() and not Path(own_sess_cwd).is_symlink()):
-            sess_res = self._associate(
-                config,
-                own_sess_cwd,
-                row=(row if own_sess_cwd == row.get("cwd") else None),
-                proof=per_ctx_proof,
-                project_id=pid,
-            )
-            if (sess_res.get("state") == "matched"
-                    and sess_res.get("project_id") == pid
-                    and sess_res.get("reason") in {"git_commit_continuity", "git_origin_continuity"}):
-                relocated_session_match = sess_res
         for cwd in all_contexts:
             if git_index is not None and git_index.is_explicitly_excluded(cwd):
                 return None, "recorded_context_excluded"
@@ -571,19 +555,19 @@ class HistoryAccess:
                 project_id=pid,
             )
             if result["state"] != "matched" or result["project_id"] != pid:
-                # Allow a deleted relocated worktree turn_context of THIS session ONLY when:
-                # - the session's original checkout itself was moved/removed and unambiguously
-                #   verified for pid via objective Git continuity across all authorized projects;
-                # - this turn_context cwd no longer exists on disk (not a live foreign dir/symlink);
-                # - this path does not belong lexically to any other authorized project or alias.
-                if (relocated_session_match is not None
-                        and cwd in own_turn_cwds
-                        and isinstance(cwd, str) and cwd.startswith("/")
-                        and not Path(cwd).exists() and not Path(cwd).is_symlink()
-                        and (git_index is None or git_index.match_deleted_or_alias_subdir(cwd) is None)):
-                    result = relocated_session_match
-                else:
+                if (result["state"] == "outside"
+                        or (result["state"] == "matched" and result["project_id"] != pid)):
                     return None, "recorded_context_missing_foreign_or_cross_project"
+                if isinstance(cwd, str) and cwd.startswith("/"):
+                    cwd_p = Path(cwd)
+                    if cwd_p.exists() or cwd_p.is_symlink():
+                        return None, "recorded_context_missing_foreign_or_cross_project"
+                    if git_index is not None and git_index.match_deleted_or_alias_subdir(cwd) is not None:
+                        return None, "recorded_context_missing_foreign_or_cross_project"
+                # A missing/deleted historical context with no independent positive provenance
+                # on an otherwise matched thread must fail closed AND report association_unverified
+                # (never silently claim coverage_complete=True).
+                return None, "association_unverified"
             proofs.append({"cwd": cwd, "worktree_id": result["worktree_id"],
                            "repository_id": result["repository_id"]})
         proof = {"index_cwd": row["cwd"], "contexts": proofs, "project_id": pid}
@@ -611,7 +595,7 @@ class HistoryAccess:
         """
         if not config["inherit"] or not self.catalog:
             return False
-        assoc = self._associate(config, row.get("cwd"))
+        assoc = self._associate(config, row.get("cwd"), row=row)
         if assoc["state"] == "matched":
             return True
         if assoc["state"] == "outside":
@@ -1060,7 +1044,7 @@ class HistoryAccess:
             raise AccessError('Fork ancestor metadata is unavailable.', code='authorization_changed')
         pid = anc_snap.get('project_id')
         if config['inherit'] and self.catalog and pid:
-            assoc = self._associate(config, anc_row.get('cwd'))
+            assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
             if assoc['state'] != 'matched' or assoc['project_id'] != pid:
                 raise AccessError('Fork ancestor project association changed.', code='authorization_changed')
         elif not config['inherit']:
@@ -1106,7 +1090,7 @@ class HistoryAccess:
             return
         pid = item.get('project_id')
         if config['inherit'] and self.catalog and pid:
-            assoc = self._associate(config, anc_row.get('cwd'))
+            assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
             if assoc['state'] != 'matched' or assoc['project_id'] != pid:
                 raise AccessError('Attached thread parent project association changed.', code='authorization_changed')
 
@@ -1154,9 +1138,9 @@ class HistoryAccess:
                         raise AccessError('Fork ancestor metadata is unavailable.', code='association_unverified')
                     continue
                 if config['inherit'] and self.catalog and pid:
-                    assoc = self._associate(config, anc_row.get('cwd'))
+                    assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
                     if assoc['state'] != 'matched' or assoc['project_id'] != pid:
-                        raise AccessError('Fork ancestor belongs to another or unverified project.', code='unverifiable_source')
+                        raise AccessError('Fork ancestor belongs to another or unverified project.', code='association_unverified')
                 anc_proof = yield from self._scan_proof_iter(config, anc_row, cutoff=cutoff)
                 if cutoff is not None and anc_proof.get('reason') == 'fork_cutoff_mismatch':
                     anc_proof = yield from self._scan_proof_iter(config, anc_row, cutoff=None)
@@ -1166,9 +1150,13 @@ class HistoryAccess:
                     raise AccessError('Fork ancestor includes an explicitly revoked conversation.', code='unauthorized')
                 if config['inherit'] and self.catalog and pid:
                     for cwd in anc_proof.get('contexts') or ():
-                        res = self._associate(config, cwd)
+                        res = self._associate(
+                            config, cwd,
+                            row=(anc_row if cwd == anc_row.get('cwd') else None),
+                            proof=anc_proof, project_id=pid,
+                        )
                         if res['state'] != 'matched' or res['project_id'] != pid:
-                            raise AccessError('Fork ancestor context belongs to another or unverified project.', code='unverifiable_source')
+                            raise AccessError('Fork ancestor context belongs to another or unverified project.', code='association_unverified')
                 attached_ancestors.append({'thread_id': anc_id, 'project_id': pid})
                 anc_base = anc_proof.get('history_base') if not anc_proof.get('history_base_invalid') else None
                 for nxt in anc_proof.get('missing_ancestors') or ():
@@ -1188,9 +1176,9 @@ class HistoryAccess:
                         anc_rows[sub_parent] = None
                 sp_row = anc_rows.get(sub_parent)
                 if sp_row is not None and config['inherit'] and self.catalog and pid:
-                    assoc = self._associate(config, sp_row.get('cwd'))
+                    assoc = self._associate(config, sp_row.get('cwd'), row=sp_row, project_id=pid)
                     if assoc['state'] != 'matched' or assoc['project_id'] != pid:
-                        raise AccessError('Subagent parent belongs to another or unverified project.', code='unverifiable_source')
+                        raise AccessError('Subagent parent belongs to another or unverified project.', code='association_unverified')
                 attached_ancestors.append({'thread_id': sub_parent, 'project_id': pid, 'optional_metadata': True})
             for inline_anc in sorted((set(proof.get('session_ids') or ()) - {row['id']}) - visited):
                 attached_ancestors.append({'thread_id': inline_anc, 'project_id': pid, 'optional_metadata': True})
@@ -1244,9 +1232,9 @@ class HistoryAccess:
                 incomplete_warning = 'inherited_prefix_unverified'
                 break
             if config['inherit'] and self.catalog and pid:
-                assoc = self._associate(config, anc_row.get('cwd'))
+                assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
                 if assoc['state'] != 'matched' or assoc['project_id'] != pid:
-                    raise AccessError('Fork ancestor belongs to another or unverified project.', code='unverifiable_source')
+                    raise AccessError('Fork ancestor belongs to another or unverified project.', code='association_unverified')
             elif not config['inherit']:
                 anc_grant = config['threads'].get(anc_id)
                 if anc_grant is None or anc_grant.get('project_id') != pid:
@@ -1289,9 +1277,13 @@ class HistoryAccess:
                 raise AccessError('Fork ancestor includes an explicitly revoked conversation.', code='unauthorized')
             if config['inherit'] and self.catalog and pid:
                 for cwd in anc_proof.get('contexts') or ():
-                    res = self._associate(config, cwd)
+                    res = self._associate(
+                        config, cwd,
+                        row=(anc_row if cwd == anc_row.get('cwd') else None),
+                        proof=anc_proof, project_id=pid,
+                    )
                     if res['state'] != 'matched' or res['project_id'] != pid:
-                        raise AccessError('Fork ancestor context belongs to another or unverified project.', code='unverifiable_source')
+                        raise AccessError('Fork ancestor context belongs to another or unverified project.', code='association_unverified')
             if not anc_scanned.get('cutoff_verified') or anc_proof.get('reason') is not None:
                 incomplete_warning = 'inherited_prefix_unverified'
                 break

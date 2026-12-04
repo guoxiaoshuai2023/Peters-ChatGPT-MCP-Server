@@ -176,15 +176,14 @@ def _drain(gen):
         return done.value
 
 
-def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
+def _read_jsonl_transcript_iter(root: SourceRoot, relative: str, *, legacy_static_cut: bool = False):
     """Stream public user & assistant messages from one Antigravity JSONL transcript.
 
-    Tolerates:
-    - Live growth while reading (reads committed snapshot up to initial st_size).
-    - Incomplete trailing line (ignored with warning incomplete_tail_omitted).
-    - Replayed / out-of-order step indices (deduplicated/ordered cleanly by step_index).
-    - Malformed individual lines (skipped with localized warning partial_records_skipped).
-    - Both DONE and CLEARED (post-/compact) records with non-empty public text.
+    Only newline-terminated complete records covered by the committed SHA-256 digest
+    are projected, guaranteeing 1-to-1 alignment between hashed revision and output.
+    When legacy_static_cut=True (explicitly pinned v2 legacy exceptions), strictly limits
+    delivered messages to v0.5.x's approved static cut (status == 'DONE', non-empty text,
+    no synthesized attachment placeholders).
     """
     with root.open(relative) as stream:
         before = os.fstat(stream.fileno())
@@ -223,22 +222,19 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
                     raw = extra
                 continue
             if not raw.endswith(b'\n'):
-                # Trailing incomplete write on active conversation; try parsing anyway if valid JSON, else omit tail.
-                try:
-                    record = json.loads(raw.decode('utf-8'))
-                except Exception:
-                    warnings.add('incomplete_tail_omitted')
-                    break
-            else:
-                digest.update(raw)
-                committed = consumed
-                if not raw.strip():
-                    continue
-                try:
-                    record = json.loads(raw.decode('utf-8'))
-                except Exception:
-                    warnings.add('partial_records_skipped')
-                    continue
+                # Uncommitted trailing write (not included in committed revision digest):
+                # omit cleanly so projected messages always match hashed committed bytes.
+                warnings.add('incomplete_tail_omitted')
+                break
+            digest.update(raw)
+            committed = consumed
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw.decode('utf-8'))
+            except Exception:
+                warnings.add('partial_records_skipped')
+                continue
             if not isinstance(record, dict):
                 warnings.add('partial_records_skipped')
                 continue
@@ -258,6 +254,9 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
             else:
                 continue
 
+            if legacy_static_cut and status != 'DONE':
+                continue
+
             # Accept DONE, CLEARED (compacted), or unset status; skip RUNNING/PENDING only if empty.
             content = record.get('content')
             if not isinstance(content, str):
@@ -271,6 +270,9 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
                 content = _unwrap_user_request(raw_content)
 
             if not content.strip():
+                if legacy_static_cut:
+                    # v0.5.x static transcript cuts omit empty-content / attachment-only turns.
+                    continue
                 if role == 'user':
                     if raw_content.startswith('Comments on artifact URI: ') and '\n<USER_REQUEST>\n' in raw_content:
                         pre = raw_content.split('\n<USER_REQUEST>\n', 1)[0]
@@ -564,16 +566,16 @@ class Adapter:
     def describe_project(self, native_id):
         return self.describe(native_id)
 
-    def snapshot(self, thread):
-        return _drain(self.snapshot_iter(thread))
+    def snapshot(self, thread, *, legacy_static_cut: bool = False):
+        return _drain(self.snapshot_iter(thread, legacy_static_cut=legacy_static_cut))
 
-    def snapshot_iter(self, thread):
+    def snapshot_iter(self, thread, *, legacy_static_cut: bool = False):
         if not _native_id(thread.native_id):
             raise AccessError('Antigravity conversation is unavailable.', code='source_unavailable')
 
         # Priority 1: brain/<id>/.system_generated/logs/transcript_full.jsonl
         # Priority 2: brain/<id>/.system_generated/logs/transcript.jsonl
-        # Priority 3: conversations/<id>.db (tolerant protobuf fallback)
+        # Priority 3: conversations/<id>.db (tolerant protobuf fallback; disabled for legacy static cuts)
         candidates = (
             f'brain/{thread.native_id}/.system_generated/logs/transcript_full.jsonl',
             f'brain/{thread.native_id}/.system_generated/logs/transcript.jsonl',
@@ -582,7 +584,7 @@ class Adapter:
         for rel in candidates:
             try:
                 messages, warnings, revision, identity, prefix, latest_turn, saw_any = yield from _read_jsonl_transcript_iter(
-                    self.root, rel
+                    self.root, rel, legacy_static_cut=legacy_static_cut
                 )
             except AccessError as exc:
                 if exc.code in {'source_unavailable', 'waiting_source_stable'}:
@@ -614,6 +616,11 @@ class Adapter:
                     prefix=prefix,
                     latest_turn_id=latest_turn,
                 )
+
+        if legacy_static_cut:
+            if fallback_result is not None:
+                return fallback_result
+            raise AccessError('Antigravity pinned transcript source is unavailable.', code='source_unavailable')
 
         # Fallback to native SQLite trajectory DB when transcripts are missing or have 0 visible messages.
         from .agent_history_antigravity_native import EvidenceIssue, extract_db_messages_iter

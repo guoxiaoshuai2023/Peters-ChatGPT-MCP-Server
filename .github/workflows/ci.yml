@@ -31,13 +31,15 @@ jobs:
       - name: Install locked dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r versions/0.5.9/requirements.lock
+          python -m pip install -r versions/0.6.0/requirements.lock
 
       - name: Run synthetic unit and security regression suite (versions/0.6.0)
         working-directory: versions/0.6.0
         shell: bash
         run: |
           set -euo pipefail
+          # Exclude only the 5 bare-metal micro-timing / RSS-allocator modules on shared
+          # hosted macOS VMs; they remain mandatory in bare-metal pre-release verification.
           TARGETS=()
           for f in tests/test_*.py; do
             base="$(basename "$f" .py)"
@@ -54,32 +56,6 @@ jobs:
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
           )
           echo "Running ${#TARGETS[@]} deterministic unittest targets (v0.6.0)..."
-          PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
-
-      - name: Run synthetic unit and security regression suite (versions/0.5.9)
-        working-directory: versions/0.5.9
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Exclude only the 5 bare-metal micro-timing / RSS-allocator modules on shared
-          # hosted macOS VMs; they remain mandatory in bare-metal pre-release verification.
-          TARGETS=()
-          for f in tests/test_*.py; do
-            base="$(basename "$f" .py)"
-            case "$base" in
-              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery)
-                continue
-                ;;
-            esac
-            TARGETS+=("$base")
-          done
-          # Still run the 3 deterministic v0.5.5 background-QoS & revocation tests
-          TARGETS+=(
-            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_capture_iter_emits_multiple_cooperative_scanning_checkpoints"
-            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
-            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
-          )
-          echo "Running ${#TARGETS[@]} deterministic unittest targets via python -m unittest..."
           PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
 
       - name: Run independent ops layer tests & validate RELEASES.json

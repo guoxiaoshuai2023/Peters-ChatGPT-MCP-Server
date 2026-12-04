@@ -54,7 +54,7 @@ def _git_remote_urls(repo_root: Path) -> frozenset[str]:
             ['git', '-C', str(repo_root), 'remote', '-v'],
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=1.5,
+            timeout=3.0,
         )
     except (OSError, subprocess.SubprocessError):
         return frozenset()
@@ -74,7 +74,7 @@ def _git_common_dir(path: Path) -> str:
             ['git', '-C', str(path), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=1.5,
+            timeout=3.0,
         ).strip()
         return str(Path(out).resolve()) if out else ''
     except (OSError, subprocess.SubprocessError):
@@ -89,11 +89,42 @@ def _git_has_commit(repo_root: Path, sha: str) -> bool:
             ['git', '-C', str(repo_root), 'cat-file', '-e', f'{sha}^{{commit}}'],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
+            timeout=3.0,
         )
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _git_has_commits_batch(repo_root: Path, shas: list[str]) -> dict[str, bool]:
+    """Batch-check multiple commit SHAs in one git cat-file --batch-check process."""
+    valid = [s for s in shas if _HEX_SHA.fullmatch(s)]
+    if not valid:
+        return {}
+    results: dict[str, bool] = {}
+    chunk_size = 512
+    for idx in range(0, len(valid), chunk_size):
+        batch = valid[idx:idx + chunk_size]
+        payload = ''.join(f'{sha}^{{commit}}\n' for sha in batch)
+        try:
+            proc = subprocess.run(
+                ['git', '-C', str(repo_root), 'cat-file', '--batch-check=%(objecttype)'],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5.0,
+            )
+            lines = proc.stdout.splitlines() if proc.returncode == 0 else []
+            if len(lines) == len(batch):
+                for sha, line in zip(batch, lines):
+                    results[sha] = (line.strip() == 'commit')
+                continue
+        except (OSError, subprocess.SubprocessError):
+            pass
+        for sha in batch:
+            results[sha] = _git_has_commit(repo_root, sha)
+    return results
 
 
 class ProjectGitIndex:
@@ -267,6 +298,32 @@ class ProjectGitIndex:
             self._common_dir_cache[cwd] = _git_common_dir(p) if p.is_dir() else ''
         return self._common_dir_cache[cwd]
 
+    def prefetch_commits_iter(self, shas):
+        """Pre-warm commit existence cache via one batch git cat-file call per authorized repo."""
+        clean = list(dict.fromkeys(
+            s.strip() for s in (shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())
+        ))
+        if not clean:
+            return
+        seen_repos: set[str] = set()
+        for info in self._projects.values():
+            for repo in info['git_repos']:
+                rkey = str(repo)
+                if rkey in seen_repos:
+                    continue
+                seen_repos.add(rkey)
+                missing = [sha for sha in clean if (rkey, sha) not in self._commit_cache]
+                if not missing:
+                    continue
+                batch_res = _git_has_commits_batch(repo, missing)
+                for sha, present in batch_res.items():
+                    self._commit_cache[(rkey, sha)] = present
+                yield {'phase': 'scanning'}
+
+    def prefetch_commits(self, shas):
+        for _ in self.prefetch_commits_iter(shas):
+            pass
+
     def match_by_git_continuity(
         self,
         cwd: str | None,
@@ -292,6 +349,8 @@ class ProjectGitIndex:
         cwd_path = Path(cwd) if isinstance(cwd, str) and cwd.startswith('/') else None
         cwd_exists = bool(cwd_path is not None and (cwd_path.exists() or cwd_path.is_symlink()))
         live_cdir = self._live_common_dir(cwd) if (cwd_exists and not cwd_path.is_symlink()) else ''
+        if cwd_exists and not any(live_cdir and live_cdir in info['common_dirs'] for info in self._projects.values()):
+            return None
 
         def _allowed_for_cwd(pid: str) -> bool:
             if not cwd_exists:

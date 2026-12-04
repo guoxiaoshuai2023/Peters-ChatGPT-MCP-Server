@@ -137,13 +137,18 @@ def _worker(connection, spec, factory, task_ttl):
         packet = memoryview(_frame(value, RESPONSE_BYTES))
         if value["type"] == "delivery":
             send({"type": "delivery_begin", "bytes": len(packet)})
-        deadline = time.monotonic() + 1
+        stall_deadline = time.monotonic() + 3.0
+        total_deadline = time.monotonic() + max(5.0, len(packet) / 32768)
         while packet:
-            if time.monotonic() > deadline:
+            now = time.monotonic()
+            if now > stall_deadline or now > total_deadline:
                 raise TimeoutError()
             if select.select([], [connection], [], 0.05)[1]:
                 try:
-                    packet = packet[connection.send(packet):]
+                    sent = connection.send(packet)
+                    if sent > 0:
+                        packet = packet[sent:]
+                        stall_deadline = time.monotonic() + 3.0
                 except BlockingIOError:
                     pass
 
@@ -360,6 +365,12 @@ class IsolatedHistory:
 
     def _start(self):
         parent, child = socket.socketpair()
+        for sock in (parent, child):
+            for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, opt, 256 * 1024)
+                except OSError:
+                    pass
         process = multiprocessing.get_context("spawn").Process(
             target=_worker, args=(child, self._spec, self._factory, self._ttl), daemon=True,
             name="history-parser")
@@ -451,7 +462,18 @@ class IsolatedHistory:
 
     def _supervise(self):
         while True:
-            time.sleep(0.01)
+            with self._lock:
+                if self._closed:
+                    return
+                sock = self._socket
+                want_write = bool(self._outgoing)
+            if sock is not None:
+                try:
+                    select.select([sock], [sock] if want_write else [], [], 0.01)
+                except (OSError, ValueError, TypeError):
+                    time.sleep(0.01)
+            else:
+                time.sleep(0.01)
             with self._lock:
                 if self._closed:
                     return

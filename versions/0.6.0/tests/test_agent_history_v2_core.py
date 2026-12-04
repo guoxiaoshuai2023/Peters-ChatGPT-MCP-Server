@@ -99,7 +99,7 @@ class UnifiedCoreTests(unittest.TestCase):
         self.assertFalse(after["coverage_complete"])
         self.assertEqual(after["threads"], [])
 
-    def test_legacy_exception_continues_reading_after_growth_while_respecting_denial(self):
+    def test_legacy_exception_pins_identity_revision_and_project_fingerprint(self):
         self.adapter.supports_inheritance = False
         self.adapter.snapshot_for_inheritance = lambda _: self.fail("A legacy exception uses the direct snapshot")
         self.source.threads["thread"] = "main"
@@ -111,10 +111,11 @@ class UnifiedCoreTests(unittest.TestCase):
         self.projection = replace(self.projection, context_complete=False)
         record = finish(self.core._load(scope, "codeg", "thread"))
         self.assertEqual(record.entries[0].text, "Visible question")
-        # v0.6.0: thread growth no longer invalidates readability.
+        # An explicitly pinned static exception must reject unapproved revision expansion.
         self.projection = replace(self.projection, revision="appended")
-        grown = finish(self.core._load(scope, "codeg", "thread"))
-        self.assertEqual(grown.entries[0].text, "Visible question")
+        with self.assertRaises(AccessError) as changed:
+            finish(self.core._load(scope, "codeg", "thread"))
+        self.assertEqual(changed.exception.code, "association_unverified")
         # Explicit denial still strictly blocks the thread.
         self.source.denied = frozenset({"thread"})
         with self.assertRaises(AccessError) as denied:

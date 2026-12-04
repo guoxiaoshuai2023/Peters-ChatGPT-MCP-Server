@@ -284,7 +284,7 @@ class HistoryAccess:
             config["_git_index"] = idx
         return idx
 
-    def _peek_rollout_git(self, config, row):
+    def _peek_rollout_git(self, config, row, expected_cwd=None):
         """Lightweight read of line 1 (session_meta) git fields when sqlite git columns are absent."""
         if not row or not row.get("rollout_path"):
             return (), ()
@@ -301,7 +301,12 @@ class HistoryAccess:
                     if len(buf) >= 65536:
                         break
             rec = json.loads(buf.decode("utf-8", errors="replace"))
-            git_meta = (rec.get("payload") or {}).get("git") if isinstance(rec, dict) else None
+            payload = rec.get("payload") if isinstance(rec, dict) and rec.get("type") == "session_meta" else None
+            if not isinstance(payload, dict):
+                return (), ()
+            if expected_cwd is not None and payload.get("cwd") != expected_cwd:
+                return (), ()
+            git_meta = payload.get("git")
             if isinstance(git_meta, dict):
                 urls = (git_meta["repository_url"],) if isinstance(git_meta.get("repository_url"), str) and git_meta["repository_url"] else ()
                 shas = (git_meta["commit_hash"],) if isinstance(git_meta.get("commit_hash"), str) and git_meta["commit_hash"] else ()
@@ -310,7 +315,7 @@ class HistoryAccess:
             pass
         return (), ()
 
-    def _associate(self, config, cwd, *, row=None, proof=None):
+    def _associate(self, config, cwd, *, row=None, proof=None, project_id=""):
         # Request-local reuse only: each new request and final revalidation probes
         # current project identity again. No TTL may preserve revoked access.
         key = cwd if isinstance(cwd, str) else None
@@ -327,28 +332,33 @@ class HistoryAccess:
             return {"state": "outside", "reason": "excluded"}
         # 1. Deleted/moved subdirectory or configured path_alias inside an authorized project root.
         sub_cache = config.setdefault("_subdir_associations", {})
-        if key not in sub_cache:
-            sub_cache[key] = git_index.match_deleted_or_alias_subdir(cwd)
-        if sub_cache[key] is not None:
-            return sub_cache[key]
-        # 2. Legal Git worktree migration continuity via objective Git commit/remote identity.
-        if row is not None or proof is not None:
+        sub_key = (key, project_id)
+        if sub_key not in sub_cache:
+            sub_cache[sub_key] = git_index.match_deleted_or_alias_subdir(cwd, project_id=project_id)
+        if sub_cache[sub_key] is not None:
+            return sub_cache[sub_key]
+        # 2. Legal Git worktree migration continuity using ONLY per-context Git identity.
+        if (row is not None or proof is not None) and isinstance(cwd, str):
             urls = []
             shas = []
-            if row is not None:
+            if row is not None and cwd == row.get("cwd"):
                 if row.get("git_origin_url"):
                     urls.append(row["git_origin_url"])
                 if row.get("git_sha"):
                     shas.append(row["git_sha"])
             if proof is not None:
-                urls.extend(proof.get("git_origins") or ())
-                shas.extend(proof.get("git_commits") or ())
-            if not urls and not shas and row is not None and isinstance(cwd, str) and not Path(cwd).exists():
-                p_urls, p_shas = self._peek_rollout_git(config, row)
-                urls.extend(p_urls)
-                shas.extend(p_shas)
+                ctx_git = (proof.get("context_git") or {}).get(cwd)
+                if isinstance(ctx_git, dict):
+                    urls.extend(ctx_git.get("origins") or ())
+                    shas.extend(ctx_git.get("commits") or ())
+            if not urls and not shas and row is not None and cwd == row.get("cwd"):
+                cwd_p = Path(cwd)
+                if not cwd_p.exists() and not cwd_p.is_symlink():
+                    p_urls, p_shas = self._peek_rollout_git(config, row, expected_cwd=cwd)
+                    urls.extend(p_urls)
+                    shas.extend(p_shas)
             if urls or shas:
-                git_match = git_index.match_by_git_continuity(cwd, urls, shas)
+                git_match = git_index.match_by_git_continuity(cwd, urls, shas, project_id=project_id)
                 if git_match is not None:
                     return git_match
         return result
@@ -364,11 +374,12 @@ class HistoryAccess:
         """
         pending = list(recorded.get("missing_ancestors") or ())
         if not pending:
-            return [], [], {}, None
+            return [], [], {}, {}, None
         visited = {thread_id}
         resolved_ids = []
         extra_contexts = []
         extra_origins = {}
+        extra_context_git = {}
         own_base = recorded.get("history_base") if not recorded.get("history_base_invalid") else None
         queue = [
             (anc_id, 1, own_base if (isinstance(own_base, dict) and own_base.get("thread_id") == anc_id) else None)
@@ -379,22 +390,22 @@ class HistoryAccess:
         while queue:
             anc_id, depth, cutoff = queue.pop(0)
             if depth > MAX_FORK_DEPTH or anc_id in visited:
-                return None, None, None, "association_unverified"
+                return None, None, None, None, "association_unverified"
             visited.add(anc_id)
             if anc_id in config["denied"]:
-                return None, None, None, "copied_ancestor_explicitly_denied"
+                return None, None, None, None, "copied_ancestor_explicitly_denied"
             if anc_id not in anc_rows:
                 try:
                     found = self._metadata(config, thread_id=anc_id)
                 except AccessError:
-                    return None, None, None, "association_unverified"
+                    return None, None, None, None, "association_unverified"
                 anc_rows[anc_id] = found.get(anc_id)
             anc_row = anc_rows.get(anc_id)
             if anc_row is None:
-                return None, None, None, "association_unverified"
-            anc_assoc = self._associate(config, anc_row.get("cwd"))
+                return None, None, None, None, "association_unverified"
+            anc_assoc = self._associate(config, anc_row.get("cwd"), row=anc_row, project_id=pid)
             if anc_assoc["state"] != "matched" or anc_assoc["project_id"] != pid:
-                return None, None, None, "recorded_context_missing_foreign_or_cross_project"
+                return None, None, None, None, "recorded_context_missing_foreign_or_cross_project"
             cutoff_key = (
                 (cutoff["end_ordinal_exclusive"], cutoff["end_byte_offset"])
                 if isinstance(cutoff, dict) else None
@@ -410,7 +421,7 @@ class HistoryAccess:
                     try:
                         anc_proof = self._drain(self._scan_proof_iter(config, anc_row, cutoff=cutoff))
                     except AccessError:
-                        return None, None, None, "association_unverified"
+                        return None, None, None, None, "association_unverified"
                 # If a cutoff mismatch occurred on a same-project parent (e.g. rewritten parent),
                 # verify full-file ownership so cross-project/denied parents still fail closed,
                 # while prefix projection separately refuses unaligned expansion and warns.
@@ -418,16 +429,27 @@ class HistoryAccess:
                     try:
                         full_proof = self._drain(self._scan_proof_iter(config, anc_row, cutoff=None))
                     except AccessError:
-                        return None, None, None, "association_unverified"
+                        return None, None, None, None, "association_unverified"
                     anc_proof = full_proof
                 anc_proofs[proof_cache_key] = anc_proof
                 anc_proofs[anc_id] = anc_proof
             if anc_proof.get("reason"):
-                return None, None, None, "association_unverified"
+                return None, None, None, None, "association_unverified"
             if config["denied"].intersection(anc_proof.get("session_ids") or ()):
-                return None, None, None, "copied_ancestor_explicitly_denied"
-            extra_contexts.append(anc_row.get("cwd"))
+                return None, None, None, None, "copied_ancestor_explicitly_denied"
+            anc_cwd = anc_row.get("cwd")
+            extra_contexts.append(anc_cwd)
             extra_contexts.extend(anc_proof.get("contexts") or ())
+            if isinstance(anc_cwd, str) and (anc_row.get("git_origin_url") or anc_row.get("git_sha")):
+                ent = extra_context_git.setdefault(anc_cwd, {"origins": set(), "commits": set()})
+                if anc_row.get("git_origin_url"):
+                    ent["origins"].add(anc_row["git_origin_url"])
+                if anc_row.get("git_sha"):
+                    ent["commits"].add(anc_row["git_sha"])
+            for c_path, c_git in (anc_proof.get("context_git") or {}).items():
+                ent = extra_context_git.setdefault(c_path, {"origins": set(), "commits": set()})
+                ent["origins"].update(c_git.get("origins") or ())
+                ent["commits"].update(c_git.get("commits") or ())
             anc_native = dict(anc_proof.get("origins") or {})
             created = anc_row.get("created_at")
             if type(created) is int and created > 0:
@@ -435,7 +457,7 @@ class HistoryAccess:
                 if own is None or own // 1_000_000_000 > created:
                     anc_native[anc_id] = created * 1_000_000_000
             if not anc_native or any(type(v) is not int for v in anc_native.values()):
-                return None, None, None, "association_unverified"
+                return None, None, None, None, "association_unverified"
             extra_origins.update(anc_native)
             if anc_proof.get("first_event_ns") is not None:
                 extra_origins[f"first:{anc_id}"] = anc_proof["first_event_ns"]
@@ -446,8 +468,8 @@ class HistoryAccess:
                     next_cut = anc_base if (isinstance(anc_base, dict) and anc_base.get("thread_id") == next_anc) else None
                     queue.append((next_anc, depth + 1, next_cut))
                 elif next_anc == thread_id:
-                    return None, None, None, "association_unverified"
-        return sorted(resolved_ids), extra_contexts, extra_origins, None
+                    return None, None, None, None, "association_unverified"
+        return sorted(resolved_ids), extra_contexts, extra_origins, extra_context_git, None
 
     def _derive(self, config, row, raw=None):
         tid = row["id"]
@@ -478,10 +500,11 @@ class HistoryAccess:
         origin = None
         resolved_ancestors = []
         extra_contexts = []
+        extra_context_git = {}
         if config.get("unified"):
             native = dict(recorded["origins"])
             if recorded["missing_ancestor"] and recorded.get("missing_ancestors"):
-                res_anc, ext_ctx, anc_origins, anc_err = self._resolve_missing_ancestors(
+                res_anc, ext_ctx, anc_origins, anc_ctx_git, anc_err = self._resolve_missing_ancestors(
                     config, tid, recorded, pid
                 )
                 if anc_err in {
@@ -492,6 +515,7 @@ class HistoryAccess:
                 if anc_err is None and res_anc is not None:
                     resolved_ancestors = res_anc
                     extra_contexts = ext_ctx or []
+                    extra_context_git = anc_ctx_git or {}
                     native.update(anc_origins or {})
             created = row.get("created_at")
             if type(created) is int and created > 0:
@@ -503,6 +527,18 @@ class HistoryAccess:
                 origin = min(valid_stamps)
                 if recorded["first_event_ns"] is not None:
                     origin = min(origin, recorded["first_event_ns"])
+        merged_context_git = {}
+        for src_map in (recorded.get("context_git") or {}, extra_context_git):
+            for c_path, c_git in src_map.items():
+                ent = merged_context_git.setdefault(c_path, {"origins": set(), "commits": set()})
+                ent["origins"].update(c_git.get("origins") or ())
+                ent["commits"].update(c_git.get("commits") or ())
+        per_ctx_proof = {
+            "context_git": {
+                k: {"origins": sorted(v["origins"]), "commits": sorted(v["commits"])}
+                for k, v in merged_context_git.items()
+            }
+        }
         proofs = []
         git_index = self._git_index(config)
         all_contexts = list(dict.fromkeys((*recorded["contexts"], *extra_contexts)))
@@ -511,22 +547,17 @@ class HistoryAccess:
         for cwd in all_contexts:
             if git_index is not None and git_index.is_explicitly_excluded(cwd):
                 return None, "recorded_context_excluded"
-            result = self._associate(config, cwd, row=row, proof=recorded)
-            if result["state"] == "matched" and result["project_id"] != pid:
+            result = self._associate(
+                config,
+                cwd,
+                row=(row if cwd == row.get("cwd") else None),
+                proof=per_ctx_proof,
+                project_id=pid,
+            )
+            if result["state"] != "matched" or result["project_id"] != pid:
                 return None, "recorded_context_missing_foreign_or_cross_project"
-            if result["state"] == "matched":
-                proofs.append({"cwd": cwd, "worktree_id": result["worktree_id"],
-                               "repository_id": result["repository_id"]})
-            else:
-                # Reject live symlink escape or live directory belonging to another repo/outside scope.
-                if isinstance(cwd, str) and cwd.startswith("/"):
-                    cwd_p = Path(cwd)
-                    if cwd_p.is_symlink() or cwd_p.exists():
-                        return None, "recorded_context_missing_foreign_or_cross_project"
-                # Historical cwd from a moved/pruned worktree or deleted subdir does not
-                # revoke a thread whose primary ownership is verified for pid.
-                proofs.append({"cwd": cwd, "worktree_id": association["worktree_id"],
-                               "repository_id": association["repository_id"]})
+            proofs.append({"cwd": cwd, "worktree_id": result["worktree_id"],
+                           "repository_id": result["repository_id"]})
         proof = {"index_cwd": row["cwd"], "contexts": proofs, "project_id": pid}
         if resolved_ancestors:
             proof["resolved_ancestors"] = resolved_ancestors

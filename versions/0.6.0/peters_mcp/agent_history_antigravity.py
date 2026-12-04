@@ -40,6 +40,8 @@ MAX_RECORDS = 150_000
 MAX_VISIBLE_CHARS = 32 * 1024 * 1024
 _MIME_TYPE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}\Z', re.ASCII)
 _SQLITE_RETRY_DELAYS = (0.05, 0.12, 0.25)
+_ARTIFACT_COMMENTS_PREFIX_RE = re.compile(r'^Comments on artifact URI: [\s\S]*?\n(?=<USER_REQUEST>\n)')
+_TRAILING_META_TAG_RE = re.compile(r'\n</USER_REQUEST>\n(?:<([A-Z][A-Z0-9_]*)>[\s\S]*?</\1>\s*)+\Z')
 
 
 def _unsupported(message):
@@ -88,17 +90,61 @@ def _local_workspace(uri):
         return None
 
 
-def _workspace_paths(raw):
+def _workspace_paths_checked(raw):
+    """Parse workspace_uris JSON list and report (valid_local_paths, list_valid, all_entries_local).
+
+    - list_valid=False means raw JSON was malformed/oversized/non-list (partition integrity unverified).
+    - all_entries_local=False means at least one element could not be mapped to a safe local file:/// path.
+    """
     if not isinstance(raw, str) or len(raw) > MAX_INDEX_FIELD_CHARS:
-        return ()
+        return (), False, False
     try:
         uris = json.loads(raw)
     except (ValueError, RecursionError):
-        return ()
+        return (), False, False
     if not isinstance(uris, list) or len(uris) > 64:
-        return ()
-    paths = (_local_workspace(uri) for uri in uris)
-    return tuple(dict.fromkeys(path for path in paths if path is not None))
+        return (), False, False
+    valid_paths = []
+    all_local = True
+    for uri in uris:
+        path = _local_workspace(uri)
+        if path is None:
+            all_local = False
+        else:
+            valid_paths.append(path)
+    return tuple(dict.fromkeys(valid_paths)), True, all_local
+
+
+def _workspace_paths(raw):
+    paths, _, _ = _workspace_paths_checked(raw)
+    return paths
+
+
+def _unwrap_user_request(text: str) -> str:
+    """Strip Antigravity client transport wrapper (<USER_REQUEST> / <ADDITIONAL_METADATA>)
+    while preserving verbatim user prose (including any user-typed XML tags)."""
+    if not isinstance(text, str) or '<USER_REQUEST>' not in text:
+        return text
+    work = text
+    comment_match = _ARTIFACT_COMMENTS_PREFIX_RE.match(work)
+    if comment_match:
+        work = work[comment_match.end():]
+    if not work.startswith('<USER_REQUEST>\n'):
+        return text
+    inner = work[len('<USER_REQUEST>\n'):]
+    marker = '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>'
+    idx = inner.rfind(marker)
+    if idx >= 0 and '</ADDITIONAL_METADATA>' in inner[idx + len(marker):]:
+        return inner[:idx]
+    match = _TRAILING_META_TAG_RE.search(inner)
+    if match:
+        return inner[:match.start()]
+    stripped_right = inner.rstrip()
+    if stripped_right.endswith('\n</USER_REQUEST>'):
+        return stripped_right[:-len('\n</USER_REQUEST>')]
+    if stripped_right == '</USER_REQUEST>':
+        return ''
+    return text
 
 
 def _media_entries(record):
@@ -163,7 +209,7 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
             if line_no >= MAX_RECORDS:
                 warnings.add('record_limit_reached')
                 break
-            if line_no and line_no % 256 == 0:
+            if line_no % 8 == 0:
                 yield {'phase': 'scanning'}
             line_no += 1
             if len(raw) > MAX_RECORD_BYTES:
@@ -220,6 +266,8 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
             # Sanitize surrogates if any.
             if any(0xD800 <= ord(c) <= 0xDFFF for c in content):
                 content = content.encode('utf-8', errors='replace').decode('utf-8')
+            if role == 'user':
+                content = _unwrap_user_request(content)
 
             if not content.strip():
                 if role == 'user':
@@ -341,7 +389,7 @@ class Adapter:
         if parent and _native_id(parent):
             # Subagent conversation; top-level listing excludes child subagents.
             return None
-        contexts = tuple(dict.fromkeys(_workspace_paths(workspaces)))
+        contexts, list_valid, all_local = _workspace_paths_checked(workspaces)
         proj_id = native_project if _native_id(native_project) else ''
         return Thread(
             native_id=native_id,
@@ -349,7 +397,7 @@ class Adapter:
             updated_at=_timestamp(updated),
             contexts=contexts,
             ancestors=(),
-            context_complete=bool(contexts),
+            context_complete=bool(contexts) and list_valid and all_local,
             agent='antigravity',
             surface='desktop',
             native_project_id=proj_id,
@@ -360,6 +408,7 @@ class Adapter:
         """Enumerate all top-level conversations (used in v1 mode)."""
         self.project_partition_complete = True
         self.warnings = ()
+        warnings_set: set[str] = set()
         try:
             with self._open_index_sqlite() as connection:
                 self._inspect_schema(connection)
@@ -373,12 +422,17 @@ class Adapter:
                 emitted = 0
                 for row in connection.execute(query, (MAX_INDEX_FIELD_CHARS + 1,)):
                     if emitted >= MAX_THREADS:
-                        self.warnings = ('thread_limit_reached',)
+                        warnings_set.add('thread_limit_reached')
                         break
+                    _, list_valid, _ = _workspace_paths_checked(row[3])
+                    if not list_valid:
+                        self.project_partition_complete = False
+                        warnings_set.add('coverage_unverified')
                     thread = self._materialize(connection, row)
                     if thread is not None:
                         emitted += 1
                         yield thread
+                self.warnings = tuple(sorted(warnings_set))
         except sqlite3.Error:
             raise _unsupported('Antigravity conversation index schema is not supported.') from None
 
@@ -413,8 +467,17 @@ class Adapter:
         explicit = tuple(sorted({item for item in explicit_ids if _native_id(item)}))
         denied = frozenset(item for item in denied_ids if _native_id(item))
 
-        def candidate(raw):
-            for path in _workspace_paths(raw):
+        saw_invalid_workspace_list = False
+
+        def candidate(nid, raw):
+            nonlocal saw_invalid_workspace_list
+            if nid in denied:
+                return 0
+            paths, list_valid, _ = _workspace_paths_checked(raw)
+            if not list_valid:
+                saw_invalid_workspace_list = True
+                return 0
+            for path in paths:
                 candidate_path = PurePosixPath(path)
                 if any(candidate_path == root or candidate_path.is_relative_to(root) for root in roots):
                     return 1
@@ -422,6 +485,7 @@ class Adapter:
 
         self.project_partition_complete = True
         self.warnings = ()
+        warnings_set: set[str] = set()
         try:
             with self._open_index_sqlite() as connection:
                 self._inspect_schema(connection)
@@ -439,8 +503,8 @@ class Adapter:
                                     and '..' not in PurePosixPath(extra).parts and extra not in seen_roots):
                                 seen_roots.add(extra)
                                 roots.append(PurePosixPath(extra))
-                connection.create_function('mcp_workspace_candidate', 1, candidate, deterministic=True)
-                selected = 'mcp_workspace_candidate(substr(s.workspace_uris, 1, ?))'
+                connection.create_function('mcp_workspace_candidate', 2, candidate, deterministic=True)
+                selected = 'mcp_workspace_candidate(s.conversation_id, substr(s.workspace_uris, 1, ?))'
                 arguments = [MAX_INDEX_FIELD_CHARS + 1, MAX_INDEX_FIELD_CHARS + 1]
                 if explicit:
                     selected += ' OR s.conversation_id IN (' + ','.join('?' for _ in explicit) + ')'
@@ -461,12 +525,16 @@ class Adapter:
                 emitted = 0
                 for row in connection.execute(query, arguments):
                     if emitted >= MAX_THREADS:
-                        self.warnings = ('thread_limit_reached',)
+                        warnings_set.add('thread_limit_reached')
                         break
                     thread = self._materialize(connection, row, denied_ids=denied)
                     if thread is not None and thread.native_id not in denied:
                         emitted += 1
                         yield thread
+                if saw_invalid_workspace_list:
+                    self.project_partition_complete = False
+                    warnings_set.add('coverage_unverified')
+                self.warnings = tuple(sorted(warnings_set))
         except sqlite3.Error:
             raise _unsupported('Antigravity conversation index schema is not supported.') from None
 
@@ -539,7 +607,12 @@ class Adapter:
         from .agent_history_antigravity_native import EvidenceIssue, extract_db_messages_iter
         try:
             _, db_proj = yield from extract_db_messages_iter(
-                self.root, thread.native_id, thread.contexts, thread.ancestors, title=thread.title
+                self.root,
+                thread.native_id,
+                thread.contexts,
+                thread.ancestors,
+                title=thread.title,
+                context_complete=thread.context_complete,
             )
             if db_proj.messages or fallback_result is None:
                 return db_proj
@@ -550,10 +623,13 @@ class Adapter:
         return fallback_result
 
     def snapshot_for_inheritance_iter(self, thread, *, excluded_related=()):
+        excluded = frozenset(excluded_related or ())
+        if thread.native_id in excluded or any(anc in excluded for anc in thread.ancestors):
+            raise AccessError('Antigravity conversation is excluded.', code='unauthorized')
         return (yield from self.snapshot_iter(thread))
 
     def snapshot_for_inheritance(self, thread, *, excluded_related=()):
-        return self.snapshot(thread)
+        return _drain(self.snapshot_for_inheritance_iter(thread, excluded_related=excluded_related))
 
     def inspect_native(self, thread):
         """Local operator diagnostic."""

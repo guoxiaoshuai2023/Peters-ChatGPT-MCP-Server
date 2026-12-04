@@ -113,12 +113,26 @@ def _hit(value, source, project_id):
     vouchers = value.get("vouchers")
     if not isinstance(vouchers, list) or len(vouchers) != 1:
         raise _malformed()
+    parsed_vouchers = []
     for voucher in vouchers:
-        if (not isinstance(voucher, list) or len(voucher) != 3 or voucher[0] != source
+        if (not isinstance(voucher, list) or len(voucher) not in (3, 8) or voucher[0] != source
                 or not isinstance(voucher[1], str) or not IDENTIFIER.fullmatch(voucher[1])
                 or not _digest(voucher[2])):
             raise _malformed()
-    return _Hit(summary, value["canonical"], value["primary"], tuple(map(tuple, vouchers)))
+        if len(voucher) == 8:
+            if (not _digest(voucher[3]) or not _digest(voucher[4])
+                    or type(voucher[5]) is not int or voucher[5] < 0 or voucher[5] > 10_000_000
+                    or not isinstance(voucher[6], list) or len(voucher[6]) > 64
+                    or any(not isinstance(w, str) or len(w) > 40 for w in voucher[6])
+                    or not isinstance(voucher[7], str) or len(voucher[7]) > 64):
+                raise _malformed()
+            parsed_vouchers.append((
+                voucher[0], voucher[1], voucher[2], voucher[3], voucher[4],
+                voucher[5], tuple(voucher[6]), voucher[7],
+            ))
+        else:
+            parsed_vouchers.append((voucher[0], voucher[1], voucher[2]))
+    return _Hit(summary, value["canonical"], value["primary"], tuple(parsed_vouchers))
 
 
 def _match(value):
@@ -197,11 +211,15 @@ def _merge(groups, query=""):
 def _validation_tasks(page):
     grouped = {}
     for _, vouchers in page:
-        for source, native_id, proof in vouchers:
-            grouped.setdefault(source, set()).add((source, native_id, proof))
+        for voucher in vouchers:
+            grouped.setdefault(voucher[0], set()).add(voucher)
     tasks = []
     for source, group in sorted(grouped.items()):
-        payload = json.dumps(sorted(group), ensure_ascii=False, separators=(",", ":"))
+        serializable = [
+            [*v[:6], list(v[6]), v[7]] if len(v) == 8 else list(v)
+            for v in sorted(group)
+        ]
+        payload = json.dumps(serializable, ensure_ascii=False, separators=(",", ":"))
         tasks.append(_Task(source, vouchers=payload))
     return tuple(tasks)
 

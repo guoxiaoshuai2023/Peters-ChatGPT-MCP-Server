@@ -167,12 +167,23 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            # Build conversations/<cid>.db with unknown field 41 & private thinking field 3!
+            # Build conversations/<cid>.db with real native fields (USER_INPUT field 2/3/9,
+            # PLANNER_RESPONSE field 1/8 + private thinking field 3) AND unknown field 41!
             db = sqlite3.connect(ag / "conversations" / f"{cid}.db")
             db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)")
             user_meta = _pb_varint(3, 4)  # source=USER_EXPLICIT
-            user_slot = _pb_bytes(1, b"Hello from DB fallback") + _pb_bytes(41, b"unknown_field_41_value")
+            user_slot = _pb_bytes(2, b"Hello from DB fallback") + _pb_bytes(41, b"unknown_field_41_value")
             user_payload = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, user_meta) + _pb_bytes(19, user_slot)
+
+            # Attachment-only user message using real field 9 (Media: field 1=mime, field 5=uri)
+            media_item = _pb_bytes(1, b"image/png") + _pb_bytes(5, b"file:///private/local/secret.png")
+            attach_slot = _pb_bytes(9, media_item)
+            attach_payload = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, user_meta) + _pb_bytes(19, attach_slot)
+
+            # Structured item fallback (field 3) when field 2 is empty
+            struct_item = _pb_bytes(1, b"Structured prompt item")
+            struct_slot = _pb_bytes(3, struct_item)
+            struct_payload = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, user_meta) + _pb_bytes(19, struct_slot)
 
             pr_meta = _pb_varint(3, 2)  # source=MODEL
             pr_slot = _pb_bytes(1, b"Public reply from DB") + _pb_bytes(3, b"SECRET_THINKING_BLOB") + _pb_bytes(41, b"unknown_41")
@@ -182,17 +193,179 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             db.execute("INSERT INTO steps VALUES (0, 14, 3, ?, ?)", (user_meta, user_payload))
             db.execute("INSERT INTO steps VALUES (1, 999, 3, ?, ?)", (b"", _pb_varint(1, 999)))
             db.execute("INSERT INTO steps VALUES (2, 15, 3, ?, ?)", (pr_meta, pr_payload))
+            db.execute("INSERT INTO steps VALUES (3, 14, 3, ?, ?)", (user_meta, attach_payload))
+            db.execute("INSERT INTO steps VALUES (4, 14, 5, ?, ?)", (user_meta, struct_payload))
             db.commit()
             db.close()
 
             adapter = AntigravityAdapter(SourceRoot(ag), version="2.37.0")
             found = list(adapter.discover_project((str(proj),)))
             self.assertEqual(len(found), 1)
-            proj_res = adapter.snapshot(found[0])
-            self.assertEqual(len(proj_res.messages), 2)
+            from peters_mcp.agent_history_antigravity_native import capture
+            obs, proj_res = capture(adapter, found[0])
+            self.assertEqual(obs.state, "verified")
+            self.assertEqual(proj_res.warnings, ())
+            self.assertEqual(len(proj_res.messages), 4)
             self.assertEqual(proj_res.messages[0].text, "Hello from DB fallback")
             self.assertEqual(proj_res.messages[1].text, "Public reply from DB")
+            self.assertEqual(proj_res.messages[2].text, "[Attachment-only user message: 1 attachment(s); image/png]")
+            self.assertNotIn("secret.png", proj_res.messages[2].text)
+            self.assertEqual(proj_res.messages[3].text, "Structured prompt item")
             self.assertNotIn("SECRET_THINKING_BLOB", proj_res.messages[1].text)
+
+    def test_db_fallback_rejects_unverified_source_and_unfinished_status_honestly(self):
+        with tempfile.TemporaryDirectory(prefix="v060-ag-db-unv-", dir="/private/tmp") as td:
+            tdp = Path(td)
+            os.chmod(tdp, 0o700)
+            proj = tdp / "demo-project"
+            proj.mkdir()
+            ag = self._make_ag_root(tdp, user_version=3)
+            cid = "22222222-3333-4444-5555-777777777777"
+
+            conn = sqlite3.connect(ag / "conversation_summaries.db")
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid, "DB Unverified Source Thread", 3, "2026-12-03T15:10:00Z", json.dumps([f"file://{proj}"]), "", 0, "", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            db = sqlite3.connect(ag / "conversations" / f"{cid}.db")
+            db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)")
+            # Step 0: valid explicit user input
+            u_meta = _pb_varint(3, 4)
+            u_slot = _pb_bytes(2, b"Explicit user prompt")
+            u_pay = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, u_meta) + _pb_bytes(19, u_slot)
+            # Step 1: missing source metadata (source=0) -> MUST NOT be promoted to public!
+            unv_slot = _pb_bytes(2, b"UNVERIFIED_SOURCE_MUST_NOT_LEAK")
+            unv_pay = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(19, unv_slot)
+            # Step 2: running assistant step (status=2) -> MUST be omitted with unfinished_messages_omitted!
+            a_meta = _pb_varint(3, 2)
+            a_slot = _pb_bytes(1, b"UNFINISHED_DRAFT")
+            a_pay = _pb_varint(1, 15) + _pb_varint(4, 2) + _pb_bytes(5, a_meta) + _pb_bytes(20, a_slot)
+            db.execute("INSERT INTO steps VALUES (0, 14, 3, ?, ?)", (u_meta, u_pay))
+            db.execute("INSERT INTO steps VALUES (1, 14, 3, ?, ?)", (b"", unv_pay))
+            db.execute("INSERT INTO steps VALUES (2, 15, 2, ?, ?)", (a_meta, a_pay))
+            db.commit()
+            db.close()
+
+            adapter = AntigravityAdapter(SourceRoot(ag), version="2.37.0")
+            found = list(adapter.discover_project((str(proj),)))
+            from peters_mcp.agent_history_antigravity_native import capture
+            obs, proj_res = capture(adapter, found[0])
+            self.assertEqual([m.text for m in proj_res.messages], ["Explicit user prompt"])
+            self.assertEqual(obs.state, "partial")
+            self.assertIn("unverified_source_omitted", proj_res.warnings)
+            self.assertIn("unfinished_messages_omitted", proj_res.warnings)
+
+    def test_user_request_envelope_unwrapping_and_verbatim_preservation(self):
+        with tempfile.TemporaryDirectory(prefix="v060-ag-wrap-", dir="/private/tmp") as td:
+            tdp = Path(td)
+            os.chmod(tdp, 0o700)
+            proj = tdp / "demo-project"
+            proj.mkdir()
+            ag = self._make_ag_root(tdp, user_version=3)
+            cid = "33333333-4444-5555-6666-777777777777"
+
+            conn = sqlite3.connect(ag / "conversation_summaries.db")
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid, "Envelope Thread", 4, "2026-12-03T15:10:00Z", json.dumps([f"file://{proj}"]), "", 0, "", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            logs = ag / "brain" / cid / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            rows = [
+                # 0: Standard wrapped user request with ADDITIONAL_METADATA containing editor state
+                {
+                    "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:01Z",
+                    "content": "<USER_REQUEST>\nReal user question\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nOpen file: /Users/alice/private.md\n</ADDITIONAL_METADATA>",
+                },
+                # 1: User typed literal </USER_REQUEST> inside wrapped body
+                {
+                    "step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:02Z",
+                    "content": "<USER_REQUEST>\nPlease inspect </USER_REQUEST> tag handling\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nhidden\n</ADDITIONAL_METADATA>",
+                },
+                # 2: Wrapped empty attachment-only message -> must become clean attachment placeholder
+                {
+                    "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:03Z",
+                    "content": "<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>open-doc</ADDITIONAL_METADATA>",
+                    "media": [{"mime_type": "image/png", "uri": "file:///Users/alice/img.png"}],
+                },
+                # 3: Plain unwrapped user prose mentioning <USER_REQUEST> mid-sentence
+                {
+                    "step_index": 3, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:04Z",
+                    "content": "How does <USER_REQUEST> work?",
+                },
+                # 4: Multi-line Comments on artifact URI prefix + wrapped body + USER_SETTINGS_CHANGE footer
+                {
+                    "step_index": 4, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:05Z",
+                    "content": "Comments on artifact URI: file:///Users/alice/plan.md\nLine 1 comment\n<USER_REQUEST>\nLooks great, ship it.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nsetting=1\n</USER_SETTINGS_CHANGE>",
+                },
+            ]
+            (logs / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            adapter = AntigravityAdapter(SourceRoot(ag), version="2.37.0")
+            thread = list(adapter.discover_project((str(proj),)))[0]
+            proj_res = adapter.snapshot(thread)
+            self.assertEqual([m.text for m in proj_res.messages], [
+                "Real user question",
+                "Please inspect </USER_REQUEST> tag handling",
+                "[Attachment-only user message: 1 attachment(s); image/png]",
+                "How does <USER_REQUEST> work?",
+                "Looks great, ship it.",
+            ])
+            for m in proj_res.messages:
+                self.assertNotIn("ADDITIONAL_METADATA", m.text)
+                self.assertNotIn("/Users/alice", m.text)
+
+    def test_mixed_or_malformed_workspace_uris_and_excluded_related_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="v060-ag-ws-", dir="/private/tmp") as td:
+            tdp = Path(td)
+            os.chmod(tdp, 0o700)
+            proj = tdp / "demo-project"
+            proj.mkdir()
+            ag = self._make_ag_root(tdp, user_version=3)
+            cid_mixed = "44444444-5555-6666-7777-888888888888"
+            cid_corrupt = "55555555-6666-7777-8888-999999999999"
+
+            conn = sqlite3.connect(ag / "conversation_summaries.db")
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid_mixed, "Mixed WS", 1, "2026-12-03T15:10:00Z", json.dumps([f"file://{proj}", "vscode-remote://ssh/other"]), "", 0, "", ""),
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid_corrupt, "Corrupt WS", 1, "2026-12-03T15:10:00Z", "NOT-VALID-JSON", "", 0, "", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            logs = ag / "brain" / cid_mixed / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "transcript_full.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T15:10:01Z", "content": "hi"}) + "\n",
+                encoding="utf-8",
+            )
+
+            adapter = AntigravityAdapter(SourceRoot(ag), version="2.37.0")
+            found = list(adapter.discover_project((str(proj),)))
+            self.assertEqual(len(found), 1)
+            self.assertFalse(found[0].context_complete)
+            self.assertFalse(adapter.project_partition_complete)
+            self.assertIn("coverage_unverified", adapter.warnings)
+            proj_res = adapter.snapshot(found[0])
+            self.assertFalse(proj_res.context_complete)
+            with self.assertRaises(AccessError) as ctx:
+                adapter.snapshot_for_inheritance(found[0], excluded_related={cid_mixed})
+            self.assertEqual(ctx.exception.code, "unauthorized")
 
 
 class CodexGitWorktreeContinuityTests(unittest.TestCase):
@@ -274,8 +447,64 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             self.assertIsNotNone(sub_hit)
             self.assertEqual(sub_hit["project_id"], "demo-repo")
 
-            # 5. Live unrelated git repo is NEVER stolen even if someone passed demo-repo's sha/url!
+            # 5. Live unrelated git repo AND live non-git directory are NEVER stolen via git continuity!
             self.assertIsNone(gidx.match_by_git_continuity(str(other_repo), ["https://github.com/example-org/demo-repo.git"], [sha]))
+            live_nongit = tdp / "live-unrelated-nongit"
+            live_nongit.mkdir()
+            self.assertIsNone(gidx.match_by_git_continuity(str(live_nongit), ["https://github.com/example-org/demo-repo.git"], [sha]))
+
+            # 5b. Multi-cwd Codex rollout with an unattributed missing secondary cwd MUST fail closed!
+            codex_home_multi = tdp / "codex_home_multi"
+            sdir_m = codex_home_multi / "sessions" / "2026" / "12" / "03"
+            sdir_m.mkdir(parents=True)
+            tid_m = "01a88888-1111-7222-8333-444444444444"
+            roll_m = sdir_m / f"rollout-2026-12-03T10-00-00-{tid_m}.jsonl"
+            unattributed_missing = str(tdp / "foreign-deleted-workspace")
+            roll_m.write_text(
+                "\n".join([
+                    json.dumps({
+                        "type": "session_meta",
+                        "timestamp": "2026-12-03T10:00:00Z",
+                        "payload": {
+                            "id": tid_m,
+                            "cwd": str(repo),
+                            "timestamp": "2026-12-03T10:00:00Z",
+                            "git": {"commit_hash": sha, "repository_url": "https://github.com/example-org/demo-repo.git"},
+                        },
+                    }),
+                    json.dumps({
+                        "type": "turn_context",
+                        "timestamp": "2026-12-03T10:00:01Z",
+                        "payload": {"turn_id": "t1", "cwd": unattributed_missing},
+                    }),
+                    json.dumps({
+                        "type": "response_item",
+                        "timestamp": "2026-12-03T10:00:02Z",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "cross-context"}]},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sdb_m = sqlite3.connect(codex_home_multi / "state_5.sqlite")
+            sdb_m.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, "
+                "updated_at INTEGER, archived INTEGER, created_at INTEGER, git_sha TEXT, git_branch TEXT, git_origin_url TEXT)"
+            )
+            sdb_m.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tid_m, str(roll_m), str(repo), "Multi-cwd foreign", 1796350000, 0, 1796340000, sha, "main", ""),
+            )
+            sdb_m.commit()
+            sdb_m.close()
+            hcfg_m = tdp / "history-access-multi.json"
+            hcfg_m.write_text(json.dumps({
+                "version": 2, "codex_home": str(codex_home_multi), "state_db": "state_5.sqlite",
+                "inherit_projects": True, "threads": [], "denied_threads": [],
+            }), encoding="utf-8")
+            hist_m = HistoryAccess(hcfg_m, catalog.projects, catalog=catalog)
+            self.assertEqual(hist_m.find_codex_threads(project_id="demo-repo")["threads"], [])
+            with self.assertRaises(AccessError):
+                hist_m.read_codex_thread(thread_id=tid_m)
 
             # 6. End-to-end Codex HistoryAccess discovery + read on the moved worktree thread!
             codex_home = tdp / "codex_home"
@@ -383,8 +612,200 @@ class ParameterErgonomicsTests(unittest.TestCase):
         self.assertEqual(_normalize_source_filter("anti-gravity"), "antigravity")
         self.assertEqual(_normalize_source_filter(" AG "), "antigravity")
         self.assertEqual(_normalize_source_filter("Codex"), "codex")
-        self.assertEqual(_normalize_agent_filter("DeepSeek_Harness"), "deepseek")
+        self.assertEqual(_normalize_source_filter("DeepSeek_Harness"), "deepseek")
+        self.assertEqual(_normalize_source_filter("deepseek"), "deepseek")
+        self.assertEqual(_normalize_agent_filter("DeepSeek_Harness"), "deepseek_harness")
+        self.assertEqual(_normalize_agent_filter("deepseek"), "deepseek_harness")
+        self.assertEqual(_normalize_agent_filter("AntiGravity"), "antigravity")
         self.assertEqual(_normalize_source_filter(""), "")
+
+
+class StaticExceptionAndFindRevalidationTests(unittest.TestCase):
+    def _drain(self, gen):
+        try:
+            while True:
+                next(gen)
+        except StopIteration as done:
+            return done.value
+
+    def test_v2_static_exception_pin_vs_monotonic_find_revalidation_and_deepseek_filter(self):
+        from peters_mcp.agent_history import AgentHistoryCore
+        from peters_mcp.agent_history_admin import activate_preview, preview_activation, write_descriptor
+        from peters_mcp.agent_history_generation import initialize_store
+        from peters_mcp.agent_history_policy import AgentPolicy
+        from peters_mcp.agent_history_service import AgentHistoryService
+        from peters_mcp.fs_identity import persistent_identity
+
+        with tempfile.TemporaryDirectory(prefix="v060-r2-e2e-", dir="/private/tmp") as td:
+            base = Path(td).resolve()
+            os.chmod(base, 0o700)
+            proj = base / "proj-outer"
+            excluded_dir = proj / "private"
+            ag_root = base / "ag-root"
+            ds_root = base / "ds-root"
+            codex_root = base / "codex-root"
+            control = base / "control"
+            for d in (proj, excluded_dir, ag_root / "brain", ag_root / "conversations", ds_root, codex_root / "sessions", control):
+                d.mkdir(parents=True, mode=0o700)
+
+            cid_live = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+            cid_pinned = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+            cid_excl = "88888888-9999-aaaa-bbbb-cccccccccccc"
+            conn = sqlite3.connect(ag_root / "conversation_summaries.db")
+            conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, "
+                "last_modified_time TEXT, workspace_uris TEXT, parent_conversation_id TEXT, nesting_depth INTEGER, project_id TEXT)"
+            )
+            for cid, title, ws in (
+                (cid_live, "Live Inherited Thread", [proj.as_uri()]),
+                (cid_pinned, "Static Pinned Thread", [proj.as_uri()]),
+                (cid_excl, "Excluded Subtree Thread", [excluded_dir.as_uri()]),
+            ):
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, '', 0, '')",
+                    (cid, title, "2026-12-03T16:00:00Z", json.dumps(ws)),
+                )
+            conn.commit()
+            conn.close()
+
+            def _write_ag_log(cid, items):
+                p = ag_root / "brain" / cid / ".system_generated" / "logs"
+                p.mkdir(parents=True, exist_ok=True)
+                f = p / "transcript_full.jsonl"
+                f.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
+                return f
+
+            live_log = _write_ag_log(cid_live, [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "<USER_REQUEST>\nHello live\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Live reply 1"},
+            ])
+            pinned_log = _write_ag_log(cid_pinned, [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Pinned original"},
+            ])
+            _write_ag_log(cid_excl, [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Secret excluded"},
+            ])
+
+            # DeepSeek v4 session in proj (2-level layout: <_project_key(cwd)>/<session-id>/session.v4.jsonl.zstd)
+            from peters_mcp.agent_history_deepseek import _project_key
+            from tests.test_agent_history_deepseek import assistant as ds_assistant, event as ds_event, frame as ds_frame, header as ds_header, user as ds_user
+            ds_id = "ds-session-001"
+            ds_dir = ds_root / _project_key(str(proj)) / ds_id
+            ds_dir.mkdir(parents=True, mode=0o700)
+            (ds_dir / "session.v4.jsonl.zstd").write_bytes(
+                ds_frame(ds_header(ds_id, str(proj)))
+                + ds_frame(
+                    ds_event(0, "turn/start", {"turn": 1}),
+                    ds_user(1, "DeepSeek query"),
+                    ds_assistant(2, "DeepSeek answer"),
+                    ds_event(3, "turn/end", {"turn": 1, "reason": {"kind": "completed"}}),
+                )
+            )
+
+            # Compute exact static exception pin for cid_pinned
+            ag_adapter = AntigravityAdapter(SourceRoot(ag_root), "2.37.0")
+            pinned_snap = ag_adapter.snapshot(ag_adapter.describe(cid_pinned))
+            doc = {
+                "version": 2,
+                "projects": [{
+                    "id": "outer",
+                    "name": "Outer",
+                    "root": str(proj),
+                    "exclude": ["private"],
+                    "directory_identity": persistent_identity(proj),
+                }],
+                "sources": {
+                    "antigravity": {
+                        "adapter": "antigravity",
+                        "root": str(ag_root),
+                        "format": "2.37.0",
+                        "enabled": True,
+                        "instance_id": "ag-inst",
+                        "root_identity": persistent_identity(ag_root),
+                        "exceptions": {
+                            cid_pinned: {
+                                "project_id": "outer",
+                                "source_identity": pinned_snap.identity,
+                                "source_revision": pinned_snap.revision,
+                                "project_fingerprint": "",  # filled below after catalog discovery
+                            }
+                        },
+                    },
+                    "deepseek": {
+                        "adapter": "deepseek_harness",
+                        "root": str(ds_root),
+                        "format": "0.2.2-rc.3",
+                        "enabled": True,
+                        "instance_id": "ds-inst",
+                        "root_identity": persistent_identity(ds_root),
+                    },
+                },
+                "legacy_history": None,
+            }
+            # Determine project_fingerprint via Catalog
+            tmp_cfg = base / "tmp-cat.json"
+            tmp_cfg.write_text(json.dumps({"projects": [{"id": "outer", "name": "Outer", "root": str(proj), "exclude": ["private"]}]}), encoding="utf-8")
+            fp = Catalog.from_config(tmp_cfg).repositories.discover_all()["outer"]["fingerprint"]
+            doc["sources"]["antigravity"]["exceptions"][cid_pinned]["project_fingerprint"] = fp
+
+            store = initialize_store(control / "generations")
+            pv, dg = preview_activation(doc)
+            activate_preview(store, pv, dg, initial=True)
+            desc = control / "policy.json"
+            write_descriptor(desc, store)
+
+            pol = AgentPolicy(desc, mode="v2")
+            pol.scratch = base / "scratch"
+            pol.scratch.mkdir(mode=0o700)
+            cat = Catalog.from_policy(pol)
+            legacy = HistoryAccess(None, catalog=cat, unified_policy=pol)
+            self.addCleanup(legacy.close)
+            core = AgentHistoryCore(pol, cat, legacy, b"k" * 32)
+            actor = "a" * 64
+
+            # 1. Outer exclude rule blocks cid_excl; cid_live + cid_pinned both visible!
+            res = self._drain(core._find("outer", "", "", "antigravity", "", 20, actor, "local"))
+            titles = {t["title"] for t in res["threads"]}
+            self.assertEqual(titles, {"Live Inherited Thread", "Static Pinned Thread"})
+
+            # 2. Mutating cid_pinned violates the exact static exception cut -> rejected!
+            with open(pinned_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:01:00Z", "content": "Unapproved expansion"}) + "\n")
+            res_after_pin_change = self._drain(core._find("outer", "", "", "antigravity", "", 20, actor, "local"))
+            self.assertEqual([t["title"] for t in res_after_pin_change["threads"]], ["Live Inherited Thread"])
+
+            # 3. Monotonic append on cid_live passes find revalidation cleanly!
+            prepared = self._drain(core._find("outer", "Hello live", "", "antigravity", "", 10, actor, "local"))
+            with open(live_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:02:00Z", "content": "Appended message"}) + "\n")
+            reval = self._drain(core.revalidate_result_iter("find_agent_threads", {"actor": actor, "policy_actor": "local"}, prepared))
+            self.assertEqual(reval["status"], "ready")
+
+            # 4. In-place edit of earlier message on cid_live MUST raise restart_required during find revalidation!
+            prepared2 = self._drain(core._find("outer", "Hello live", "", "antigravity", "", 10, actor, "local"))
+            _write_ag_log(cid_live, [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "EDITED EARLIER MESSAGE"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Live reply 1"},
+            ])
+            with self.assertRaises(AccessError) as ctx_edit:
+                self._drain(core.revalidate_result_iter("find_agent_threads", {"actor": actor, "policy_actor": "local"}, prepared2))
+            self.assertEqual(ctx_edit.exception.code, "restart_required")
+
+            # 5. DeepSeek canonical agent="deepseek_harness", agent="deepseek", and source_id="deepseek" ALL work via AgentHistoryService!
+            service = AgentHistoryService(pol, legacy, local=True)
+            service.start()
+            self.addCleanup(service.close)
+            for kwargs in (
+                {"source_id": "deepseek"},
+                {"agent": "deepseek_harness"},
+                {"agent": "deepseek"},
+                {"source_id": "deepseek", "agent": "deepseek_harness"},
+            ):
+                with self.subTest(**kwargs):
+                    out = service.find_agent_threads(project_id="outer", **kwargs)
+                    self.assertEqual(out["status"], "ready", out)
+                    self.assertEqual(len(out["threads"]), 1, out)
+                    self.assertEqual(out["threads"][0]["agent"], "deepseek_harness")
 
 
 if __name__ == "__main__":

@@ -58,10 +58,38 @@ from peters_mcp.catalog import Catalog
 from peters_mcp.cloudflare import AccessSettings, build_app
 from peters_mcp.fs_identity import persistent_identity
 from peters_mcp.history_process import IsolatedHistory
-from tests.test_agent_history_antigravity_native import (
-    FIRST, INIT, PROJECT, SECONDS, SESSION, TIME, TRAJECTORY, desktop_spec, message, varint,
-)
 from tests.test_history import encode as codex_encode, message as codex_message, record as codex_record
+
+
+SESSION, TRAJECTORY, PROJECT, INIT, FIRST, SECOND = (str(uuid.UUID(int=i)) for i in range(1, 7))
+SECONDS = 1767225600
+TIME = "2026-01-01T00:00:00Z"
+
+
+def varint(number):
+    data = bytearray()
+    while number >= 128:
+        data.append((number & 127) | 128)
+        number >>= 7
+    data.append(number)
+    return bytes(data)
+
+
+def message(*fields):
+    result = bytearray()
+    for tag, value in fields:
+        if isinstance(value, str):
+            value = value.encode()
+        if isinstance(value, int):
+            result.extend(varint(tag << 3) + varint(value))
+        else:
+            result.extend(varint((tag << 3) | 2) + varint(len(value)) + value)
+    return bytes(result)
+
+
+def desktop_spec(*extra, surface=3, is_google=0):
+    default = message((1, is_google), (3, 1), (5, surface))
+    return message((3, message((1, default))), *extra)
 
 
 class _HangableCoreWrapper:

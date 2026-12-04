@@ -277,10 +277,13 @@ class ProjectGitIndex:
             return None
         self._ensure_git_metadata_loaded()
 
-        # Guard: if cwd currently exists on disk and belongs to a live git repo that does NOT
-        # share a common git dir with a candidate project, do not steal a live unrelated checkout.
-        cwd_exists = bool(isinstance(cwd, str) and cwd.startswith('/') and Path(cwd).exists())
-        live_cdir = self._live_common_dir(cwd) if cwd_exists else ''
+        # Guard: if cwd currently exists on disk (or is a symlink), Git continuity ONLY
+        # applies when cwd itself belongs to a live checkout sharing common_dirs with the
+        # candidate project. Never match a live unrelated git repo, live non-git directory,
+        # or live symlink escape via historical Git continuity.
+        cwd_path = Path(cwd) if isinstance(cwd, str) and cwd.startswith('/') else None
+        cwd_exists = bool(cwd_path is not None and (cwd_path.exists() or cwd_path.is_symlink()))
+        live_cdir = self._live_common_dir(cwd) if (cwd_exists and not cwd_path.is_symlink()) else ''
 
         def _allowed_for_project(pid: str) -> bool:
             if project_id and pid != project_id:
@@ -288,12 +291,7 @@ class ProjectGitIndex:
             if not cwd_exists:
                 return True
             info = self._projects[pid]
-            if live_cdir and live_cdir in info['common_dirs']:
-                return True
-            # Live non-matching directory: only allow if cwd is not a different git repo AND not inside another project.
-            if live_cdir and live_cdir not in info['common_dirs']:
-                return False
-            return True
+            return bool(live_cdir and live_cdir in info['common_dirs'])
 
         # 1. Cryptographic commit containment (`git cat-file -e <sha>^{commit}`).
         clean_shas = [s.strip() for s in (git_shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())]

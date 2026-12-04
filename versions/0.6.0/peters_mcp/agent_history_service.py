@@ -103,6 +103,20 @@ _SOURCE_ALIASES = {
     "dsh": "deepseek",
 }
 
+_AGENT_ALIASES = {
+    "antigravity": "antigravity",
+    "anti-gravity": "antigravity",
+    "anti_gravity": "antigravity",
+    "ag": "antigravity",
+    "agy": "antigravity",
+    "codex": "codex",
+    "codeg": "codeg",
+    "deepseek": "deepseek_harness",
+    "deepseek_harness": "deepseek_harness",
+    "deepseek-harness": "deepseek_harness",
+    "dsh": "deepseek_harness",
+}
+
 
 def _normalize_source_filter(value):
     if not isinstance(value, str):
@@ -121,7 +135,7 @@ def _normalize_agent_filter(value):
     if not trimmed:
         return ""
     lowered = trimmed.casefold()
-    return _SOURCE_ALIASES.get(lowered, lowered)
+    return _AGENT_ALIASES.get(lowered, lowered)
 
 
 class AgentHistoryService:

@@ -170,14 +170,20 @@ def _extract_item_text(item_bytes: bytes) -> str:
 
 
 def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...]]:
-    """Return (public_text, media_mime_types) from USER_INPUT slot (field 19)."""
-    fields = _parse_fields(slot_bytes, {1, 3, 7})
-    text = _first_bytes(fields, 1).decode('utf-8', errors='replace')
+    """Return (public_text, media_mime_types) from USER_INPUT slot (field 19).
+
+    Native protobuf schema (verified against Antigravity Desktop trajectories):
+    - field 2: plain UTF-8 user_response body
+    - field 3: repeated structured TextOrScopeItem
+    - field 9: repeated Media (field 1 = mime_type, field 5 = uri; uri is never emitted)
+    """
+    fields = _parse_fields(slot_bytes, {2, 3, 9})
+    text = _first_bytes(fields, 2).decode('utf-8', errors='replace')
     if not text and fields.get(3):
         pieces = [_extract_item_text(bytes(raw)) for raw in fields[3] if isinstance(raw, (bytes, bytearray))]
         text = ''.join(p for p in pieces if p)
     mimes = []
-    for raw in fields.get(7, ()):
+    for raw in fields.get(9, ()):
         if not isinstance(raw, (bytes, bytearray)):
             continue
         try:
@@ -207,7 +213,15 @@ def _attachment_placeholder(mimes: tuple[str, ...]) -> str:
     return f'[Attachment-only user message: {len(mimes)} attachment(s); {summary}]'
 
 
-def extract_db_messages_iter(root, native_id: str, contexts: tuple[str, ...], ancestors: tuple[str, ...], title: str = ''):
+def extract_db_messages_iter(
+    root,
+    native_id: str,
+    contexts: tuple[str, ...],
+    ancestors: tuple[str, ...],
+    title: str = '',
+    *,
+    context_complete: bool = True,
+):
     """Extract public messages directly from conversations/<native_id>.db as a fallback."""
     relative = f'conversations/{native_id}.db'
     messages: list[Message] = []
@@ -245,11 +259,13 @@ def extract_db_messages_iter(root, native_id: str, contexts: tuple[str, ...], an
                 meta_bytes = bytes(raw_meta) if isinstance(raw_meta, (bytes, bytearray)) else _first_bytes(payload, 5)
                 ts, source = _timestamp_from_meta(meta_bytes)
                 if step_type == 14:
-                    # Skip explicit internal/system user inputs; accept USER_EXPLICIT (4) or unset (0).
-                    if source not in (0, 4):
-                        continue
                     slot = _first_bytes(payload, 19)
                     if not slot:
+                        continue
+                    # Require explicit USER_EXPLICIT (4); never promote missing/unverified source (0).
+                    if source != 4:
+                        if source == 0:
+                            warnings.add('unverified_source_omitted')
                         continue
                     text, mimes = _extract_user_input(slot)
                     if not text.strip():
@@ -257,19 +273,33 @@ def extract_db_messages_iter(root, native_id: str, contexts: tuple[str, ...], an
                             text = _attachment_placeholder(mimes)
                         else:
                             continue
+                    if has_status and status not in (3, 5):
+                        if status in (1, 2):
+                            warnings.add('unfinished_messages_omitted')
+                        else:
+                            warnings.add('partial_records_skipped')
+                        continue
                     current_turn = f'turn:{idx}'
                     latest_turn = current_turn
                     messages.append(Message('user', text, f'step:{idx}', ts, current_turn))
                     digest.update(f'u:{idx}:{len(text)}:'.encode('ascii') + text.encode('utf-8', errors='replace'))
                 elif step_type == 15:
-                    # Accept MODEL (2) or unset (0).
-                    if source not in (0, 2):
-                        continue
                     slot = _first_bytes(payload, 20)
                     if not slot:
                         continue
+                    # Require explicit MODEL (2); never promote missing/unverified source (0).
+                    if source != 2:
+                        if source == 0:
+                            warnings.add('unverified_source_omitted')
+                        continue
                     text = _extract_planner_response(slot)
                     if not text.strip():
+                        continue
+                    if has_status and status not in (3, 5):
+                        if status in (1, 2):
+                            warnings.add('unfinished_messages_omitted')
+                        else:
+                            warnings.add('partial_records_skipped')
                         continue
                     turn_id = current_turn or f'turn:{idx}'
                     if not latest_turn:
@@ -282,24 +312,35 @@ def extract_db_messages_iter(root, native_id: str, contexts: tuple[str, ...], an
 
     identity = root.identity_for(relative)
     revision = digest.hexdigest()
+    sorted_warnings = tuple(sorted(warnings))
     projection = Projection(
         messages=tuple(messages),
         revision=revision,
         identity=f'native-db:{identity}',
         contexts=contexts,
         ancestors=ancestors,
-        context_complete=True,
-        warnings=tuple(sorted(warnings)),
+        context_complete=bool(context_complete),
+        warnings=sorted_warnings,
         title=title,
         latest_turn_id=latest_turn,
     )
-    return Assessment('verified', '', steps=step_count, revision=revision), projection
+    if sorted_warnings:
+        assessment = Assessment('partial', ','.join(sorted_warnings), steps=step_count, revision=revision)
+    else:
+        assessment = Assessment('verified', '', steps=step_count, revision=revision)
+    return assessment, projection
 
 
 def capture_iter(adapter, thread, *, excluded_related=()):
     """Direct, resilient capture delegating to the minimalist adapter snapshot."""
-    projection = yield from adapter.snapshot_iter(thread)
-    assessment = Assessment('verified', '', steps=len(projection.messages), revision=projection.revision)
+    projection = yield from adapter.snapshot_for_inheritance_iter(thread, excluded_related=excluded_related)
+    if projection.warnings:
+        assessment = Assessment(
+            'partial', ','.join(projection.warnings),
+            steps=len(projection.messages), revision=projection.revision,
+        )
+    else:
+        assessment = Assessment('verified', '', steps=len(projection.messages), revision=projection.revision)
     return assessment, projection
 
 

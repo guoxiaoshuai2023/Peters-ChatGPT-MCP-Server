@@ -379,6 +379,26 @@ class AgentHistoryCore:
                 raise _deny()
         if projection is None and assigned is None and not source.inherit:
             raise _deny()
+        if projection is not None and assigned is not None and unified(self.policy):
+            # Explicitly pinned v2 static exceptions preserve their exact approved snapshot cut
+            # (never silently expand to newer content). Normal project inheritance (assigned is None)
+            # continues to grow freely without pinning.
+            exception = source.exceptions.get(thread.native_id)
+            expected = {
+                "project_id": scope.project,
+                "source_identity": projection.identity,
+                "source_revision": projection.revision,
+                "project_fingerprint": scope.worktrees[scope.project]["fingerprint"],
+            }
+            if exception is not None and "migration_metadata_sha256" in exception:
+                from .agent_history_path_migration import metadata_digest
+                aliases = [alias for alias in source.path_aliases if _digest(alias) in mappings]
+                if len(aliases) != 1:
+                    raise _error("The reviewed directory migration is unavailable.", "association_unverified")
+                expected["migration_metadata_sha256"] = metadata_digest(thread, aliases[0])
+            if exception != expected:
+                raise _error("The verified historical association no longer matches its source.",
+                             "association_unverified")
         proof = (assigned, complete, membership, sorted(ancestors))
         if unified(self.policy):
             proof += (thread.native_project_id, thread.ancestor_projects, sorted(mappings))
@@ -836,7 +856,16 @@ class AgentHistoryCore:
                             if match_info.get("in") == "title":
                                 has_title_hit = True
                             found = {**self._summary(scope, record), "match": match_info}
-                            voucher = (name, thread.native_id, record.proof)
+                            voucher = (
+                                name,
+                                thread.native_id,
+                                record.proof,
+                                self._record_binding(record),
+                                record.fingerprint,
+                                len(record.entries),
+                                tuple(record.projection.warnings),
+                                record.thread.updated_at,
+                            )
                             grouped.setdefault(record.canonical, []).append((found, voucher))
                     except AccessError as error:
                         if error.code not in DENIED:
@@ -947,15 +976,29 @@ class AgentHistoryCore:
         return Prepared(payload, scope.key, ("find", project_id, ()))
 
     def _validate_agent_hits(self, project_id, source_id, vouchers, cursor, actor, policy_actor, search_key=""):
-        if cursor or not SOURCE.fullmatch(source_id) or not isinstance(vouchers, str) or len(vouchers) > 48 * 1024:
+        if cursor or not SOURCE.fullmatch(source_id) or not isinstance(vouchers, str) or len(vouchers) > 64 * 1024:
             raise _error("Invalid source validation parameters.", "invalid_arguments")
         try:
-            evidence = json.loads(vouchers)
-            if (not isinstance(evidence, list) or len(evidence) > 20 or any(
-                    not isinstance(v, list) or len(v) != 3 or v[0] != source_id
-                    or not isinstance(v[1], str) or not IDENTIFIER.fullmatch(v[1])
-                    or not isinstance(v[2], str) or not HEX.fullmatch(v[2]) for v in evidence)):
+            raw_evidence = json.loads(vouchers)
+            if not isinstance(raw_evidence, list) or len(raw_evidence) > 20:
                 raise ValueError()
+            evidence = []
+            for v in raw_evidence:
+                if (not isinstance(v, list) or len(v) not in (3, 8) or v[0] != source_id
+                        or not isinstance(v[1], str) or not IDENTIFIER.fullmatch(v[1])
+                        or not isinstance(v[2], str) or not HEX.fullmatch(v[2])):
+                    raise ValueError()
+                if len(v) == 8:
+                    if (not isinstance(v[3], str) or not HEX.fullmatch(v[3])
+                            or not isinstance(v[4], str) or not HEX.fullmatch(v[4])
+                            or type(v[5]) is not int or v[5] < 0 or v[5] > MAX_MESSAGES
+                            or not isinstance(v[6], list) or len(v[6]) > 64
+                            or any(not isinstance(w, str) or not WARNING.fullmatch(w) for w in v[6])
+                            or not isinstance(v[7], str) or len(v[7]) > 64):
+                        raise ValueError()
+                    evidence.append((v[0], v[1], v[2], v[3], v[4], v[5], tuple(v[6]), v[7]))
+                else:
+                    evidence.append((v[0], v[1], v[2]))
         except (ValueError, TypeError):
             raise _error("Invalid source validation parameters.", "invalid_arguments") from None
         scope = yield from self._configuration_iter(project_id, actor, policy_actor)
@@ -1159,6 +1202,28 @@ class AgentHistoryCore:
             return (yield from self._validate_agent_hits(**arguments))
         raise _error("Unknown history operation.", "invalid_arguments")
 
+    def _append_compatible_find(self, guard, current):
+        """Verify strict monotonic append preservation during find revalidation.
+
+        Requires identical canonical/context/identity/display binding (including title),
+        non-shrinking message count, exact byte-for-byte prefix fingerprint over all
+        previously visible messages, non-degrading warnings, and monotonic updated_at.
+        """
+        binding, fp, prev_count, prev_warn, prev_upd = guard
+        if self._record_binding(current) != binding:
+            return False
+        if type(prev_count) is not int or prev_count < 0 or len(current.entries) < prev_count:
+            return False
+        if self._message_fingerprint(current.entries[:prev_count]) != fp:
+            return False
+        prev_warn_set = set(prev_warn or ())
+        cur_warn_set = set(current.projection.warnings)
+        if not cur_warn_set <= prev_warn_set or not (prev_warn_set - cur_warn_set) <= {"thread_in_progress"}:
+            return False
+        if prev_upd and current.thread.updated_at and current.thread.updated_at < prev_upd:
+            return False
+        return True
+
     def revalidate_result_iter(self, operation, arguments, result):
         if not isinstance(result, Prepared):
             raise _restart()
@@ -1169,7 +1234,9 @@ class AgentHistoryCore:
         codex_config = None
         codex_validated_rows = []
         if kind == "find":
-            for source, thread, proof in evidence:
+            for item in evidence:
+                source, thread, proof = item[0], item[1], item[2]
+                guard = item[3:] if len(item) == 8 else None
                 if source == "codex":
                     if codex_config is None:
                         codex_config = self._codex_config(scope)
@@ -1181,10 +1248,11 @@ class AgentHistoryCore:
                     codex_validated_rows.append((thread, codex_row))
                 else:
                     current = yield from self._load(scope, source, thread)
-                # Accept monotonic append growth on active conversations during find revalidation;
-                # only restart if canonical identity or project context binding changed.
-                if current.proof != proof and current.canonical[0] not in {"codex", "antigravity"}:
-                    raise _restart()
+                if current.proof != proof:
+                    if (guard is None
+                            or current.canonical[0] not in {"codex", "antigravity"}
+                            or not self._append_compatible_find(guard, current)):
+                        raise _restart()
                 yield {"phase": "authorization_check"}
         else:
             current = yield from self._load(scope, evidence.source_id, evidence.native_id)
@@ -1212,7 +1280,9 @@ class AgentHistoryCore:
                         st = _os.fstat(fd)
                         if (st.st_dev != verified_entry["stamp"][0]
                                 or st.st_ino != verified_entry["stamp"][1]
-                                or st.st_size < verified_entry["stamp"][2]):
+                                or st.st_size < verified_entry["stamp"][2]
+                                or (st.st_size == verified_entry["stamp"][2]
+                                    and st.st_mtime_ns != verified_entry["stamp"][3])):
                             raise _error("Source changed during final checks; retry when stable.", "waiting_source_stable")
         # Only vouchers in this page were reloaded in this fresh scope. Internal
         # scans, dropped matches and other pages contribute no delivery conditions.

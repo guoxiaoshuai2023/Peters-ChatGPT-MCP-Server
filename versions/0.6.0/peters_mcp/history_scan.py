@@ -166,6 +166,10 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
     oversized = False
     contexts, seen, permitted = set(), set(), set()
     git_origins, git_commits = set(), set()
+    context_git = {}
+    session_cwd = None
+    session_git_urls = ()
+    session_git_commits = ()
     origins = {}
     context_spans = {}
     active_cwd = None
@@ -180,9 +184,17 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
     cutoff_stop = False
     started = time.monotonic()
 
+    def _bind_context_git(target_cwd, urls, commits):
+        if not target_cwd or (not urls and not commits):
+            return
+        entry = context_git.setdefault(target_cwd, {'origins': set(), 'commits': set()})
+        entry['origins'].update(urls)
+        entry['commits'].update(commits)
+
     def context(record):
         nonlocal own_seen, reason, first_event, last_event, preceding, clocks_valid, active_cwd
         nonlocal own_history_base, history_base_invalid, own_attached_thread, own_subagent, own_subagent_parent_id, target_lines
+        nonlocal session_cwd, session_git_urls, session_git_commits
         if not isinstance(record, dict):
             return
         kind = record.get('type')
@@ -206,18 +218,29 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
         payload = record.get('payload')
         if not isinstance(payload, dict):
             return
+        cwd = payload.get('cwd')
+        valid_cwd = isinstance(cwd, str) and bool(cwd) and Path(cwd).is_absolute()
         if kind == 'session_meta':
             # Identity failures also apply to explicit grants.
             is_own = accept_session_metadata(payload, thread_id, seen, permitted)
             own_seen = is_own or own_seen
+            rec_urls = []
+            rec_commits = []
             git_meta = payload.get('git')
             if isinstance(git_meta, dict):
                 repo_url = git_meta.get('repository_url')
                 if isinstance(repo_url, str) and repo_url.strip():
+                    rec_urls.append(repo_url.strip())
                     git_origins.add(repo_url.strip())
                 commit_hash = git_meta.get('commit_hash')
                 if isinstance(commit_hash, str) and commit_hash.strip():
+                    rec_commits.append(commit_hash.strip())
                     git_commits.add(commit_hash.strip())
+            session_cwd = cwd if valid_cwd else None
+            session_git_urls = tuple(rec_urls)
+            session_git_commits = tuple(rec_commits)
+            if valid_cwd:
+                _bind_context_git(cwd, session_git_urls, session_git_commits)
             if is_own:
                 raw_attached = payload.get('attached_thread')
                 if raw_attached is not None and type(raw_attached) is not bool:
@@ -242,8 +265,17 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
                 origins[payload['id']] = bounds[0] if bounds else None
                 if bounds is not None and rec_bounds is None:
                     rec_bounds = bounds
-        cwd = payload.get('cwd')
-        if isinstance(cwd, str) and cwd and Path(cwd).is_absolute():
+        elif kind == 'turn_context' and valid_cwd and session_cwd and (session_git_urls or session_git_commits):
+            # Bind the session's git evidence to a turn_context cwd ONLY if it is the same
+            # directory or lexically inside that session's working directory.
+            try:
+                turn_norm = Path(os.path.normpath(cwd))
+                sess_norm = Path(os.path.normpath(session_cwd))
+                if turn_norm == sess_norm or sess_norm in turn_norm.parents:
+                    _bind_context_git(cwd, session_git_urls, session_git_commits)
+            except ValueError:
+                pass
+        if valid_cwd:
             if len(cwd) > 4096 or (len(contexts) >= 256 and cwd not in contexts):
                 raise AccessError('Recorded context budget exceeded.', code='resource_exhausted')
             contexts.add(cwd)
@@ -357,6 +389,10 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
                       'missing_ancestors': sorted(permitted - seen),
                       'git_origins': sorted(git_origins),
                       'git_commits': sorted(git_commits),
+                      'context_git': {
+                          k: {'origins': sorted(v['origins']), 'commits': sorted(v['commits'])}
+                          for k, v in context_git.items()
+                      },
                       'attached_thread': own_attached_thread,
                       'subagent': own_subagent,
                       'subagent_parent_id': own_subagent_parent_id,

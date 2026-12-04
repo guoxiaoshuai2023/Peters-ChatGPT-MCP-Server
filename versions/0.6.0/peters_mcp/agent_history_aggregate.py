@@ -18,7 +18,7 @@ from .project_guard import collect_page_aliases, retain_history_aliases
 
 _MAX_SEARCHES = 12
 _MAX_AGE = 300
-_MAX_ATTEMPTS = 6
+_MAX_ATTEMPTS = 12
 _ADMISSION_SECONDS = 25
 _SCAN_BUDGET_SECONDS = 8.0
 _PAGE_SECONDS = 12

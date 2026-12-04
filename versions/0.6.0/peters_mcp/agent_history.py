@@ -24,9 +24,9 @@ TTL = 1800
 MAX_SEARCH = 512
 MAX_TITLE_SEARCH = 512
 MAX_BODY_SCAN_BYTES = 64 * 1024 * 1024
-MAX_BODY_SCAN_SECONDS = 12.0
-MAX_BODY_SCAN_SECONDS_WITH_TITLE_HITS = 4.0
-MAX_BROWSE_SECONDS = 12.0
+MAX_BODY_SCAN_SECONDS = 25.0
+MAX_BODY_SCAN_SECONDS_WITH_TITLE_HITS = 8.0
+MAX_BROWSE_SECONDS = 30.0
 MAX_BROWSE_MIN_RESULTS = 64
 MAX_FIND_CACHE = 12
 MAX_READ_CACHE = 8
@@ -775,7 +775,7 @@ class AgentHistoryCore:
                 if name == "codex":
                     codex_config = self._codex_config(scope)
                     codex_config["_scan_only"] = True
-                    codex_rows = self.legacy._metadata(codex_config, project_id=scope.project, query=query)
+                    codex_rows = yield from self.legacy._metadata_iter(codex_config, project_id=scope.project, query=query)
                     if codex_config.get("metadata_only_candidates") or codex_config.get("reverse_discovery_truncated"):
                         warnings.add("resource_exhausted")
                     for tid, row in codex_rows.items():

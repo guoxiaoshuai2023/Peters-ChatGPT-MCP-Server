@@ -816,20 +816,34 @@ class HistoryAccess:
         return result
 
     def _metadata(self, config, thread_id=None, project_id='', query=''):
+        return self._drain(self._metadata_iter(config, thread_id=thread_id, project_id=project_id, query=query))
+
+    def _metadata_iter(self, config, thread_id=None, project_id='', query=''):
         if not config['threads'] and not (config['inherit'] and config['snapshots']):
             return {}
         path = config['database']
         anchored_root = config.get('anchored_root')
+        is_unified_scan = bool(config.get('unified') and not thread_id)
+        max_raw_rows = 32768
+        max_raw_bytes = 64 * 1024 * 1024
+        git_index = None
+        selected = None
+        columns = set()
+        raw_rows = None
         try:
             if anchored_root is not None:
                 with anchored_root.directory():
                     pass
             if path.is_symlink() or not stat.S_ISREG(path.stat().st_mode):
                 raise ValueError()
+            # Build Git index before opening SQLite so directory/git work never consumes
+            # the SQLite progress_handler budget or holds a DB snapshot open.
+            if not thread_id and (config['inherit'] and config['snapshots']) and (project_id or config.get('unified')):
+                git_index = self._git_index(config)
             connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.5)
             try:
                 connection.execute('PRAGMA query_only=ON')
-                deadline = time.monotonic() + 1.5
+                deadline = time.monotonic() + 3.0
                 connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 columns = {row[1] for row in connection.execute('PRAGMA table_info(threads)')}
                 selected = ['id', 'rollout_path', 'cwd', 'title', 'updated_at', 'archived']
@@ -851,7 +865,6 @@ class HistoryAccess:
                     roots = [w['root'] for _, item in requested_items for w in item.get('worktrees', [])
                              if not config.get('unified') or w['state'] == 'valid']
                     # Also include configured path_aliases old roots so moved project roots are discovered.
-                    git_index = self._git_index(config)
                     if git_index is not None:
                         seen_r = set(roots)
                         for req_pid, _ in requested_items:
@@ -897,41 +910,103 @@ class HistoryAccess:
                         terms.append('id IN ('+','.join('?' for _ in ids)+')');params.extend(ids)
                     where.append('('+' OR '.join(terms)+')' if terms else '0')
                 sql = 'SELECT '+','.join(selected)+' FROM threads'+(' WHERE '+' AND '.join(where) if where else '')
-                # A bounded, short-lived SQL snapshot, never a transaction held over HTTP pages.
-                def collect(statement, bindings):
-                    rows, size = {}, 0
-                    if config.get('unified') and not thread_id:
-                        cursor = connection.execute(statement+' ORDER BY id', bindings)
+                # A bounded, short-lived SQL snapshot: fetch raw tuples cleanly and close SQLite
+                # before Python eligibility / Git continuity checks run.
+                def fetch_raw(statement, bindings, row_limit, byte_limit):
+                    nonlocal deadline
+                    deadline = time.monotonic() + 3.0
+                    collected, size = [], 0
+                    if is_unified_scan:
+                        cursor = connection.execute(statement+' ORDER BY id LIMIT ?', (*bindings, row_limit + 1))
                     else:
-                        cursor = connection.execute(statement+' ORDER BY id LIMIT ?', (*bindings, MAX_CANDIDATES+1))
+                        cursor = connection.execute(statement+' ORDER BY id LIMIT ?', (*bindings, MAX_CANDIDATES + 1))
                     try:
                         for values in cursor:
-                            row = dict(zip(selected, values))
-                            if config.get('unified') and not thread_id and not self._eligible(config, row):
-                                continue
                             size += sum(len(v.encode('utf-8')) if isinstance(v,str) else 16 for v in values)
-                            if len(rows) >= MAX_CANDIDATES or size > MAX_METADATA_BYTES:
+                            if len(collected) >= row_limit or size > byte_limit:
                                 return None
-                            rows[values[0]] = row
+                            collected.append(values)
                     finally:
                         cursor.close()
-                    return rows
-                rows = collect(sql, params)
-                if rows is None and query and not thread_id:
+                    return collected
+                row_cap = max_raw_rows if is_unified_scan else MAX_CANDIDATES
+                byte_cap = max_raw_bytes if is_unified_scan else MAX_METADATA_BYTES
+                raw_rows = fetch_raw(sql, params, row_cap, byte_cap)
+                if raw_rows is None and query and not thread_id:
                     connection.create_function('CASEFOLD', 1, lambda x: str(x or '').casefold())
                     fields = ['title','cwd','id'] + (['name'] if 'name' in columns else [])
                     predicate = '('+' OR '.join('instr(CASEFOLD('+k+'),?)>0' for k in fields)+')'
                     bindings = list(params)+[query.casefold()]*len(fields)
-                    rows = collect(sql+(' AND ' if where else ' WHERE ')+predicate, bindings)
+                    raw_rows = fetch_raw(sql+(' AND ' if where else ' WHERE ')+predicate, bindings, row_cap, byte_cap)
+                    config['metadata_only_candidates'] = True
+            finally:
+                try:
+                    connection.set_progress_handler(None, 0)
+                except sqlite3.Error:
+                    pass
+                connection.close()
+
+            if raw_rows is None:
+                raise AccessError('Candidate set exceeds the search budget; narrow the project/query.', code='narrow_query_required')
+
+            if is_unified_scan:
+                # Batch-check Git commits for threads whose historical cwd no longer exists on disk
+                # so macOS Background QoS never forks O(threads * repos) git processes.
+                if git_index is not None and 'git_sha' in columns:
+                    cwd_idx = selected.index('cwd')
+                    sha_idx = selected.index('git_sha')
+                    missing_cwd_shas = []
+                    cwd_exists_cache = {}
+                    for values in raw_rows:
+                        sha = values[sha_idx]
+                        if not isinstance(sha, str) or not sha.strip():
+                            continue
+                        cwd_val = values[cwd_idx]
+                        if isinstance(cwd_val, str) and cwd_val.startswith('/'):
+                            exists = cwd_exists_cache.get(cwd_val)
+                            if exists is None:
+                                p = Path(cwd_val)
+                                exists = p.exists() or p.is_symlink()
+                                cwd_exists_cache[cwd_val] = exists
+                            if exists:
+                                continue
+                        missing_cwd_shas.append(sha.strip())
+                    if missing_cwd_shas:
+                        yield from git_index.prefetch_commits_iter(missing_cwd_shas)
+
+                def filter_eligible(tuples_list):
+                    rows_out, size = {}, 0
+                    for idx, values in enumerate(tuples_list):
+                        if idx and idx % 16 == 0:
+                            yield {'phase': 'scanning'}
+                        row = dict(zip(selected, values))
+                        if not self._eligible(config, row):
+                            continue
+                        size += sum(len(v.encode('utf-8')) if isinstance(v, str) else 16 for v in values)
+                        if len(rows_out) >= MAX_CANDIDATES or size > MAX_METADATA_BYTES:
+                            return None
+                        rows_out[values[0]] = row
+                    return rows_out
+
+                rows = yield from filter_eligible(raw_rows)
+                if rows is None and query:
+                    q_cf = query.casefold()
+                    q_fields = [selected.index(k) for k in ('title', 'cwd', 'id', 'name') if k in selected]
+                    narrowed = [
+                        vals for vals in raw_rows
+                        if any(q_cf in str(vals[i] or '').casefold() for i in q_fields)
+                    ]
+                    rows = yield from filter_eligible(narrowed)
                     config['metadata_only_candidates'] = True
                 if rows is None:
                     raise AccessError('Candidate set exceeds the search budget; narrow the project/query.', code='narrow_query_required')
-                if anchored_root is not None:
-                    with anchored_root.directory():
-                        pass
-                return rows
-            finally:
-                connection.close()
+            else:
+                rows = {values[0]: dict(zip(selected, values)) for values in raw_rows}
+
+            if anchored_root is not None:
+                with anchored_root.directory():
+                    pass
+            return rows
         except AccessError:
             raise
         except sqlite3.OperationalError as exc:

@@ -180,10 +180,13 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             attach_slot = _pb_bytes(9, media_item)
             attach_payload = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, user_meta) + _pb_bytes(19, attach_slot)
 
-            # Structured item fallback (field 3) when field 2 is empty
-            struct_item = _pb_bytes(1, b"Structured prompt item")
-            struct_slot = _pb_bytes(3, struct_item)
-            struct_payload = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, user_meta) + _pb_bytes(19, struct_slot)
+            # Structured item fallback (field 3): SlashCommandScopeItem (field 27) + plain text item!
+            slash_info = _pb_bytes(1, b"grill-me") + _pb_varint(3, 1)
+            slash_scope = _pb_bytes(27, _pb_bytes(1, slash_info))
+            struct_item_cmd = _pb_bytes(2, slash_scope)
+            struct_item_txt = _pb_bytes(1, b" review this plan")
+            struct_slot = _pb_bytes(3, struct_item_cmd) + _pb_bytes(3, struct_item_txt)
+            struct_payload = _pb_varint(1, 14) + _pb_varint(4, 5) + _pb_bytes(5, user_meta) + _pb_bytes(19, struct_slot)
 
             pr_meta = _pb_varint(3, 2)  # source=MODEL
             pr_slot = _pb_bytes(1, b"Public reply from DB") + _pb_bytes(3, b"SECRET_THINKING_BLOB") + _pb_bytes(41, b"unknown_41")
@@ -210,8 +213,51 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
             self.assertEqual(proj_res.messages[1].text, "Public reply from DB")
             self.assertEqual(proj_res.messages[2].text, "[Attachment-only user message: 1 attachment(s); image/png]")
             self.assertNotIn("secret.png", proj_res.messages[2].text)
-            self.assertEqual(proj_res.messages[3].text, "Structured prompt item")
+            self.assertEqual(proj_res.messages[3].text, "/grill-me review this plan")
             self.assertNotIn("SECRET_THINKING_BLOB", proj_res.messages[1].text)
+
+    def test_db_fallback_missing_status_col_and_pruned_slot_and_unknown_scope_report_partial(self):
+        with tempfile.TemporaryDirectory(prefix="v060-ag-db-part-", dir="/private/tmp") as td:
+            tdp = Path(td)
+            os.chmod(tdp, 0o700)
+            proj = tdp / "demo-project"
+            proj.mkdir()
+            ag = self._make_ag_root(tdp, user_version=3)
+            cid = "22222222-3333-4444-5555-888888888888"
+
+            conn = sqlite3.connect(ag / "conversation_summaries.db")
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid, "DB Partial Thread", 3, "2026-12-03T15:10:00Z", json.dumps([f"file://{proj}"]), "", 0, "", ""),
+            )
+            conn.commit()
+            conn.close()
+
+            # Table WITHOUT status column: must read field 4 from protobuf and report partial if missing/pruned.
+            db = sqlite3.connect(ag / "conversations" / f"{cid}.db")
+            db.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)")
+            u_meta = _pb_varint(3, 4)
+            # Step 0: valid finalized (field 4 = 3 in protobuf) with unknown scope item 99 + plain text
+            unk_scope = _pb_bytes(99, b"unknown_chip")
+            s0_slot = _pb_bytes(3, _pb_bytes(2, unk_scope)) + _pb_bytes(3, _pb_bytes(1, b"rest"))
+            s0_pay = _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, u_meta) + _pb_bytes(19, s0_slot)
+            # Step 1: finalized compacted step with pruned empty slot 19
+            s1_pay = _pb_varint(1, 14) + _pb_varint(4, 5) + _pb_bytes(5, u_meta)
+            # Step 2: missing status in BOTH column and protobuf -> must be omitted with warning
+            s2_pay = _pb_varint(1, 14) + _pb_bytes(5, u_meta) + _pb_bytes(19, _pb_bytes(2, b"NO_STATUS"))
+            db.execute("INSERT INTO steps VALUES (0, 14, ?, ?)", (u_meta, s0_pay))
+            db.execute("INSERT INTO steps VALUES (1, 14, ?, ?)", (u_meta, s1_pay))
+            db.execute("INSERT INTO steps VALUES (2, 14, ?, ?)", (u_meta, s2_pay))
+            db.commit()
+            db.close()
+
+            adapter = AntigravityAdapter(SourceRoot(ag), version="2.37.0")
+            found = list(adapter.discover_project((str(proj),)))
+            from peters_mcp.agent_history_antigravity_native import capture
+            obs, proj_res = capture(adapter, found[0])
+            self.assertEqual([m.text for m in proj_res.messages], ["rest"])
+            self.assertEqual(obs.state, "partial")
+            self.assertIn("partial_records_skipped", proj_res.warnings)
 
     def test_db_fallback_rejects_unverified_source_and_unfinished_status_honestly(self):
         with tempfile.TemporaryDirectory(prefix="v060-ag-db-unv-", dir="/private/tmp") as td:
@@ -309,6 +355,18 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
                     "created_at": "2026-12-03T15:10:05Z",
                     "content": "Comments on artifact URI: file:///Users/alice/plan.md\nLine 1 comment\n<USER_REQUEST>\nLooks great, ship it.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nsetting=1\n</USER_SETTINGS_CHANGE>",
                 },
+                # 5: Artifact approval with empty <USER_REQUEST> must emit [User approved artifact] and start turn:5
+                {
+                    "step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:06Z",
+                    "content": "Comments on artifact URI: file:///Users/alice/plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>",
+                },
+                # 6: Subsequent assistant reply must belong to turn:5
+                {
+                    "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                    "created_at": "2026-12-03T15:10:07Z",
+                    "content": "Proceeding with approved plan.",
+                },
             ]
             (logs / "transcript_full.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
@@ -321,7 +379,11 @@ class MinimalAntiGravityReaderTests(unittest.TestCase):
                 "[Attachment-only user message: 1 attachment(s); image/png]",
                 "How does <USER_REQUEST> work?",
                 "Looks great, ship it.",
+                "[User approved artifact]",
+                "Proceeding with approved plan.",
             ])
+            self.assertEqual(proj_res.messages[5].turn_id, "turn:5")
+            self.assertEqual(proj_res.messages[6].turn_id, "turn:5")
             for m in proj_res.messages:
                 self.assertNotIn("ADDITIONAL_METADATA", m.text)
                 self.assertNotIn("/Users/alice", m.text)
@@ -603,6 +665,96 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             with self.assertRaises(AccessError):
                 hist.read_codex_thread(thread_id=tid)
 
+    def test_cross_project_shared_git_ambiguity_fails_closed_and_relocated_remove_preserves_turns(self):
+        with tempfile.TemporaryDirectory(prefix="v060-r3-wt-", dir="/private/tmp") as td:
+            tdp = Path(td).resolve()
+            ra, rb = tdp / "repo-a", tdp / "repo-b"
+            ra.mkdir()
+            self._git(ra, "init")
+            self._git(ra, "config", "user.email", "t@example.com")
+            self._git(ra, "config", "user.name", "T")
+            (ra / "a.txt").write_text("a\n", encoding="utf-8")
+            self._git(ra, "add", "a.txt")
+            self._git(ra, "commit", "-m", "shared")
+            self._git(ra, "remote", "add", "origin", "https://github.com/example-org/shared-repo.git")
+            sha_shared = self._git(ra, "rev-parse", "HEAD")
+
+            # Clone ra -> rb so BOTH authorized projects share sha_shared & origin!
+            subprocess.check_call(["git", "clone", "-q", str(ra), str(rb)])
+            self._git(rb, "remote", "set-url", "origin", "https://github.com/example-org/shared-repo.git")
+
+            # Unique commit only on ra
+            (ra / "only-a.txt").write_text("only-a\n", encoding="utf-8")
+            self._git(ra, "add", "only-a.txt")
+            self._git(ra, "commit", "-m", "unique-a")
+            sha_unique = self._git(ra, "rev-parse", "HEAD")
+
+            cfg = tdp / "projects.json"
+            cfg.write_text(json.dumps({"projects": [
+                {"id": "proj-a", "name": "A", "root": str(ra)},
+                {"id": "proj-b", "name": "B", "root": str(rb)},
+            ]}), encoding="utf-8")
+            cat = Catalog.from_config(cfg)
+            gidx = ProjectGitIndex(cat, cat.repositories.discover_all())
+            gone = str(tdp / "deleted-wt")
+            # Shared commit & shared remote MUST fail closed as ambiguous EVEN when project_id="proj-a" is passed!
+            self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_shared], project_id="proj-a"))
+            self.assertIsNone(gidx.match_by_git_continuity(gone, ["https://github.com/example-org/shared-repo.git"], [], project_id="proj-a"))
+            # Unique commit only in proj-a matches proj-a and fails closed for proj-b!
+            self.assertEqual(gidx.match_by_git_continuity(gone, [], [sha_unique], project_id="proj-a")["project_id"], "proj-a")
+            self.assertIsNone(gidx.match_by_git_continuity(gone, [], [sha_unique], project_id="proj-b"))
+
+            # Real worktree add -> move -> new turns in moved wt (sqlite cwd still old) -> remove!
+            wt_old, wt_new = tdp / "wt-old", tdp / "wt-new"
+            self._git(ra, "worktree", "add", "-b", "feat/reloc", str(wt_old))
+            self._git(ra, "worktree", "move", str(wt_old), str(wt_new))
+            self._git(ra, "worktree", "remove", str(wt_new))
+            self.assertFalse(wt_old.exists())
+            self.assertFalse(wt_new.exists())
+
+            codex_home = tdp / "codex_reloc"
+            sdir = codex_home / "sessions" / "2026" / "12" / "04"
+            sdir.mkdir(parents=True)
+            tid = "01a77777-1111-7222-8333-444444444444"
+            roll = sdir / f"rollout-2026-12-04T00-00-00-{tid}.jsonl"
+            roll.write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "timestamp": "2026-12-04T00:00:00Z",
+                                "payload": {"id": tid, "cwd": str(wt_old), "timestamp": "2026-12-04T00:00:00Z",
+                                            "git": {"commit_hash": sha_unique}}}),
+                    json.dumps({"type": "turn_context", "timestamp": "2026-12-04T00:00:01Z",
+                                "payload": {"turn_id": "t1", "cwd": str(wt_old)}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:00:02Z",
+                                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]}}),
+                    json.dumps({"type": "turn_context", "timestamp": "2026-12-04T00:01:01Z",
+                                "payload": {"turn_id": "t2", "cwd": str(wt_new)}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-04T00:01:02Z",
+                                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 2 after move"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            sdb = sqlite3.connect(codex_home / "state_5.sqlite")
+            sdb.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, "
+                "updated_at INTEGER, archived INTEGER, created_at INTEGER, git_sha TEXT, git_branch TEXT, git_origin_url TEXT)"
+            )
+            sdb.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tid, str(roll), str(wt_old), "Relocated then removed", 1796350000, 0, 1796340000, sha_unique, "feat/reloc", ""),
+            )
+            sdb.commit()
+            sdb.close()
+            hcfg = tdp / "hcfg.json"
+            hcfg.write_text(json.dumps({
+                "version": 2, "codex_home": str(codex_home), "state_db": "state_5.sqlite",
+                "inherit_projects": True, "threads": [], "denied_threads": [],
+            }), encoding="utf-8")
+            hist = HistoryAccess(hcfg, cat.projects, catalog=cat)
+            found = hist.find_codex_threads(project_id="proj-a")["threads"]
+            self.assertEqual([t["thread_id"] for t in found], [tid])
+            read = hist.read_codex_thread(thread_id=tid)
+            self.assertEqual([e["text"] for e in read["entries"]], ["Turn 1", "Turn 2 after move"])
+
 
 class ParameterErgonomicsTests(unittest.TestCase):
     def test_source_and_agent_alias_normalization_and_thread_ref_hint(self):
@@ -750,7 +902,7 @@ class StaticExceptionAndFindRevalidationTests(unittest.TestCase):
 
             store = initialize_store(control / "generations")
             pv, dg = preview_activation(doc)
-            activate_preview(store, pv, dg, initial=True)
+            epoch1 = activate_preview(store, pv, dg, initial=True)
             desc = control / "policy.json"
             write_descriptor(desc, store)
 
@@ -773,6 +925,48 @@ class StaticExceptionAndFindRevalidationTests(unittest.TestCase):
                 fh.write(json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:01:00Z", "content": "Unapproved expansion"}) + "\n")
             res_after_pin_change = self._drain(core._find("outer", "", "", "antigravity", "", 20, actor, "local"))
             self.assertEqual([t["title"] for t in res_after_pin_change["threads"]], ["Live Inherited Thread"])
+
+            # 2b. Legacy v0.5.x paired static exception (transcript.jsonl + transcript_full.jsonl)
+            # preserves exact paired identity/revision cut and rejects mutation on EITHER file!
+            cid_paired = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+            with sqlite3.connect(ag_root / "conversation_summaries.db") as c2:
+                c2.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, '', 0, '')",
+                    (cid_paired, "Paired Static Pin", "2026-12-03T16:00:00Z", json.dumps([proj.as_uri()])),
+                )
+                c2.commit()
+            p_dir = ag_root / "brain" / cid_paired / ".system_generated" / "logs"
+            p_dir.mkdir(parents=True, exist_ok=True)
+            compact_log = p_dir / "transcript.jsonl"
+            full_log = p_dir / "transcript_full.jsonl"
+            compact_log.write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Paired user"}) + "\n"
+                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "trunc...", "truncated_fields": ["content"]}) + "\n",
+                encoding="utf-8",
+            )
+            full_log.write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Paired user"}) + "\n"
+                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Full paired assistant reply"}) + "\n",
+                encoding="utf-8",
+            )
+            paired_id, paired_rev = ag_adapter.paired_exception_pin(ag_adapter.describe(cid_paired))
+            doc["sources"]["antigravity"]["exceptions"][cid_paired] = {
+                "project_id": "outer",
+                "source_identity": paired_id,
+                "source_revision": paired_rev,
+                "project_fingerprint": fp,
+            }
+            pv2, dg2 = preview_activation(doc, previous=(pv["document"], epoch1))
+            activate_preview(store, pv2, dg2)
+            res_paired = self._drain(core._find("outer", "Paired Static Pin", "", "antigravity", "", 10, actor, "local"))
+            self.assertEqual([t["title"] for t in res_paired["threads"]], ["Paired Static Pin"])
+            rd_paired = self._drain(core._read(res_paired["threads"][0]["thread_ref"], "all", "", "", 10, 4000, actor, "local"))
+            self.assertEqual([e["text"] for e in rd_paired["entries"]], ["Paired user", "Full paired assistant reply"])
+            # Mutate compact transcript -> paired pin MUST fail closed!
+            with open(compact_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:05Z", "content": "Extra"}) + "\n")
+            res_paired_mut = self._drain(core._find("outer", "Paired Static Pin", "", "antigravity", "", 10, actor, "local"))
+            self.assertEqual(res_paired_mut["threads"], [])
 
             # 3. Monotonic append on cid_live passes find revalidation cleanly!
             prepared = self._drain(core._find("outer", "Hello live", "", "antigravity", "", 10, actor, "local"))

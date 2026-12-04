@@ -168,6 +168,9 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
     git_origins, git_commits = set(), set()
     context_git = {}
     session_cwd = None
+    session_is_own = False
+    own_session_cwd = None
+    own_turn_cwds = set()
     session_git_urls = ()
     session_git_commits = ()
     origins = {}
@@ -194,7 +197,7 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
     def context(record):
         nonlocal own_seen, reason, first_event, last_event, preceding, clocks_valid, active_cwd
         nonlocal own_history_base, history_base_invalid, own_attached_thread, own_subagent, own_subagent_parent_id, target_lines
-        nonlocal session_cwd, session_git_urls, session_git_commits
+        nonlocal session_cwd, session_is_own, own_session_cwd, session_git_urls, session_git_commits
         if not isinstance(record, dict):
             return
         kind = record.get('type')
@@ -237,6 +240,9 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
                     rec_commits.append(commit_hash.strip())
                     git_commits.add(commit_hash.strip())
             session_cwd = cwd if valid_cwd else None
+            session_is_own = bool(is_own)
+            if is_own and valid_cwd and own_session_cwd is None:
+                own_session_cwd = cwd
             session_git_urls = tuple(rec_urls)
             session_git_commits = tuple(rec_commits)
             if valid_cwd:
@@ -265,16 +271,19 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
                 origins[payload['id']] = bounds[0] if bounds else None
                 if bounds is not None and rec_bounds is None:
                     rec_bounds = bounds
-        elif kind == 'turn_context' and valid_cwd and session_cwd and (session_git_urls or session_git_commits):
-            # Bind the session's git evidence to a turn_context cwd ONLY if it is the same
-            # directory or lexically inside that session's working directory.
-            try:
-                turn_norm = Path(os.path.normpath(cwd))
-                sess_norm = Path(os.path.normpath(session_cwd))
-                if turn_norm == sess_norm or sess_norm in turn_norm.parents:
-                    _bind_context_git(cwd, session_git_urls, session_git_commits)
-            except ValueError:
-                pass
+        elif kind == 'turn_context' and valid_cwd:
+            if session_is_own:
+                own_turn_cwds.add(cwd)
+            if session_cwd and (session_git_urls or session_git_commits):
+                # Bind the session's git evidence to a turn_context cwd ONLY if it is the same
+                # directory or lexically inside that session's working directory.
+                try:
+                    turn_norm = Path(os.path.normpath(cwd))
+                    sess_norm = Path(os.path.normpath(session_cwd))
+                    if turn_norm == sess_norm or sess_norm in turn_norm.parents:
+                        _bind_context_git(cwd, session_git_urls, session_git_commits)
+                except ValueError:
+                    pass
         if valid_cwd:
             if len(cwd) > 4096 or (len(contexts) >= 256 and cwd not in contexts):
                 raise AccessError('Recorded context budget exceeded.', code='resource_exhausted')
@@ -393,6 +402,8 @@ def scan(fd, thread_id, *, projection=True, expected=None, tool_refs=False, temp
                           k: {'origins': sorted(v['origins']), 'commits': sorted(v['commits'])}
                           for k, v in context_git.items()
                       },
+                      'own_session_cwd': own_session_cwd,
+                      'own_turn_cwds': sorted(own_turn_cwds),
                       'attached_thread': own_attached_thread,
                       'subagent': own_subagent,
                       'subagent_parent_id': own_subagent_parent_id,

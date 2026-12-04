@@ -200,7 +200,10 @@ class ProjectGitIndex:
         return False
 
     def match_deleted_or_alias_subdir(self, cwd: str | None, *, project_id: str = '') -> dict | None:
-        """Match a deleted/moved subdir or alias path lexically inside an authorized project root."""
+        """Match a deleted/moved subdir or alias path lexically inside an authorized project root.
+
+        Always resolves uniqueness across ALL authorized projects first before comparing with project_id.
+        """
         if not isinstance(cwd, str) or not cwd.startswith('/'):
             return None
         if self.is_explicitly_excluded(cwd):
@@ -208,8 +211,6 @@ class ProjectGitIndex:
         norm = Path(os.path.normpath(cwd))
         matches = []
         for pid, info in self._projects.items():
-            if project_id and pid != project_id:
-                continue
             for is_alias, base in [(False, info['root']), *[(True, a) for a in info['aliases']]]:
                 try:
                     rel = norm.relative_to(base)
@@ -242,13 +243,15 @@ class ProjectGitIndex:
                 matches.append((len(base.parts), pid, info, is_alias))
         if not matches:
             return None
-        # Prefer deepest matching project root.
+        # Prefer deepest matching project root across ALL authorized projects.
         matches.sort(key=lambda x: x[0], reverse=True)
         top_depth = matches[0][0]
         top_pids = {m[1] for m in matches if m[0] == top_depth}
         if len(top_pids) != 1:
             return None
         _, pid, info, is_alias = matches[0]
+        if project_id and pid != project_id:
+            return None
         return {
             'state': 'matched',
             'project_id': pid,
@@ -272,7 +275,12 @@ class ProjectGitIndex:
         *,
         project_id: str = '',
     ) -> dict | None:
-        """Match a migrated/pruned worktree thread via objective Git repo identity."""
+        """Match a migrated/pruned worktree thread via objective Git repo identity.
+
+        Always evaluates uniqueness across ALL registered authorized projects first so
+        cross-project shared commits or shared remotes fail closed as ambiguous rather than
+        being narrowed away by an expected project_id.
+        """
         if self.is_explicitly_excluded(cwd):
             return None
         self._ensure_git_metadata_loaded()
@@ -285,9 +293,7 @@ class ProjectGitIndex:
         cwd_exists = bool(cwd_path is not None and (cwd_path.exists() or cwd_path.is_symlink()))
         live_cdir = self._live_common_dir(cwd) if (cwd_exists and not cwd_path.is_symlink()) else ''
 
-        def _allowed_for_project(pid: str) -> bool:
-            if project_id and pid != project_id:
-                return False
+        def _allowed_for_cwd(pid: str) -> bool:
             if not cwd_exists:
                 return True
             info = self._projects[pid]
@@ -298,7 +304,7 @@ class ProjectGitIndex:
         for sha in clean_shas:
             matched_pids = []
             for pid, info in self._projects.items():
-                if not _allowed_for_project(pid):
+                if not _allowed_for_cwd(pid):
                     continue
                 for repo in info['git_repos']:
                     key = (str(repo), sha)
@@ -307,8 +313,13 @@ class ProjectGitIndex:
                     if self._commit_cache[key]:
                         matched_pids.append(pid)
                         break
+            if len(matched_pids) > 1:
+                # Commit exists in multiple authorized projects -> genuinely ambiguous; fail closed!
+                return None
             if len(matched_pids) == 1:
                 pid = matched_pids[0]
+                if project_id and pid != project_id:
+                    return None
                 info = self._projects[pid]
                 return {
                     'state': 'matched',
@@ -319,14 +330,18 @@ class ProjectGitIndex:
                     'reason': 'git_commit_continuity',
                 }
 
-        # 2. Unique normalized Git remote origin URL match.
+        # 2. Unique normalized Git remote origin URL match across ALL authorized projects.
         for raw_url in git_origin_urls or ():
             norm = normalize_git_url(raw_url)
             if not norm:
                 continue
-            candidates = [pid for pid in self._url_to_projects.get(norm, ()) if _allowed_for_project(pid)]
+            candidates = [pid for pid in self._url_to_projects.get(norm, ()) if _allowed_for_cwd(pid)]
+            if len(candidates) > 1:
+                return None
             if len(candidates) == 1:
                 pid = candidates[0]
+                if project_id and pid != project_id:
+                    return None
                 info = self._projects[pid]
                 return {
                     'state': 'matched',

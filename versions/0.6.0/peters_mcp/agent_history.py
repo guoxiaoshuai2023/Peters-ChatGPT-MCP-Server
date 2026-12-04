@@ -327,7 +327,7 @@ class AgentHistoryCore:
                 return str(mapped), fingerprint
         return context, None
 
-    def _binding(self, scope, source, thread, projection=None, *, used_mappings=None):
+    def _binding(self, scope, source, thread, projection=None, *, used_mappings=None, adapter=None):
         ancestors = set(thread.ancestors)
         contexts = set(thread.contexts)
         complete = thread.context_complete
@@ -384,10 +384,22 @@ class AgentHistoryCore:
             # (never silently expand to newer content). Normal project inheritance (assigned is None)
             # continues to grow freely without pinning.
             exception = source.exceptions.get(thread.native_id)
+            source_ident = projection.identity
+            source_rev = projection.revision
+            if (isinstance(exception, dict)
+                    and isinstance(exception.get("source_identity"), str)
+                    and exception["source_identity"].startswith("paired:")
+                    and adapter is not None
+                    and hasattr(adapter, "paired_exception_pin")):
+                paired = adapter.paired_exception_pin(
+                    thread, full_identity=projection.identity, full_revision=projection.revision
+                )
+                if paired is not None:
+                    source_ident, source_rev = paired
             expected = {
                 "project_id": scope.project,
-                "source_identity": projection.identity,
-                "source_revision": projection.revision,
+                "source_identity": source_ident,
+                "source_revision": source_rev,
                 "project_fingerprint": scope.worktrees[scope.project]["fingerprint"],
             }
             if exception is not None and "migration_metadata_sha256" in exception:
@@ -581,7 +593,7 @@ class AgentHistoryCore:
         else:
             projection = adapter.snapshot(thread)
         used_mappings = set()
-        binding = self._binding(scope, source, thread, projection, used_mappings=used_mappings)
+        binding = self._binding(scope, source, thread, projection, used_mappings=used_mappings, adapter=adapter)
         instance = source.instance_id if unified(self.policy) else ""
         canonical = canonical_identity(source_id, instance, native_id)
         record = yield from self._record_iter(source_id, thread, projection, binding, canonical, source.adapter, instance)

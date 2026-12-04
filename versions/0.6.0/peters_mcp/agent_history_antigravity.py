@@ -266,16 +266,28 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str):
             # Sanitize surrogates if any.
             if any(0xD800 <= ord(c) <= 0xDFFF for c in content):
                 content = content.encode('utf-8', errors='replace').decode('utf-8')
+            raw_content = content
             if role == 'user':
-                content = _unwrap_user_request(content)
+                content = _unwrap_user_request(raw_content)
 
             if not content.strip():
                 if role == 'user':
-                    media = _media_entries(record)
-                    if media:
-                        content = _attachment_placeholder(media)
+                    if raw_content.startswith('Comments on artifact URI: ') and '\n<USER_REQUEST>\n' in raw_content:
+                        pre = raw_content.split('\n<USER_REQUEST>\n', 1)[0]
+                        if 'The user has approved this document.' in pre:
+                            content = '[User approved artifact]'
+                        else:
+                            pre_lines = [ln.strip() for ln in pre.splitlines()[1:] if ln.strip()]
+                            if pre_lines:
+                                content = '[Artifact comment submitted]'
+                            else:
+                                continue
                     else:
-                        continue
+                        media = _media_entries(record)
+                        if media:
+                            content = _attachment_placeholder(media)
+                        else:
+                            continue
                 else:
                     continue
             elif status not in ('DONE', 'CLEARED', None, ''):
@@ -630,6 +642,48 @@ class Adapter:
 
     def snapshot_for_inheritance(self, thread, *, excluded_related=()):
         return _drain(self.snapshot_for_inheritance_iter(thread, excluded_related=excluded_related))
+
+    def paired_exception_pin(self, thread, *, full_identity: str = '', full_revision: str = ''):
+        """Compute legacy v0.5.x paired (compact + full) identity & revision for explicitly pinned v2 exceptions."""
+        if not _native_id(thread.native_id):
+            return None
+        compact_rel = f'brain/{thread.native_id}/.system_generated/logs/transcript.jsonl'
+        full_rel = f'brain/{thread.native_id}/.system_generated/logs/transcript_full.jsonl'
+
+        def _file_pin(relative: str):
+            with self.root.open(relative) as stream:
+                before = os.fstat(stream.fileno())
+                if before.st_size > MAX_TRANSCRIPT_BYTES:
+                    raise _budget('Antigravity transcript exceeds the reader byte limit.')
+                ident = ':'.join(str(part) for part in _identity(before))
+                dig = hashlib.sha256()
+                consumed = 0
+                line_no = 0
+                while consumed < before.st_size:
+                    raw = stream.readline(min(MAX_RECORD_BYTES + 1, before.st_size - consumed))
+                    if not raw:
+                        break
+                    consumed += len(raw)
+                    if line_no >= MAX_RECORDS or len(raw) > MAX_RECORD_BYTES:
+                        raise _budget('Antigravity transcript exceeds the reader record limit.')
+                    line_no += 1
+                    if not raw.endswith(b'\n'):
+                        break
+                    dig.update(raw)
+                return ident, dig.hexdigest()
+
+        try:
+            c_id, c_rev = _file_pin(compact_rel)
+            f_id, f_rev = _file_pin(full_rel)
+        except AccessError:
+            return None
+        if full_identity and f_id != full_identity:
+            return None
+        if full_revision and f_rev != full_revision:
+            return None
+        paired_id = f'paired:{c_id}:{f_id}'
+        paired_rev = hashlib.sha256(f'{c_rev}:{f_rev}'.encode('ascii')).hexdigest()
+        return paired_id, paired_rev
 
     def inspect_native(self, thread):
         """Local operator diagnostic."""

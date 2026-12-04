@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import re
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from .agent_history_source import Message, Projection
 
@@ -24,6 +25,7 @@ from .agent_history_source import Message, Projection
 MAX_STEPS = 100_000
 MAX_STEP_BYTES = 16 * 1024 * 1024
 _MIME_TYPE_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}\Z')
+_SLASH_CMD_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z', re.ASCII)
 
 
 class EvidenceIssue(Exception):
@@ -136,52 +138,157 @@ def _timestamp_from_meta(meta_bytes: bytes) -> tuple[str, int]:
         return '', source
 
 
-def _extract_item_text(item_bytes: bytes) -> str:
-    """Best-effort plain text reconstruction from a structured USER_INPUT item."""
+def _decode_file_uri_path(raw_uri: bytes) -> str:
     try:
-        fields = _parse_fields(item_bytes, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
-    except ValueError:
+        uri = raw_uri.decode('utf-8')
+        if not uri.startswith('file:///') or len(uri) > 4096:
+            return ''
+        parts = urlsplit(uri)
+        if parts.netloc or parts.query or parts.fragment:
+            return ''
+        path = unquote_to_bytes(parts.path).decode('utf-8')
+        if not path.startswith('/') or path.startswith('//') or '\\' in path:
+            return ''
+        return path
+    except (ValueError, UnicodeError):
         return ''
+
+
+def _render_scope_item(scope_bytes: bytes) -> tuple[str, bool]:
+    """Render known ContextScopeItem oneof fields (1: file, 2: dir, 27: slash command, 29: link).
+
+    Returns (rendered_text, complete). When an unknown/unparseable scope item yields no text,
+    returns ('', False) so callers report a localized partial warning instead of claiming verified.
+    """
+    try:
+        sf = _parse_fields(scope_bytes, {1, 2, 27, 29})
+    except ValueError:
+        return '', False
+    # 27: SlashCommandScopeItem -> field 1 (SlashCommandInfo) -> field 1 (name)
+    cmd_raw = _first_bytes(sf, 27)
+    if cmd_raw:
+        try:
+            cmd = _parse_fields(cmd_raw, {1})
+            info_raw = _first_bytes(cmd, 1)
+            if info_raw:
+                info = _parse_fields(info_raw, {1})
+                name = _first_bytes(info, 1).decode('ascii', errors='ignore').strip()
+                if name and _SLASH_CMD_RE.fullmatch(name):
+                    return '/' + name, True
+        except ValueError:
+            pass
+        return '', False
+    # 29: LinkScopeItem -> field 2 (title), field 4 (display_label)
+    link_raw = _first_bytes(sf, 29)
+    if link_raw:
+        try:
+            lf = _parse_fields(link_raw, {2, 4})
+            title = _first_bytes(lf, 2).decode('utf-8', errors='replace').strip()
+            label = _first_bytes(lf, 4).decode('utf-8', errors='replace').strip()
+            if label and title:
+                return f'@[{label}:{title}]', True
+            if title or label:
+                return f'@[{title or label}]', True
+        except ValueError:
+            pass
+        return '', False
+    # 1 (file) / 2 (directory): PathScopeItem -> field 5 (file URI), field 1 (abs path), field 6/2 (rel map)
+    for fno in (1, 2):
+        path_raw = _first_bytes(sf, fno)
+        if path_raw:
+            try:
+                pf = _parse_fields(path_raw, {1, 2, 5, 6})
+                for map_f in (6, 2):
+                    for ent_raw in pf.get(map_f, ()):
+                        if isinstance(ent_raw, (bytes, bytearray)):
+                            ef = _parse_fields(bytes(ent_raw), {2})
+                            rel = _first_bytes(ef, 2).decode('utf-8', errors='replace').strip()
+                            if rel:
+                                return f'@[{rel}]', True
+                uri_raw = _first_bytes(pf, 5)
+                if uri_raw:
+                    decoded = _decode_file_uri_path(uri_raw)
+                    if decoded:
+                        return f'@[{decoded}]', True
+                abs_raw = _first_bytes(pf, 1)
+                if abs_raw:
+                    abs_str = abs_raw.decode('utf-8', errors='replace').strip()
+                    if abs_str:
+                        return f'@[{abs_str}]', True
+            except ValueError:
+                pass
+            return '', False
+    return '', False
+
+
+def _extract_item_text(item_bytes: bytes) -> tuple[str, bool]:
+    """Reconstruct public text from one structured TextOrScopeItem (returns (text, complete))."""
+    try:
+        fields = _parse_fields(item_bytes, {1, 2})
+    except ValueError:
+        return '', False
     # Field 1 is plain text string on standard TextOrScopeItem.
     plain = _first_bytes(fields, 1)
     if plain:
-        return plain.decode('utf-8', errors='replace')
-    # Structured scope item (file/dir/link/slash/skill/artifact): extract any readable UTF-8 text leaf.
-    parts = []
-    for k in sorted(fields):
-        for raw in fields[k]:
-            if not isinstance(raw, (bytes, bytearray)):
-                continue
-            try:
-                sub = _parse_fields(bytes(raw), {1, 2, 3, 4, 5})
-            except ValueError:
-                text = bytes(raw).decode('utf-8', errors='ignore').strip()
-                if text and all(ord(c) >= 0x20 or c in '\n\r\t' for c in text):
-                    parts.append(text)
-                continue
-            for sk in (1, 2, 3):
-                sraw = _first_bytes(sub, sk)
-                if sraw:
-                    stext = sraw.decode('utf-8', errors='ignore').strip()
-                    if stext and all(ord(c) >= 0x20 or c in '\n\r\t' for c in stext):
-                        parts.append(stext)
-                        break
-    return ' '.join(parts)
+        return plain.decode('utf-8', errors='replace'), True
+    scope = _first_bytes(fields, 2)
+    if scope:
+        return _render_scope_item(scope)
+    return '', False
 
 
-def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...]]:
-    """Return (public_text, media_mime_types) from USER_INPUT slot (field 19).
+def _extract_artifact_comments(raw_comments: list) -> str:
+    """Extract public approval/comment summary from USER_INPUT field 7 (ArtifactComment)."""
+    comments = []
+    approved = False
+    for raw in raw_comments:
+        if not isinstance(raw, (bytes, bytearray)):
+            continue
+        try:
+            cf = _parse_fields(bytes(raw), {4, 7})
+        except ValueError:
+            continue
+        c_bytes = _first_bytes(cf, 4)
+        if c_bytes:
+            c_text = c_bytes.decode('utf-8', errors='replace').strip()
+            if c_text:
+                comments.append(c_text)
+        if _first_int(cf, 7, 0) == 1:
+            approved = True
+    if comments:
+        joined = '\n'.join(comments)
+        return f'[User approved artifact]\n{joined}' if approved else joined
+    if approved:
+        return '[User approved artifact]'
+    return '[Artifact comment submitted]' if raw_comments else ''
+
+
+def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...], bool]:
+    """Return (public_text, media_mime_types, complete) from USER_INPUT slot (field 19).
 
     Native protobuf schema (verified against Antigravity Desktop trajectories):
     - field 2: plain UTF-8 user_response body
-    - field 3: repeated structured TextOrScopeItem
-    - field 9: repeated Media (field 1 = mime_type, field 5 = uri; uri is never emitted)
+    - field 3: repeated structured TextOrScopeItem (field 1=text, field 2=ContextScopeItem)
+    - field 7: repeated ArtifactComment (field 4=comment, field 7=status 1=approved)
+    - field 9: repeated Media (field 1=mime_type, field 5=uri; uri is never emitted)
     """
-    fields = _parse_fields(slot_bytes, {2, 3, 9})
+    fields = _parse_fields(slot_bytes, {2, 3, 7, 9})
+    complete = True
     text = _first_bytes(fields, 2).decode('utf-8', errors='replace')
     if not text and fields.get(3):
-        pieces = [_extract_item_text(bytes(raw)) for raw in fields[3] if isinstance(raw, (bytes, bytearray))]
-        text = ''.join(p for p in pieces if p)
+        pieces = []
+        for raw in fields[3]:
+            if not isinstance(raw, (bytes, bytearray)):
+                complete = False
+                continue
+            piece, ok = _extract_item_text(bytes(raw))
+            if piece:
+                pieces.append(piece)
+            if not ok:
+                complete = False
+        text = ''.join(pieces)
+    if not text.strip() and fields.get(7):
+        text = _extract_artifact_comments(fields[7])
     mimes = []
     for raw in fields.get(9, ()):
         if not isinstance(raw, (bytes, bytearray)):
@@ -193,7 +300,7 @@ def _extract_user_input(slot_bytes: bytes) -> tuple[str, tuple[str, ...]]:
                 mimes.append(mime)
         except ValueError:
             continue
-    return text, tuple(mimes)
+    return text, tuple(mimes), complete
 
 
 def _extract_planner_response(slot_bytes: bytes) -> str:
@@ -238,7 +345,7 @@ def extract_db_messages_iter(
         has_meta = 'metadata' in cols
         has_status = 'status' in cols
         sql = (
-            f"SELECT idx, step_type, {'status' if has_status else '3'}, "
+            f"SELECT idx, step_type, {'status' if has_status else 'NULL'}, "
             f"{'metadata' if has_meta else 'NULL'}, step_payload "
             f"FROM steps ORDER BY idx ASC"
         )
@@ -255,30 +362,40 @@ def extract_db_messages_iter(
                 warnings.add('partial_records_skipped')
                 continue
             try:
-                payload = _parse_fields(bytes(raw_payload), {5, 19, 20})
+                payload = _parse_fields(bytes(raw_payload), {4, 5, 19, 20})
                 meta_bytes = bytes(raw_meta) if isinstance(raw_meta, (bytes, bytearray)) else _first_bytes(payload, 5)
                 ts, source = _timestamp_from_meta(meta_bytes)
+                eff_status = status if (has_status and type(status) is int) else _first_int(payload, 4, 0)
                 if step_type == 14:
-                    slot = _first_bytes(payload, 19)
-                    if not slot:
-                        continue
                     # Require explicit USER_EXPLICIT (4); never promote missing/unverified source (0).
                     if source != 4:
-                        if source == 0:
+                        if source == 0 and _first_bytes(payload, 19):
                             warnings.add('unverified_source_omitted')
                         continue
-                    text, mimes = _extract_user_input(slot)
-                    if not text.strip():
-                        if mimes:
-                            text = _attachment_placeholder(mimes)
-                        else:
-                            continue
-                    if has_status and status not in (3, 5):
-                        if status in (1, 2):
+                    if eff_status not in (3, 5):
+                        if eff_status in (1, 2):
                             warnings.add('unfinished_messages_omitted')
                         else:
                             warnings.add('partial_records_skipped')
                         continue
+                    slot = _first_bytes(payload, 19)
+                    if not slot:
+                        # Finalized explicit user step whose entire slot 19 was pruned/cleared
+                        # during compaction: honestly report partial coverage.
+                        warnings.add('partial_records_skipped')
+                        continue
+                    text, mimes, item_complete = _extract_user_input(slot)
+                    if not item_complete:
+                        warnings.add('partial_records_skipped')
+                    if not text.strip():
+                        if mimes:
+                            text = _attachment_placeholder(mimes)
+                        else:
+                            # Finalized explicit user turn whose DB payload was pruned/empty
+                            # (e.g. compacted artifact approval without remaining DB fields):
+                            # honestly flag partial rather than claiming complete verified coverage.
+                            warnings.add('partial_records_skipped')
+                            continue
                     current_turn = f'turn:{idx}'
                     latest_turn = current_turn
                     messages.append(Message('user', text, f'step:{idx}', ts, current_turn))
@@ -295,8 +412,8 @@ def extract_db_messages_iter(
                     text = _extract_planner_response(slot)
                     if not text.strip():
                         continue
-                    if has_status and status not in (3, 5):
-                        if status in (1, 2):
+                    if eff_status not in (3, 5):
+                        if eff_status in (1, 2):
                             warnings.add('unfinished_messages_omitted')
                         else:
                             warnings.add('partial_records_skipped')

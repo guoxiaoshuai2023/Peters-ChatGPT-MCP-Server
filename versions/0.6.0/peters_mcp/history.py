@@ -544,6 +544,22 @@ class HistoryAccess:
         all_contexts = list(dict.fromkeys((*recorded["contexts"], *extra_contexts)))
         if not all_contexts:
             return None, "missing_recorded_working_directory"
+        own_turn_cwds = set(recorded.get("own_turn_cwds") or ())
+        own_sess_cwd = recorded.get("own_session_cwd")
+        relocated_session_match = None
+        if (isinstance(own_sess_cwd, str) and own_sess_cwd.startswith("/")
+                and not Path(own_sess_cwd).exists() and not Path(own_sess_cwd).is_symlink()):
+            sess_res = self._associate(
+                config,
+                own_sess_cwd,
+                row=(row if own_sess_cwd == row.get("cwd") else None),
+                proof=per_ctx_proof,
+                project_id=pid,
+            )
+            if (sess_res.get("state") == "matched"
+                    and sess_res.get("project_id") == pid
+                    and sess_res.get("reason") in {"git_commit_continuity", "git_origin_continuity"}):
+                relocated_session_match = sess_res
         for cwd in all_contexts:
             if git_index is not None and git_index.is_explicitly_excluded(cwd):
                 return None, "recorded_context_excluded"
@@ -555,7 +571,19 @@ class HistoryAccess:
                 project_id=pid,
             )
             if result["state"] != "matched" or result["project_id"] != pid:
-                return None, "recorded_context_missing_foreign_or_cross_project"
+                # Allow a deleted relocated worktree turn_context of THIS session ONLY when:
+                # - the session's original checkout itself was moved/removed and unambiguously
+                #   verified for pid via objective Git continuity across all authorized projects;
+                # - this turn_context cwd no longer exists on disk (not a live foreign dir/symlink);
+                # - this path does not belong lexically to any other authorized project or alias.
+                if (relocated_session_match is not None
+                        and cwd in own_turn_cwds
+                        and isinstance(cwd, str) and cwd.startswith("/")
+                        and not Path(cwd).exists() and not Path(cwd).is_symlink()
+                        and (git_index is None or git_index.match_deleted_or_alias_subdir(cwd) is None)):
+                    result = relocated_session_match
+                else:
+                    return None, "recorded_context_missing_foreign_or_cross_project"
             proofs.append({"cwd": cwd, "worktree_id": result["worktree_id"],
                            "repository_id": result["repository_id"]})
         proof = {"index_cwd": row["cwd"], "contexts": proofs, "project_id": pid}

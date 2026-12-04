@@ -1,11 +1,11 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.5.9`](versions/0.5.9/AGENT_HISTORY.md)**（正式 Tag `v0.5.9`，`main` 代码合并提交 `3edb236e4908ac5a5488d916f6b2e600dd4b163d`，L4 冻结提交 `23e4ef2f8d663e2185a212e648a598013306052a`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.0`](versions/0.6.0/AGENT_HISTORY.md)**（正式 Tag `v0.6.0`，`main` 代码合并提交 `43086ca2f27a369e274b9b0be38d893310a02a61`，独立验收冻结提交 `0a9891744a371637f288167b66fccec9fd819f88`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.5.9/`](versions/0.5.9/)**（`source_content_fingerprint` `86df0545518031fb4859d89dbb340ca2353ce8cf5781235a9639a8c0c0547aca`；正式生产候选包 `candidate_fingerprint` `3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01`；生成检查用回滚包 `rollback_fingerprint` `cb29da61e5217daad9445ec2035188450ac37ace2d1205e5c3988616581943ad`；推荐安全回滚版本 `v0.5.8` `candidate_fingerprint` `e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8`）。
-> - `v0.5.9` 在 macOS arm64 / Python 3.12 上已完成独立 L4 复验、合并后 CI 验证与单机真实 ChatGPT Web L5 验收。在 `v0.5.8` 最外层目录一次授权、四来源历史与统一 `v2` 白名单基础上，系统性增强历史读取健壮性：统一支持 Antigravity 结构化 `USER_INPUT`（含正常 `/compact` 压缩后的 `status=5` 项、受验 `type=2` 技能与 `<SKILL>` 模板绑定、`PathScopeItem` 规范目标对应及文档审批批注）、DeepSeek Harness v4 空字符串 `session/title` 与同项目子 Agent 父归属继承、本机只读诊断入口，并完整保持既有归属证明、公开内容真实性与 fail-closed 安全边界。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
-> - **根目录 `peters_mcp/`（标记为 `0.6.0`）为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.0/`](versions/0.6.0/)**（`source_content_fingerprint` `81221df24aa91d2c236e17e1c95c6f6e6b8a94f99a21de8cb3cb789c280eca05`；正式生产候选包 `candidate_fingerprint` `69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f`；生成检查用回滚包 `rollback_fingerprint` `7799980d4def77f8b1fcbcda0adc3be022e3aa90b369fc244225479e539b5a6b`；推荐安全回滚版本 `v0.5.9` `candidate_fingerprint` `3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01`）。
+> - `v0.6.0` 在 macOS arm64 / Python 3.12 上已完成极简持续可用性核心重构（Route C）、独立多轮复验（三层全量正文对账、五场景组合变化压力与整条阻断代码审查、macOS 后台 QoS 专项复验）、合并后 CI 验证与正式生产 ChatGPT Web 复验：解除 AntiGravity 原生执行生命周期强校验对公开正文读取的整条阻断、保留异常记录局部降级；引入基于客观 Git 身份与已删除子目录的 Codex 工作树迁移连续性；扩展大项目跨进程聚合与 IPC 传输上限至 512 行 / 2 MiB 并彻底消除 macOS `ProcessType=Background` 下的 SQLite 读锁与 socketpair 超时；同时严格保持项目/Agent 授权边界、`exclude` 规则及凭据/私有推理隔离。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - **根目录 `peters_mcp/` 为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
 
 ---
 

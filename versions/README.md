@@ -1,8 +1,19 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.5.9`](0.5.9/AGENT_HISTORY.md)**（正式 Tag `v0.5.9` 指向已验收 `main` 代码合并提交 `3edb236e4908ac5a5488d916f6b2e600dd4b163d`，L4 PASS 冻结提交 `23e4ef2f8d663e2185a212e648a598013306052a`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.6.0`](0.6.0/AGENT_HISTORY.md)**（正式 Tag `v0.6.0` 指向已验收 `main` 代码合并提交 `43086ca2f27a369e274b9b0be38d893310a02a61`，独立验收冻结提交 `0a9891744a371637f288167b66fccec9fd819f88`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.5.9`](0.5.9/AGENT_HISTORY.md)**（从冻结的 `0.5.8` 派生，已完成独立 L4 复验、合并 `main`、通过合并后 CI 及单机真实 ChatGPT Web L5 验收，源码保持冻结不变）：
+**当前正式版本快照：[`0.6.0`](0.6.0/AGENT_HISTORY.md)**（极简架构与持续可用性核心重构，已完成独立多轮复验、三层全量正文对账、五场景组合变化压力测试、macOS 后台 QoS 专项复验、合并 `main`、通过合并后 CI 及正式生产 ChatGPT Web 复验，源码保持冻结不变）：
+- **AntiGravity 极简公开投影与局部降级**：解除原生执行生命周期强校验对公开正文读取的整条阻断，容忍客户端升级、`/compact`、附件、内部系统消息与局部异常记录，不泄露私有推理与凭据，并消除长会话游标失效。
+- **Codex 客观 Git 连续性与后台 QoS 鲁棒性**：支持合法 `git worktree move` / 清理后基于客观 Git 提交与远端身份的历史归属延续（严格尊重 `exclude` 与项目边界）；将 SQLite 元数据读取与 Python 资格/Git 批量校验彻底解耦，升级事件驱动 `select` 监督通信与 512 行 / 2 MiB 跨进程聚合载荷上限，消除 macOS `launchd ProcessType=Background` 下的 SQLite 与 IPC 超时。
+- **正式验收与发布状态**：已完成完整 bare-metal 单元测试（975 项全通过，含 `v0.6.0` 专项回归及独立运维层 29 项）、6 版本可复构校验（`0.5.5`–`0.6.0`）、独立多轮复验与后台 QoS 专项 PASS（`0a9891744a371637f288167b66fccec9fd819f88`）、合并 `main`（`43086ca2f27a369e274b9b0be38d893310a02a61`）、合并后 CI 绿灯与正式生产 ChatGPT Web 复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.0`，推荐安全回滚版本 `v0.5.9`）；后续超过 256 条单源聚合浏览的容量边界已登记于 [`MAINTAINING.md`](../MAINTAINING.md)。[构建清单](0.6.0/BUILD_SPEC.json)
+
+| `v0.6.0` 正式固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `81221df24aa91d2c236e17e1c95c6f6e6b8a94f99a21de8cb3cb789c280eca05` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `7799980d4def77f8b1fcbcda0adc3be022e3aa90b369fc244225479e539b5a6b` |
+
+**冻结推荐回滚快照：[`0.5.9`](0.5.9/AGENT_HISTORY.md)**（从冻结的 `0.5.8` 派生，已完成独立 L4 复验、合并 `main`、通过合并后 CI 及单机真实 ChatGPT Web L5 验收，现作为 `v0.6.0` 推荐安全回滚基线，源码保持冻结不变）：
 
 - **Antigravity 结构化 `USER_INPUT` 与上下文压缩健壮性（`agent_history_antigravity_native.py` / `agent_history_antigravity.py`）**：系统性补齐 `CortexStepUserInput.items` 结构化公开输入校验与正文一致性匹配（有界非递归 `_items_match_body` 配合资源上限），支持正常上下文压缩后出现的 `status=5` 项、受验 `type=2` 技能项（要求规范本地技能根路径来源证明与 `<SKILL>` 模板绑定）、`PathScopeItem` 与公开正文规范目标路径一一对应以及 `CortexStepUserInput.7` 文档审批批注，避免正常 `/compact` 或合法结构化交互导致整条会话失读；同时保留默认 `include_attachment_placeholders=False` 及既有静态路径例外与敏感/私有路径拦截红线，对来源不可证实的原生系统消息步骤（如未知生产者步骤）继续保持严格 fail-closed，不以降低归属证明换取读取成功率。
 - **DeepSeek Harness v4 历史发现与子 Agent 归属增强（`agent_history_deepseek.py`）**：兼容新创建或标题为空字符串（`""`）的 `session/title` 记录，不因空标题中断索引解析；完善同项目子 Agent 会话的父归属继承校验与只读覆盖表达，保持跨项目隔离与撤权即时生效。

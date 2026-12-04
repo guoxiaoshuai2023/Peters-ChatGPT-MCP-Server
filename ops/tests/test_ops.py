@@ -65,7 +65,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp_root = tempfile.TemporaryDirectory(prefix="peters-ops-test-runtime-")
         cls.runtime_parent = Path(cls._tmp_root.name).resolve()
-        src = REPO_ROOT / "versions" / "0.5.9"
+        src = REPO_ROOT / "versions" / "0.6.0"
         spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
         out = cls.runtime_parent / "built"
         cmd = [
@@ -354,7 +354,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def test_01_releases_json_matches_frozen_build_specs(self) -> None:
         errors = validate_releases_against_repo(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(self.releases_doc["current_stable"], "0.5.9")
+        self.assertEqual(self.releases_doc["current_stable"], "0.6.0")
 
     def test_02_inspect_v2_and_v1_unified_schema_and_overlap_guard(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ops-v2v1-") as td:

@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.5.9",
+  "current_stable": "0.6.0",
   "releases": {
+    "0.6.0": {
+      "version": "0.6.0",
+      "status": "approved_production",
+      "tag": "v0.6.0",
+      "git_main_commit": "43086ca2f27a369e274b9b0be38d893310a02a61",
+      "l4_frozen_commit": "0a9891744a371637f288167b66fccec9fd819f88",
+      "version_dir": "versions/0.6.0",
+      "snapshot_id": "productized-four-source-history-0.6.0-candidate",
+      "source_content_fingerprint": "81221df24aa91d2c236e17e1c95c6f6e6b8a94f99a21de8cb3cb789c280eca05",
+      "candidate_fingerprint": "69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f",
+      "rollback_fingerprint": "7799980d4def77f8b1fcbcda0adc3be022e3aa90b369fc244225479e539b5a6b",
+      "payload_file_count": 66,
+      "recommended_rollback_version": "0.5.9",
+      "summary": "Minimalist continuous-availability history core (Route C): decoupled AntiGravity public projection from brittle native execution-lifecycle invariants with local per-record degradation, objective Git & deleted-subdir continuity for moved/pruned Codex worktrees, 512-row / 2 MiB large-project aggregate IPC, and macOS Background-QoS SQLite/IPC resilience while preserving project/agent authorization, exclude rules, and private-content boundaries."
+    },
     "0.5.9": {
       "version": "0.5.9",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.5.9",
       "git_main_commit": "3edb236e4908ac5a5488d916f6b2e600dd4b163d",
       "l4_frozen_commit": "23e4ef2f8d663e2185a212e648a598013306052a",

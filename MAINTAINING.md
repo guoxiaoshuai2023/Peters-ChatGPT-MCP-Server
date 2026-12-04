@@ -10,22 +10,22 @@
 
 ## 1. 当前正式稳定维护基线
 
-以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.5.9`**：
+以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.0`**：
 
 | 项 | 权威核定值 |
 | --- | --- |
-| 正式版本 / Tag / Release | **`v0.5.9`**（Tag `v0.5.9` 指向已验收 `main` 代码合并提交 `3edb236e4908ac5a5488d916f6b2e600dd4b163d`，其版本树与 L4 PASS 冻结提交 `23e4ef2f8d663e2185a212e648a598013306052a` 逐字节一致） |
-| 正式源码目录 | `versions/0.5.9/`（冻结只读） |
-| `source_content_fingerprint`（源码内容指纹） | `86df0545518031fb4859d89dbb340ca2353ce8cf5781235a9639a8c0c0547aca` |
-| `candidate_fingerprint`（69 文件，正式生产运行包） | `3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01` |
-| `rollback_fingerprint`（69 文件，生成检查包） | `cb29da61e5217daad9445ec2035188450ac37ace2d1205e5c3988616581943ad` |
-| 推荐安全回滚版本 | `0.5.8`（`candidate_fingerprint = e0372d94bc3d0fabdabecfa1809bd064c8bbd5fb159a7c34984b262b483386a8`） |
-| 依赖锁定文件 | `versions/0.5.9/requirements.lock`（Python 3.12 / macOS arm64） |
-| 历史实验线（勿用于生产） | 根目录 `peters_mcp/`（`0.6.0`）仅为早期独立实验线，保留供查阅 |
+| 正式版本 / Tag / Release | **`v0.6.0`**（Tag `v0.6.0` 指向已验收 `main` 代码合并提交 `43086ca2f27a369e274b9b0be38d893310a02a61`，其版本树与独立验收冻结提交 `0a9891744a371637f288167b66fccec9fd819f88` 逐字节一致） |
+| 正式源码目录 | `versions/0.6.0/`（冻结只读） |
+| `source_content_fingerprint`（源码内容指纹） | `81221df24aa91d2c236e17e1c95c6f6e6b8a94f99a21de8cb3cb789c280eca05` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `7799980d4def77f8b1fcbcda0adc3be022e3aa90b369fc244225479e539b5a6b` |
+| 推荐安全回滚版本 | `0.5.9`（`candidate_fingerprint = 3d73116a99a4a080c1bfd23121b903179ed88617344e53babcd8566a8c498f01`） |
+| 依赖锁定文件 | `versions/0.6.0/requirements.lock`（Python 3.12 / macOS arm64） |
+| 历史实验线（勿用于生产） | 根目录 `peters_mcp/` 仅为早期独立实验线，保留供查阅 |
 
 > **冻结与分离原则**：
-> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.5.9/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
-> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.5.9` 稳定指针更新提交与 `v0.5.9` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
+> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.0/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
+> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.6.0` 稳定指针更新提交与 `v0.6.0` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
 > 3. **正式版本 ≠ 全机全项目已验收**：每台主机的实际部署指纹、生效权限及真实 ChatGPT 验收状态由本机运行态快照与独立验收账本分别追踪。
 
 ---
@@ -165,10 +165,13 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
    PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
 
    # 2) 当前稳定运行包全量合成回归测试
-   cd versions/0.5.9 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
+   cd versions/0.6.0 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
    ```
 2. **日常故障定位顺序**：先看 `dashboard.html`（区分未授权 / 无样本 / 需重验 / 健康或同步异常 / 绿灯退化）-> 再用 `ops/mcp_ops.py inspect --profile ... --no-write` 检查活进程 PID、HTTP `401`、plist 漂移与 `lint` -> 必要时查看本机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`。隔离复现一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b`，绝不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。
 3. **公开仓库隐私红线**：严禁向 Git 提交任何本机个人绝对路径、真实业务项目 ID/标题/会话正文、真实域名/隧道 ID、凭据/Token/私钥、`__pycache__` 或主机私有验收回执；所有公开测试一律仅使用合成数据。
+4. **已登记的非阻断容量维护事项（`v0.6.0` 后续迭代跟踪，不影响当前真实业务规模）**：
+   - **P2-1 单源聚合浏览硬上限（`versions/0.6.0/peters_mcp/agent_history.py` 第 986 行附近）**：在默认不指定 `source_id` 的跨源聚合空查询（`query=""`）下，单来源一次跨进程交付受 256 行 / 512 KiB 聚合浏览上限约束；当单项目单来源历史增长超过 256 条时，最旧线程会在默认跨源聚合浏览中被截断并如实返回 `coverage_complete=false` 与 `resource_exhausted`（此时显式指定 `source_id` 或定向标题/正文关键词查询仍可完整检索历史最旧线程）。
+   - **P2-2 零命中统计提示截断（`versions/0.6.0/peters_mcp/agent_history.py` 第 995 行附近）**：当单项目历史超过 256 条且定向查询零命中时，`total_project_threads` / `browse_hint` 统计提示上限停留在 256（提示统计偏差，不影响实际线程发现）。
 
 ---
 
@@ -177,4 +180,4 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
 - 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
-- 正式发布 Tag：`v0.5.9`（当前稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（推荐安全回滚基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（历史稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）
+- 正式发布 Tag：`v0.6.0`（当前稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（推荐安全回滚基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

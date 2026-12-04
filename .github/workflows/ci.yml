@@ -1,4 +1,4 @@
-name: Verification CI (v0.5.5-v0.5.9 frozen & v0.5.9 stable)
+name: Verification CI (v0.5.5-v0.5.9 frozen & v0.6.0 candidate)
 
 on:
   pull_request:
@@ -18,7 +18,7 @@ jobs:
   v055-ci:
     name: v055-ci
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,6 +32,29 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r versions/0.5.9/requirements.lock
+
+      - name: Run synthetic unit and security regression suite (versions/0.6.0)
+        working-directory: versions/0.6.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGETS=()
+          for f in tests/test_*.py; do
+            base="$(basename "$f" .py)"
+            case "$base" in
+              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery)
+                continue
+                ;;
+            esac
+            TARGETS+=("$base")
+          done
+          TARGETS+=(
+            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_capture_iter_emits_multiple_cooperative_scanning_checkpoints"
+            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
+            "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
+          )
+          echo "Running ${#TARGETS[@]} deterministic unittest targets (v0.6.0)..."
+          PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
 
       - name: Run synthetic unit and security regression suite (versions/0.5.9)
         working-directory: versions/0.5.9
@@ -73,7 +96,7 @@ jobs:
           import tempfile
           from pathlib import Path
 
-          for version_dir in ("versions/0.5.5", "versions/0.5.6", "versions/0.5.7", "versions/0.5.8", "versions/0.5.9"):
+          for version_dir in ("versions/0.5.5", "versions/0.5.6", "versions/0.5.7", "versions/0.5.8", "versions/0.5.9", "versions/0.6.0"):
               src = Path(version_dir).resolve()
               spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
               with tempfile.TemporaryDirectory(prefix=f"ci-build-{src.name}-") as tmp:

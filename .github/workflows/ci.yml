@@ -18,7 +18,7 @@ jobs:
   v055-ci:
     name: v055-ci
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

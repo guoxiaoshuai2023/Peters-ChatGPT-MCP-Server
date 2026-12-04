@@ -29,7 +29,7 @@ from .catalog import AccessError
 
 OPERATIONS = frozenset(("find_codex_threads", "read_codex_thread", "read_codex_thread_item"))
 REQUEST_BYTES = 64 * 1024
-RESPONSE_BYTES = 256 * 1024
+RESPONSE_BYTES = 2 * 1024 * 1024
 STAGES = frozenset(("_configuration", "_metadata", "_derive", "_snapshot"))
 PHASES = frozenset(("new", "operation", "validation", "scanning", "finalizing", "authorization_check", "candidate_scan", "delivery", "done", "unknown"))
 CURSOR_TTL = 1800

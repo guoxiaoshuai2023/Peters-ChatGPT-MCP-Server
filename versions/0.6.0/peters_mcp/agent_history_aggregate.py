@@ -9,7 +9,7 @@ import threading
 import time
 
 from .agent_history import (
-    ERROR_CODES, VERSION, _normalize_query, _restart, _search_rank_key, coverage_status, unified,
+    ERROR_CODES, MAX_SEARCH, VERSION, _normalize_query, _restart, _search_rank_key, coverage_status, unified,
 )
 from .agent_history_policy import AGENT, IDENTIFIER
 from .catalog import AccessError, integer
@@ -25,8 +25,8 @@ _PAGE_SECONDS = 12
 _MAX_SINGLE_ROW_SECONDS = 40
 # A 40 s indivisible row can span ten ordinary 4 s worker demands.
 _MAX_SINGLE_ROW_POLLS = 12
-_MAX_SOURCE_ROWS = 64
-_MAX_PROJECT_CANONICALS = 256
+_MAX_SOURCE_ROWS = MAX_SEARCH
+_MAX_PROJECT_CANONICALS = 1024
 _CONTINUATION = frozenset({"processing", "busy", "waiting_source_stable"})
 _RESTART = frozenset({"unauthorized", "agent_policy_invalid", "private_protection_unavailable"})
 _FAILURES = ERROR_CODES | {"restart_required", "snapshot_expired", "busy", "source_changed"}

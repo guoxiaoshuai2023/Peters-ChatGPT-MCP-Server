@@ -853,6 +853,60 @@ class CodexGitWorktreeContinuityTests(unittest.TestCase):
             self.assertEqual([e["text"] for e in hist_fork.read_codex_thread(thread_id=p_id)["entries"]], ["Parent Q", "Parent A"])
             self.assertEqual([e["text"] for e in hist_fork.read_codex_thread(thread_id=c_id)["entries"]], ["Parent Q", "Parent A", "Child Q", "Child A"])
 
+            # Same-project fork whose removed parent lacks Git proof: child MUST fail closed with
+            # association_unverified (NOT silently disappear under coverage_complete=True)!
+            p_nogit_lines = [
+                json.dumps({"type": "session_meta", "timestamp": "2026-12-04T00:02:00Z",
+                            "payload": {"id": p_id, "cwd": str(wt_parent), "timestamp": "2026-12-04T00:02:00Z"}}),
+                *p_lines[1:],
+            ]
+            p_roll.write_text("\n".join(p_nogit_lines) + "\n", encoding="utf-8")
+            sdb = sqlite3.connect(codex_home / "state_5.sqlite")
+            sdb.execute("UPDATE threads SET git_sha = '', git_origin_url = '' WHERE id = ?", (p_id,))
+            sdb.commit()
+            sdb.close()
+            from peters_mcp.agent_history import AgentHistoryCore
+            from peters_mcp.agent_history_admin import activate_preview, preview_activation, write_descriptor
+            from peters_mcp.agent_history_generation import initialize_store
+            from peters_mcp.agent_history_policy import AgentPolicy
+            from peters_mcp.fs_identity import persistent_identity
+            ctrl_f = tdp / "ctrl_fork"
+            ctrl_f.mkdir(mode=0o700)
+            os.chmod(codex_home, 0o700)
+            doc_f = {
+                "version": 2,
+                "projects": [{"id": "proj-a", "name": "A", "root": str(ra), "directory_identity": persistent_identity(ra)}],
+                "sources": {
+                    "codex": {
+                        "adapter": "codex", "root": str(codex_home), "format": "state_5",
+                        "enabled": True, "instance_id": "cx-inst", "root_identity": persistent_identity(codex_home),
+                    }
+                },
+                "legacy_history": {"codex_home": str(codex_home), "state_db": "state_5.sqlite", "tool_evidence": []},
+            }
+            st_f = initialize_store(ctrl_f / "gen")
+            pvf, dgf = preview_activation(doc_f)
+            activate_preview(st_f, pvf, dgf, initial=True)
+            descf = ctrl_f / "policy.json"
+            write_descriptor(descf, st_f)
+            polf = AgentPolicy(descf, mode="v2")
+            polf.scratch = ctrl_f / "scratch"
+            polf.scratch.mkdir(mode=0o700)
+            catf = Catalog.from_policy(polf)
+            legf = HistoryAccess(None, catalog=catf, unified_policy=polf)
+            self.addCleanup(legf.close)
+            coref = AgentHistoryCore(polf, catf, legf, b"f" * 32)
+            gen_f = coref._find("proj-a", "", "", "codex", "", 10, "b" * 64, "local")
+            try:
+                while True:
+                    next(gen_f)
+            except StopIteration as done_f:
+                res_f = done_f.value
+            self.assertEqual(res_f["threads"], [])
+            self.assertFalse(res_f["coverage_complete"], res_f["coverage"])
+            self.assertIn("association_unverified", res_f["coverage"][0]["warnings"])
+            self.assertEqual(res_f["coverage"][0].get("unverified_project_candidates"), 1)
+
 
 class ParameterErgonomicsTests(unittest.TestCase):
     def test_source_and_agent_alias_normalization_and_thread_ref_hint(self):
@@ -1068,6 +1122,26 @@ class StaticExceptionAndFindRevalidationTests(unittest.TestCase):
                 fh.write(json.dumps({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:05Z", "content": "Extra"}) + "\n")
             res_paired_mut = self._drain(core._find("outer", "Paired Static Pin", "", "antigravity", "", 10, actor, "local"))
             self.assertEqual(res_paired_mut["threads"], [])
+
+            # 2c. Single compact-only static cut MUST omit records marked truncated_fields=["content"]
+            # and record truncated_content_omitted (matching v0.5.9 single-log static semantics).
+            cid_trunc = "99999999-aaaa-bbbb-cccc-eeeeeeeeeeee"
+            with sqlite3.connect(ag_root / "conversation_summaries.db") as c3:
+                c3.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, '', 0, '')",
+                    (cid_trunc, "Truncated Single Static", "2026-12-03T16:00:00Z", json.dumps([proj.as_uri()])),
+                )
+                c3.commit()
+            t_dir = ag_root / "brain" / cid_trunc / ".system_generated" / "logs"
+            t_dir.mkdir(parents=True, exist_ok=True)
+            (t_dir / "transcript.jsonl").write_text(
+                json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-03T16:00:01Z", "content": "Short question"}) + "\n"
+                + json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-03T16:00:02Z", "content": "Truncated preview...", "truncated_fields": ["content"]}) + "\n",
+                encoding="utf-8",
+            )
+            trunc_snap = ag_adapter.snapshot(ag_adapter.describe(cid_trunc), legacy_static_cut=True)
+            self.assertEqual([m.text for m in trunc_snap.messages], ["Short question"])
+            self.assertIn("truncated_content_omitted", trunc_snap.warnings)
 
             # 3. Monotonic append on cid_live passes find revalidation cleanly!
             prepared = self._drain(core._find("outer", "Hello live", "", "antigravity", "", 10, actor, "local"))

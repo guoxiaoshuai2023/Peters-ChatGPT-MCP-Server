@@ -254,8 +254,13 @@ def _read_jsonl_transcript_iter(root: SourceRoot, relative: str, *, legacy_stati
             else:
                 continue
 
-            if legacy_static_cut and status != 'DONE':
-                continue
+            if legacy_static_cut:
+                if status != 'DONE':
+                    continue
+                truncated_fields = record.get('truncated_fields')
+                if isinstance(truncated_fields, list) and 'content' in truncated_fields:
+                    warnings.add('truncated_content_omitted')
+                    continue
 
             # Accept DONE, CLEARED (compacted), or unset status; skip RUNNING/PENDING only if empty.
             content = record.get('content')

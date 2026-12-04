@@ -403,9 +403,20 @@ class HistoryAccess:
             anc_row = anc_rows.get(anc_id)
             if anc_row is None:
                 return None, None, None, None, "association_unverified"
-            anc_assoc = self._associate(config, anc_row.get("cwd"), row=anc_row, project_id=pid)
+            anc_cwd = anc_row.get("cwd")
+            anc_assoc = self._associate(config, anc_cwd, row=anc_row, project_id=pid)
             if anc_assoc["state"] != "matched" or anc_assoc["project_id"] != pid:
-                return None, None, None, None, "recorded_context_missing_foreign_or_cross_project"
+                if (anc_assoc["state"] == "outside"
+                        or (anc_assoc["state"] == "matched" and anc_assoc["project_id"] != pid)):
+                    return None, None, None, None, "recorded_context_missing_foreign_or_cross_project"
+                if isinstance(anc_cwd, str) and anc_cwd.startswith("/"):
+                    anc_p = Path(anc_cwd)
+                    if anc_p.exists() or anc_p.is_symlink():
+                        return None, None, None, None, "recorded_context_missing_foreign_or_cross_project"
+                    git_index = self._git_index(config)
+                    if git_index is not None and git_index.match_deleted_or_alias_subdir(anc_cwd) is not None:
+                        return None, None, None, None, "recorded_context_missing_foreign_or_cross_project"
+                return None, None, None, None, "ancestor_association_unverified"
             cutoff_key = (
                 (cutoff["end_ordinal_exclusive"], cutoff["end_byte_offset"])
                 if isinstance(cutoff, dict) else None
@@ -507,6 +518,8 @@ class HistoryAccess:
                 res_anc, ext_ctx, anc_origins, anc_ctx_git, anc_err = self._resolve_missing_ancestors(
                     config, tid, recorded, pid
                 )
+                if anc_err == "ancestor_association_unverified":
+                    return None, "association_unverified"
                 if anc_err in {
                     "copied_ancestor_explicitly_denied",
                     "recorded_context_missing_foreign_or_cross_project",

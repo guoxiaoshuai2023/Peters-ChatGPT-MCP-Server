@@ -1,0 +1,342 @@
+"""Objective Git & path continuity for moved worktrees and deleted subdirectories (v0.6.0).
+
+Strictly respects:
+- Authorized project scope (revoked projects are never indexed or matched).
+- Explicit project `exclude` rules (excluded subtrees are NEVER rescued by continuity).
+- Live unrelated repositories (a live directory belonging to another git repo is never matched).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import subprocess
+from urllib.parse import urlsplit
+
+from .catalog import path_excluded
+
+
+_HEX_SHA = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
+_SCP_GIT = re.compile(r'^(?:[^@\s]+@)?([^:/\s]+):(.+)$')
+
+
+def normalize_git_url(raw: str | None) -> str:
+    """Normalize HTTPS / SSH / SCP git remote URLs to a canonical host/path string."""
+    if not isinstance(raw, str):
+        return ''
+    text = raw.strip()
+    if not text:
+        return ''
+    if '://' in text:
+        parts = urlsplit(text)
+        host = (parts.hostname or '').casefold()
+        path = (parts.path or '').strip('/')
+    else:
+        match = _SCP_GIT.fullmatch(text)
+        if not match:
+            return ''
+        host = match.group(1).casefold()
+        path = match.group(2).strip('/')
+    if not host or not path:
+        return ''
+    if path.endswith('.git'):
+        path = path[:-4]
+    path = path.strip('/')
+    if not path:
+        return ''
+    return f'{host}/{path}'
+
+
+def _git_remote_urls(repo_root: Path) -> frozenset[str]:
+    try:
+        out = subprocess.check_output(
+            ['git', '-C', str(repo_root), 'remote', '-v'],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    urls = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            norm = normalize_git_url(parts[1])
+            if norm:
+                urls.add(norm)
+    return frozenset(urls)
+
+
+def _git_common_dir(path: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ['git', '-C', str(path), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return str(Path(out).resolve()) if out else ''
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
+def _git_has_commit(repo_root: Path, sha: str) -> bool:
+    if not _HEX_SHA.fullmatch(sha):
+        return False
+    try:
+        res = subprocess.run(
+            ['git', '-C', str(repo_root), 'cat-file', '-e', f'{sha}^{{commit}}'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class ProjectGitIndex:
+    """Request-local index of authorized project roots, exclusions, aliases, and Git identities."""
+
+    def __init__(self, catalog, snapshots, path_aliases=()):
+        self.catalog = catalog
+        self.snapshots = snapshots or {}
+        self._projects: dict[str, dict] = {}
+        self._commit_cache: dict[tuple[str, str], bool] = {}
+        self._common_dir_cache: dict[str, str] = {}
+        self._url_to_projects: dict[str, set[str]] = {}
+
+        aliases_by_project: dict[str, list[Path]] = {}
+        for alias in path_aliases or ():
+            pid = alias.get('project_id')
+            old_root = alias.get('old_root')
+            if isinstance(pid, str) and isinstance(old_root, str) and old_root.startswith('/'):
+                aliases_by_project.setdefault(pid, []).append(Path(os.path.normpath(old_root)))
+
+        self._remotes_loaded = False
+        for pid, project in (catalog.projects or {}).items():
+            snap = self.snapshots.get(pid) or {}
+            root = Path(project.root).resolve()
+            excludes = tuple(getattr(project, 'exclude', ()) or ())
+            git_repos: list[Path] = []
+            seen_repo: set[str] = set()
+
+            def _add_repo(candidate: Path):
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    return
+                key = str(resolved)
+                if key in seen_repo or not resolved.is_dir():
+                    return
+                if not (resolved / '.git').exists():
+                    return
+                seen_repo.add(key)
+                git_repos.append(resolved)
+
+            for wt in snap.get('worktrees', ()):
+                if wt.get('state') == 'valid' and wt.get('root'):
+                    _add_repo(Path(wt['root']))
+            _add_repo(root)
+            try:
+                for child in root.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        if not path_excluded((child.name,), excludes):
+                            _add_repo(child)
+                        elif any(p.startswith('!') for p in excludes):
+                            for pat in excludes:
+                                if pat.startswith('!'):
+                                    rel_parts = tuple(p for p in pat[1:].split('/') if p)
+                                    if rel_parts and rel_parts[0].casefold() == child.name.casefold():
+                                        target = root.joinpath(*rel_parts)
+                                        if target.is_dir() and not path_excluded(rel_parts, excludes):
+                                            _add_repo(target)
+            except OSError:
+                pass
+
+            self._projects[pid] = {
+                'root': root,
+                'excludes': excludes,
+                'aliases': tuple(aliases_by_project.get(pid, ())),
+                'git_repos': tuple(git_repos),
+                'remotes': frozenset(),
+                'common_dirs': frozenset(),
+                'repository_id': snap.get('repository_id'),
+            }
+
+    def _ensure_git_metadata_loaded(self):
+        if self._remotes_loaded:
+            return
+        self._remotes_loaded = True
+        for pid, info in self._projects.items():
+            remotes: set[str] = set()
+            common_dirs: set[str] = set()
+            for repo in info['git_repos']:
+                for url in _git_remote_urls(repo):
+                    remotes.add(url)
+                    self._url_to_projects.setdefault(url, set()).add(pid)
+                cdir = _git_common_dir(repo)
+                if cdir:
+                    common_dirs.add(cdir)
+            info['remotes'] = frozenset(remotes)
+            info['common_dirs'] = frozenset(common_dirs)
+
+    def is_explicitly_excluded(self, cwd: str | None) -> bool:
+        if not isinstance(cwd, str) or not cwd.startswith('/'):
+            return False
+        norm = Path(os.path.normpath(cwd))
+        for info in self._projects.values():
+            excludes = info['excludes']
+            if not excludes:
+                continue
+            for base in (info['root'], *info['aliases']):
+                try:
+                    rel = norm.relative_to(base)
+                except ValueError:
+                    continue
+                if rel.parts and path_excluded(rel.parts, excludes):
+                    return True
+        return False
+
+    def match_deleted_or_alias_subdir(self, cwd: str | None, *, project_id: str = '') -> dict | None:
+        """Match a deleted/moved subdir or alias path lexically inside an authorized project root."""
+        if not isinstance(cwd, str) or not cwd.startswith('/'):
+            return None
+        if self.is_explicitly_excluded(cwd):
+            return None
+        norm = Path(os.path.normpath(cwd))
+        matches = []
+        for pid, info in self._projects.items():
+            if project_id and pid != project_id:
+                continue
+            for is_alias, base in [(False, info['root']), *[(True, a) for a in info['aliases']]]:
+                try:
+                    rel = norm.relative_to(base)
+                except ValueError:
+                    continue
+                if rel.parts and path_excluded(rel.parts, info['excludes']):
+                    continue
+                if not is_alias:
+                    # Only apply deleted-subdir continuity when the path does NOT currently exist
+                    # on disk (never override live symlink escapes or live foreign nested repos!).
+                    if norm.exists() or norm.is_symlink():
+                        continue
+                    # Walk existing ancestors to ensure no symlink escapes outside the authorized root.
+                    probe = norm
+                    escaped = False
+                    while probe != base and probe != probe.parent:
+                        if probe.exists() or probe.is_symlink():
+                            try:
+                                if probe.is_symlink():
+                                    escaped = True
+                                    break
+                                resolved = probe.resolve()
+                                resolved.relative_to(base)
+                            except (OSError, ValueError):
+                                escaped = True
+                            break
+                        probe = probe.parent
+                    if escaped:
+                        continue
+                matches.append((len(base.parts), pid, info, is_alias))
+        if not matches:
+            return None
+        # Prefer deepest matching project root.
+        matches.sort(key=lambda x: x[0], reverse=True)
+        top_depth = matches[0][0]
+        top_pids = {m[1] for m in matches if m[0] == top_depth}
+        if len(top_pids) != 1:
+            return None
+        _, pid, info, is_alias = matches[0]
+        return {
+            'state': 'matched',
+            'project_id': pid,
+            'worktree_id': 'main',
+            'root': str(info['root']),
+            'repository_id': info['repository_id'],
+            'reason': 'path_alias_continuity' if is_alias else 'project_subdir_continuity',
+        }
+
+    def _live_common_dir(self, cwd: str) -> str:
+        if cwd not in self._common_dir_cache:
+            p = Path(cwd)
+            self._common_dir_cache[cwd] = _git_common_dir(p) if p.is_dir() else ''
+        return self._common_dir_cache[cwd]
+
+    def match_by_git_continuity(
+        self,
+        cwd: str | None,
+        git_origin_urls=(),
+        git_shas=(),
+        *,
+        project_id: str = '',
+    ) -> dict | None:
+        """Match a migrated/pruned worktree thread via objective Git repo identity."""
+        if self.is_explicitly_excluded(cwd):
+            return None
+        self._ensure_git_metadata_loaded()
+
+        # Guard: if cwd currently exists on disk and belongs to a live git repo that does NOT
+        # share a common git dir with a candidate project, do not steal a live unrelated checkout.
+        cwd_exists = bool(isinstance(cwd, str) and cwd.startswith('/') and Path(cwd).exists())
+        live_cdir = self._live_common_dir(cwd) if cwd_exists else ''
+
+        def _allowed_for_project(pid: str) -> bool:
+            if project_id and pid != project_id:
+                return False
+            if not cwd_exists:
+                return True
+            info = self._projects[pid]
+            if live_cdir and live_cdir in info['common_dirs']:
+                return True
+            # Live non-matching directory: only allow if cwd is not a different git repo AND not inside another project.
+            if live_cdir and live_cdir not in info['common_dirs']:
+                return False
+            return True
+
+        # 1. Cryptographic commit containment (`git cat-file -e <sha>^{commit}`).
+        clean_shas = [s.strip() for s in (git_shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())]
+        for sha in clean_shas:
+            matched_pids = []
+            for pid, info in self._projects.items():
+                if not _allowed_for_project(pid):
+                    continue
+                for repo in info['git_repos']:
+                    key = (str(repo), sha)
+                    if key not in self._commit_cache:
+                        self._commit_cache[key] = _git_has_commit(repo, sha)
+                    if self._commit_cache[key]:
+                        matched_pids.append(pid)
+                        break
+            if len(matched_pids) == 1:
+                pid = matched_pids[0]
+                info = self._projects[pid]
+                return {
+                    'state': 'matched',
+                    'project_id': pid,
+                    'worktree_id': 'migrated-worktree',
+                    'root': str(info['root']),
+                    'repository_id': info['repository_id'],
+                    'reason': 'git_commit_continuity',
+                }
+
+        # 2. Unique normalized Git remote origin URL match.
+        for raw_url in git_origin_urls or ():
+            norm = normalize_git_url(raw_url)
+            if not norm:
+                continue
+            candidates = [pid for pid in self._url_to_projects.get(norm, ()) if _allowed_for_project(pid)]
+            if len(candidates) == 1:
+                pid = candidates[0]
+                info = self._projects[pid]
+                return {
+                    'state': 'matched',
+                    'project_id': pid,
+                    'worktree_id': 'migrated-worktree',
+                    'root': str(info['root']),
+                    'repository_id': info['repository_id'],
+                    'reason': 'git_origin_continuity',
+                }
+
+        return None

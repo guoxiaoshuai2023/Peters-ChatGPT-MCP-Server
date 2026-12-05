@@ -1,10 +1,10 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.1`](versions/0.6.1/AGENT_HISTORY.md)**（正式 Tag `v0.6.1`，`main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.2`](versions/0.6.2/AGENT_HISTORY.md)**（正式 Tag `v0.6.2`，`main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.1/`](versions/0.6.1/)**（`source_content_fingerprint` `3870b9d299cbe38a7f45718f1dba20af919093d0f91aad8407f0fa81e26c88d1`；正式生产候选包 `candidate_fingerprint` `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e`；生成检查用回滚包 `rollback_fingerprint` `283cd883b51d9e61756b6ae80f60998d7e3e80ebca21d4bb5eb220e0dca7db14`；推荐安全回滚版本 `v0.6.0` `candidate_fingerprint` `69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f`）。
-> - `v0.6.1` 从冻结的 `v0.6.0` 最小派生，定向闭合公开历史正文中 `file:///` 与 `file://localhost/` 本机私有路径 URI 的脱敏遗漏（统一脱敏为 `[REDACTED LOCAL PATH]`），同时完整保留全部正常公网 `https://` 链接、原生可见消息/通知与 `v0.6.0` 极简持续可用性核心（Route C，含 AntiGravity 局部降级、Codex 客观 Git 连续性、512 行 / 2 MiB 跨进程聚合与 macOS Background-QoS 鲁棒性），不删消息、不阻断会话。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.2/`](versions/0.6.2/)**（`source_content_fingerprint` `b7fd26d671569dfeab27863ce299af4591dbebdb918a0bcd292cec7197f930a5`；正式生产候选包 `candidate_fingerprint` `982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9`；生成检查用回滚包 `rollback_fingerprint` `724c85a6d259b9b5778be7d84d1877a23c51785e6a2c843b056b4f3ebbe2386a`；推荐安全回滚版本 `v0.6.1` `candidate_fingerprint` `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e`）。
+> - `v0.6.2` 从冻结的 `v0.6.1` 派生，实现显式单源与跨源聚合空查询的惰性逐页续扫（彻底消除中大型压缩 Codex 项目在 macOS 后台 QoS 下的 `resource_exhausted` 提前截断及旧 256 行跨源聚合浏览截断，保留单项目 2,048 条 / 8 MiB 上游元数据边界）、中文/Unicode 紧贴本机路径与 `file://` URI 精准脱敏（完整保真 IDN/中文路径 `https://` 链接与反引号相对路径），以及可重试协作式 Git 连续性预热与缓存；并沉淀仓库根目录 [`AGENTS.md`](AGENTS.md) 长期产品原则与 Mini 集中维护分工。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
 > - **根目录 `peters_mcp/` 为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
 
 ---

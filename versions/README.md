@@ -1,8 +1,20 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.6.1`](0.6.1/AGENT_HISTORY.md)**（正式 Tag `v0.6.1` 指向已验收 `main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.6.2`](0.6.2/AGENT_HISTORY.md)**（正式 Tag `v0.6.2` 指向已验收 `main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.6.1`](0.6.1/AGENT_HISTORY.md)**（从冻结的 `0.6.0` 最小派生，定向闭合公开历史正文中的 `file:///` 与 `file://localhost/` 本机私有路径 URI 脱敏遗漏，源码保持冻结不变）：
+**当前正式版本快照：[`0.6.2`](0.6.2/AGENT_HISTORY.md)**（从冻结的 `0.6.1` 派生，闭合中大型压缩 Codex 项目浏览截断、中文紧贴路径脱敏边界及后台 QoS Git 连续性预热问题，并沉淀仓库长期原则 [`AGENTS.md`](../AGENTS.md)，源码保持冻结不变）：
+- **显式单源与跨源聚合惰性逐页续扫（`agent_history.py`、`agent_history_aggregate.py`）**：将空查询（`query=""`）由首屏全量解压投影改造为按页惰性核验（`_BrowseSession`）与跨源 k-路惰性补批（64 行 / 512 KiB 有界分块），支持跨源关联会话 canonical 解析、单调覆盖告警累计与中途撤权即时阻断，彻底消除 250+ 压缩 Codex 线程在 macOS 后台 QoS 下的 `resource_exhausted` 截断及原 256 行跨源聚合浏览截断（保留单项目 2,048 条 / 8 MiB 上游元数据安全上限）。
+- **中文/Unicode 紧贴本机路径脱敏与正常链接保真（`agent_history.py`）**：收紧 `ABS_PATH` 前瞻至 ASCII 边界并排除尾部中文标点，同时通过 `_SAFE_LOCAL_PATH_SCAN` 原子保留 `http://`/`https://` 网页链接（含 IDN 域名与中文目录段）及反引号中文相对路径。
+- **可重试协作式 Git 连续性预热与缓存（`git_continuity.py`、`history.py`）**：按仓库让出 `ensure_git_metadata_loaded_iter`、同 `common_dir` 远端探测去重、批量提交校验与跨单线程读取共享 `scope` 绑定 `ProjectGitIndex` 缓存，消除旧工作树单线程读取在后台 QoS 下的步骤超时。
+- **正式验收与发布状态**：已完成完整 bare-metal 单元测试（994 项全通过，含 `v0.6.2` 14 项专项回归及独立运维层 29 项）、8 版本可复构校验（`0.5.5`–`0.6.2`）、Mini Codex R1–R3 独立工程与产品原则验收 PASS（`eff3221adaa29fcabf2610a58b77940a407d7122`）、合并 `main`（`92f78c90f703170f8ad34e746b4823e6f965282b`）、合并后 CI 绿灯与正式生产 ChatGPT Web 复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.2`，推荐安全回滚版本 `v0.6.1`）。[构建清单](0.6.2/BUILD_SPEC.json)
+
+| `v0.6.2` 正式固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `b7fd26d671569dfeab27863ce299af4591dbebdb918a0bcd292cec7197f930a5` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `724c85a6d259b9b5778be7d84d1877a23c51785e6a2c843b056b4f3ebbe2386a` |
+
+**冻结推荐回滚快照：[`0.6.1`](0.6.1/AGENT_HISTORY.md)**（从冻结的 `0.6.0` 最小派生，定向闭合公开历史正文中的 `file:///` 与 `file://localhost/` 本机私有路径 URI 脱敏遗漏，现作为 `v0.6.2` 推荐安全回滚基线，源码保持冻结不变）：
 - **本机私有路径 URI 脱敏补齐（`agent_history.py`）**：将 `ABS_PATH` 规则扩展至支持 `file:///` 与 `file://localhost/` 前缀的本机私有路径（含多斜杠与大小写协议头），在统一公开文本脱敏中稳定替换为 `[REDACTED LOCAL PATH]`；不误伤正常 `http://`/`https://` 公网链接、相对路径或小写路由，不删除任何正常界面可见消息/通知，也不重新引入脆弱的原生执行生命周期阻断。
 - **正式验收与发布状态**：已完成完整 bare-metal 单元测试（980 项全通过，含 `v0.6.1` 5 项脱敏回归及独立运维层 29 项）、7 版本可复构校验（`0.5.5`–`0.6.1`）、独立验收 PASS（`2ca76c5ee844338924e13ed9083775692d467c32`）、合并 `main`（`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、合并后 CI 绿灯与正式生产 ChatGPT Web 定向复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.1`，推荐安全回滚版本 `v0.6.0`）。[构建清单](0.6.1/BUILD_SPEC.json)
 

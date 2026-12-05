@@ -251,8 +251,28 @@ class TestV062CjkLocalPathRedaction(unittest.TestCase):
                 "Config at [REDACTED LOCAL PATH] done",
             ),
             (
-                "Nested /Users/alice/My Workspace/Sub Folder/nested dir/file.md end",
+                "Nested /Users/alice/My Workspace/Sub Folder/Nested Dir/file.md end",
                 "Nested [REDACTED LOCAL PATH] end",
+            ),
+            (
+                'Quoted nested "/Users/alice/My Workspace/Sub Folder/nested dir/file.md" end',
+                'Quoted nested "[REDACTED LOCAL PATH]" end',
+            ),
+            (
+                '目录是 "/Users/alice/Research and Development"。',
+                '目录是 "[REDACTED LOCAL PATH]"。',
+            ),
+            (
+                "查看 `/Users/alice/Research and Development/spec.md` 说明",
+                "查看 `[REDACTED LOCAL PATH]` 说明",
+            ),
+            (
+                "目录「/Users/alice/Project Notes」。",
+                "目录「[REDACTED LOCAL PATH]」。",
+            ),
+            (
+                "参考（/Users/alice/Project Notes）即可",
+                "参考（[REDACTED LOCAL PATH]）即可",
             ),
             (
                 "Link [doc](file:///Users/alice/Example MCP Workspace/private/notes.md) ready",
@@ -343,10 +363,47 @@ class TestV062CjkLocalPathRedaction(unittest.TestCase):
                 "See /Users/alice/app v0.6.2 now",
                 "See [REDACTED LOCAL PATH] v0.6.2 now",
             ),
+            (
+                "Status /Users/alice/app 4.5/5 today.",
+                "Status [REDACTED LOCAL PATH] 4.5/5 today.",
+            ),
+            (
+                "Review /Users/alice/app alongside docs/guide.md for details.",
+                "Review [REDACTED LOCAL PATH] alongside docs/guide.md for details.",
+            ),
+            (
+                "核对 /Users/alice/app 以及 docs/guide.md 中的说明。",
+                "核对 [REDACTED LOCAL PATH] 以及 docs/guide.md 中的说明。",
+            ),
+            (
+                "Compare /Users/alice/app mirroring docs/guide.md now.",
+                "Compare [REDACTED LOCAL PATH] mirroring docs/guide.md now.",
+            ),
+            (
+                "参考（/Users/alice/app，见说明）即可",
+                "参考（[REDACTED LOCAL PATH]，见说明）即可",
+            ),
+            (
+                "参考（/Users/alice/app 与其他说明）即可",
+                "参考（[REDACTED LOCAL PATH] 与其他说明）即可",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.assertEqual(_safe_text(raw), expected)
+
+    def test_spaced_local_path_redaction_stays_linear_on_single_long_line(self):
+        import time
+
+        # Single line with 2,000 unclosed quotes + local paths (would be quadratic with naive line scans).
+        chunk = '"/Users/alice/item ' + ("word " * 10)
+        line = chunk * 2000
+        t0 = time.monotonic()
+        safe = _safe_text(line)
+        elapsed = time.monotonic() - t0
+        self.assertNotIn("/Users/alice/", safe)
+        self.assertEqual(safe.count("[REDACTED LOCAL PATH]"), 2000)
+        self.assertLess(elapsed, 2.0, f"Expected linear-time redaction, took {elapsed:.3f}s")
 
 
 class TestV062DurableLargeProjectBrowse(unittest.TestCase):

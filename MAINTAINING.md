@@ -11,22 +11,22 @@
 
 ## 1. 当前正式稳定维护基线
 
-以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.1`**：
+以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.2`**：
 
 | 项 | 权威核定值 |
 | --- | --- |
-| 正式版本 / Tag / Release | **`v0.6.1`**（Tag `v0.6.1` 指向已验收 `main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，其版本树与独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32` 逐字节一致） |
-| 正式源码目录 | `versions/0.6.1/`（冻结只读） |
-| `source_content_fingerprint`（源码内容指纹） | `3870b9d299cbe38a7f45718f1dba20af919093d0f91aad8407f0fa81e26c88d1` |
-| `candidate_fingerprint`（66 文件，正式生产运行包） | `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e` |
-| `rollback_fingerprint`（66 文件，生成检查包） | `283cd883b51d9e61756b6ae80f60998d7e3e80ebca21d4bb5eb220e0dca7db14` |
-| 推荐安全回滚版本 | `0.6.0`（`candidate_fingerprint = 69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f`） |
-| 依赖锁定文件 | `versions/0.6.1/requirements.lock`（Python 3.12 / macOS arm64） |
+| 正式版本 / Tag / Release | **`v0.6.2`**（Tag `v0.6.2` 指向已验收 `main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，其版本树与独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122` 逐字节一致） |
+| 正式源码目录 | `versions/0.6.2/`（冻结只读） |
+| `source_content_fingerprint`（源码内容指纹） | `b7fd26d671569dfeab27863ce299af4591dbebdb918a0bcd292cec7197f930a5` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `724c85a6d259b9b5778be7d84d1877a23c51785e6a2c843b056b4f3ebbe2386a` |
+| 推荐安全回滚版本 | `0.6.1`（`candidate_fingerprint = 83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e`） |
+| 依赖锁定文件 | `versions/0.6.2/requirements.lock`（Python 3.12 / macOS arm64） |
 | 历史实验线（勿用于生产） | 根目录 `peters_mcp/` 仅为早期独立实验线，保留供查阅 |
 
 > **冻结与分离原则**：
-> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.1/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
-> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.6.1` 稳定指针更新提交与 `v0.6.1` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
+> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.2/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
+> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.6.2` 稳定指针更新提交与 `v0.6.2` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
 > 3. **正式版本 ≠ 全机全项目已验收**：每台主机的实际部署指纹、生效权限及真实 ChatGPT 验收状态由本机运行态快照与独立验收账本分别追踪。
 
 ---
@@ -166,13 +166,13 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
    PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
 
    # 2) 当前稳定运行包全量合成回归测试
-   cd versions/0.6.1 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
+   cd versions/0.6.2 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
    ```
 2. **日常故障定位顺序**：先看 `dashboard.html`（区分未授权 / 无样本 / 需重验 / 健康或同步异常 / 绿灯退化）-> 再用 `ops/mcp_ops.py inspect --profile ... --no-write` 检查活进程 PID、HTTP `401`、plist 漂移与 `lint` -> 必要时查看本机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`。隔离复现一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b`，绝不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。
 3. **公开仓库隐私红线**：严禁向 Git 提交任何本机个人绝对路径、真实业务项目 ID/标题/会话正文、真实域名/隧道 ID、凭据/Token/私钥、`__pycache__` 或主机私有验收回执；所有公开测试一律仅使用合成数据。
-4. **已登记的非阻断容量维护事项（`v0.6.0` 后续迭代跟踪，不影响当前真实业务规模）**：
-   - **P2-1 单源聚合浏览硬上限（`versions/0.6.0/peters_mcp/agent_history.py` 第 986 行附近）**：在默认不指定 `source_id` 的跨源聚合空查询（`query=""`）下，单来源一次跨进程交付受 256 行 / 512 KiB 聚合浏览上限约束；当单项目单来源历史增长超过 256 条时，最旧线程会在默认跨源聚合浏览中被截断并如实返回 `coverage_complete=false` 与 `resource_exhausted`（此时显式指定 `source_id` 或定向标题/正文关键词查询仍可完整检索历史最旧线程）。
-   - **P2-2 零命中统计提示截断（`versions/0.6.0/peters_mcp/agent_history.py` 第 995 行附近）**：当单项目历史超过 256 条且定向查询零命中时，`total_project_threads` / `browse_hint` 统计提示上限停留在 256（提示统计偏差，不影响实际线程发现）。
+4. **已登记的非阻断容量边界（`v0.6.2` 现状说明，不影响当前真实业务规模）**：
+   - **上游单项目元数据上限（`versions/0.6.2/peters_mcp/history.py`）**：`v0.6.2` 已通过惰性逐页续扫闭合原 `v0.6.0` 登记的 P2-1（256 行 / 512 KiB 跨源聚合空查询截断）及大项目 `resource_exhausted` 截断问题；上游单项目 Codex SQLite 元数据快照仍保留 `MAX_CANDIDATES = 2048` / `MAX_METADATA_BYTES = 8 MiB` 安全边界，超过 2,048 条时诚实返回 `narrow_query_required`（显式关键词检索不受影响）。
+   - **P2-2 零命中统计提示截断（`versions/0.6.2/peters_mcp/agent_history.py`）**：当单项目历史超过 256 条且定向非空查询零命中时，`total_project_threads` / `browse_hint` 统计提示上限停留在 256（提示统计偏差，不影响实际线程发现）。
 
 ---
 
@@ -181,4 +181,4 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
 - 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
-- 正式发布 Tag：`v0.6.1`（当前稳定基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（推荐安全回滚基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）
+- 正式发布 Tag：`v0.6.2`（当前稳定基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（推荐安全回滚基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.6.0",
+  "current_stable": "0.6.1",
   "releases": {
+    "0.6.1": {
+      "version": "0.6.1",
+      "status": "approved_production",
+      "tag": "v0.6.1",
+      "git_main_commit": "60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c",
+      "l4_frozen_commit": "2ca76c5ee844338924e13ed9083775692d467c32",
+      "version_dir": "versions/0.6.1",
+      "snapshot_id": "productized-four-source-history-0.6.1-candidate",
+      "source_content_fingerprint": "3870b9d299cbe38a7f45718f1dba20af919093d0f91aad8407f0fa81e26c88d1",
+      "candidate_fingerprint": "83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e",
+      "rollback_fingerprint": "283cd883b51d9e61756b6ae80f60998d7e3e80ebca21d4bb5eb220e0dca7db14",
+      "payload_file_count": 66,
+      "recommended_rollback_version": "0.6.0",
+      "summary": "Targeted local private path redaction fix for public history prose: redacts file:/// and file://localhost/ local home/system URI prefixes alongside bare local paths without altering normal web URLs, deleting UI-visible messages, or reintroducing brittle execution-lifecycle blockers."
+    },
     "0.6.0": {
       "version": "0.6.0",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.6.0",
       "git_main_commit": "43086ca2f27a369e274b9b0be38d893310a02a61",
       "l4_frozen_commit": "0a9891744a371637f288167b66fccec9fd819f88",

@@ -1,8 +1,18 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.6.0`](0.6.0/AGENT_HISTORY.md)**（正式 Tag `v0.6.0` 指向已验收 `main` 代码合并提交 `43086ca2f27a369e274b9b0be38d893310a02a61`，独立验收冻结提交 `0a9891744a371637f288167b66fccec9fd819f88`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.6.1`](0.6.1/AGENT_HISTORY.md)**（正式 Tag `v0.6.1` 指向已验收 `main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.6.0`](0.6.0/AGENT_HISTORY.md)**（极简架构与持续可用性核心重构，已完成独立多轮复验、三层全量正文对账、五场景组合变化压力测试、macOS 后台 QoS 专项复验、合并 `main`、通过合并后 CI 及正式生产 ChatGPT Web 复验，源码保持冻结不变）：
+**当前正式版本快照：[`0.6.1`](0.6.1/AGENT_HISTORY.md)**（从冻结的 `0.6.0` 最小派生，定向闭合公开历史正文中的 `file:///` 与 `file://localhost/` 本机私有路径 URI 脱敏遗漏，源码保持冻结不变）：
+- **本机私有路径 URI 脱敏补齐（`agent_history.py`）**：将 `ABS_PATH` 规则扩展至支持 `file:///` 与 `file://localhost/` 前缀的本机私有路径（含多斜杠与大小写协议头），在统一公开文本脱敏中稳定替换为 `[REDACTED LOCAL PATH]`；不误伤正常 `http://`/`https://` 公网链接、相对路径或小写路由，不删除任何正常界面可见消息/通知，也不重新引入脆弱的原生执行生命周期阻断。
+- **正式验收与发布状态**：已完成完整 bare-metal 单元测试（980 项全通过，含 `v0.6.1` 5 项脱敏回归及独立运维层 29 项）、7 版本可复构校验（`0.5.5`–`0.6.1`）、独立验收 PASS（`2ca76c5ee844338924e13ed9083775692d467c32`）、合并 `main`（`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、合并后 CI 绿灯与正式生产 ChatGPT Web 定向复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.1`，推荐安全回滚版本 `v0.6.0`）。[构建清单](0.6.1/BUILD_SPEC.json)
+
+| `v0.6.1` 正式固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `3870b9d299cbe38a7f45718f1dba20af919093d0f91aad8407f0fa81e26c88d1` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `283cd883b51d9e61756b6ae80f60998d7e3e80ebca21d4bb5eb220e0dca7db14` |
+
+**冻结推荐回滚快照：[`0.6.0`](0.6.0/AGENT_HISTORY.md)**（极简架构与持续可用性核心重构，已完成独立多轮复验、三层全量正文对账、五场景组合变化压力测试、macOS 后台 QoS 专项复验、合并 `main`、通过合并后 CI 及正式生产 ChatGPT Web 复验，现作为 `v0.6.1` 推荐安全回滚基线，源码保持冻结不变）：
 - **AntiGravity 极简公开投影与局部降级**：解除原生执行生命周期强校验对公开正文读取的整条阻断，容忍客户端升级、`/compact`、附件、内部系统消息与局部异常记录，不泄露私有推理与凭据，并消除长会话游标失效。
 - **Codex 客观 Git 连续性与后台 QoS 鲁棒性**：支持合法 `git worktree move` / 清理后基于客观 Git 提交与远端身份的历史归属延续（严格尊重 `exclude` 与项目边界）；将 SQLite 元数据读取与 Python 资格/Git 批量校验彻底解耦，升级事件驱动 `select` 监督通信与 512 行 / 2 MiB 跨进程聚合载荷上限，消除 macOS `launchd ProcessType=Background` 下的 SQLite 与 IPC 超时。
 - **正式验收与发布状态**：已完成完整 bare-metal 单元测试（975 项全通过，含 `v0.6.0` 专项回归及独立运维层 29 项）、6 版本可复构校验（`0.5.5`–`0.6.0`）、独立多轮复验与后台 QoS 专项 PASS（`0a9891744a371637f288167b66fccec9fd819f88`）、合并 `main`（`43086ca2f27a369e274b9b0be38d893310a02a61`）、合并后 CI 绿灯与正式生产 ChatGPT Web 复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.0`，推荐安全回滚版本 `v0.5.9`）；后续超过 256 条单源聚合浏览的容量边界已登记于 [`MAINTAINING.md`](../MAINTAINING.md)。[构建清单](0.6.0/BUILD_SPEC.json)

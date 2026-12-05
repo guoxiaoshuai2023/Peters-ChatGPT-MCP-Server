@@ -232,6 +232,122 @@ class TestV062CjkLocalPathRedaction(unittest.TestCase):
         self.assertIn("https://github.com/example/repo/issues/22", rec.entries[1].text)
         self.assertIn("docs/guide.md", rec.entries[1].text)
 
+    def test_space_containing_local_paths_are_redacted_completely(self):
+        cases = [
+            (
+                "请读取 /Users/alice/Example MCP Workspace/private/run-01/origin/handoff.md，按其中的最小补丁处理。",
+                "请读取 [REDACTED LOCAL PATH]，按其中的最小补丁处理。",
+            ),
+            (
+                "私有正式回执 /Users/alice/Example MCP Workspace/private/run-01/origin/report.md。",
+                "私有正式回执 [REDACTED LOCAL PATH]。",
+            ),
+            (
+                "见/Users/alice/Library/Mobile Documents/com~apple~CloudDocs/Ops-State/state.json，完成",
+                "见[REDACTED LOCAL PATH]，完成",
+            ),
+            (
+                "Config at /Users/alice/Library/Application Support/Code/User/settings.json done",
+                "Config at [REDACTED LOCAL PATH] done",
+            ),
+            (
+                "Nested /Users/alice/My Workspace/Sub Folder/nested dir/file.md end",
+                "Nested [REDACTED LOCAL PATH] end",
+            ),
+            (
+                "Link [doc](file:///Users/alice/Example MCP Workspace/private/notes.md) ready",
+                "Link [doc]([REDACTED LOCAL PATH]) ready",
+            ),
+            (
+                "File /Users/alice/Documents/Final Report 2026.pdf is attached",
+                "File [REDACTED LOCAL PATH] is attached",
+            ),
+            (
+                'REPO="/Users/alice/Example MCP Workspace"',
+                'REPO="[REDACTED LOCAL PATH]"',
+            ),
+            (
+                "运行 `/Users/alice/Example MCP Workspace` 即可",
+                "运行 `[REDACTED LOCAL PATH]` 即可",
+            ),
+            (
+                "运行 `/Users/alice/Example MCP Workspace/bin/tool --check` 即可",
+                "运行 `[REDACTED LOCAL PATH] --check` 即可",
+            ),
+            (
+                "目录 /Users/alice/我的 项目/汇报 文档.md，请查收",
+                "目录 [REDACTED LOCAL PATH]，请查收",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                safe = _safe_text(raw)
+                self.assertEqual(safe, expected)
+                self.assertNotIn("alice", safe)
+                self.assertNotIn("Workspace", safe)
+                self.assertNotIn("handoff.md", safe)
+                self.assertNotIn("report.md", safe)
+                self.assertNotIn("CloudDocs", safe)
+
+    def test_space_containing_local_path_redaction_does_not_eat_trailing_prose(self):
+        cases = [
+            (
+                "Check /Users/alice/app and see https://example.com/a/b",
+                "Check [REDACTED LOCAL PATH] and see https://example.com/a/b",
+            ),
+            (
+                "Check /Users/alice/app and check CI/CD status",
+                "Check [REDACTED LOCAL PATH] and check CI/CD status",
+            ),
+            (
+                "Check /Users/alice/app CI/CD status",
+                "Check [REDACTED LOCAL PATH] CI/CD status",
+            ),
+            (
+                "读取 /Users/alice/app 的 1/2 进度",
+                "读取 [REDACTED LOCAL PATH] 的 1/2 进度",
+            ),
+            (
+                "Compare /Users/alice/a.md vs /Users/alice/b.md",
+                "Compare [REDACTED LOCAL PATH] vs [REDACTED LOCAL PATH]",
+            ),
+            (
+                "cmd --path /Users/alice/app --flag a/b",
+                "cmd --path [REDACTED LOCAL PATH] --flag a/b",
+            ),
+            (
+                "See /Users/alice/app, then open repo/file.py",
+                "See [REDACTED LOCAL PATH] then open repo/file.py",
+            ),
+            (
+                "See /Users/alice/app/file.md (v0.6.2/PR)",
+                "See [REDACTED LOCAL PATH] (v0.6.2/PR)",
+            ),
+            (
+                "/Users/alice/app\ndocs/guide.md",
+                "[REDACTED LOCAL PATH]\ndocs/guide.md",
+            ),
+            (
+                "cat /Users/alice/My Workspace/README.md | grep foo",
+                "cat [REDACTED LOCAL PATH] | grep foo",
+            ),
+            (
+                '"/Users/alice/a" and "/Users/alice/b"',
+                '"[REDACTED LOCAL PATH]" and "[REDACTED LOCAL PATH]"',
+            ),
+            (
+                '"/Users/alice/app is ready"',
+                '"[REDACTED LOCAL PATH] is ready"',
+            ),
+            (
+                "See /Users/alice/app v0.6.2 now",
+                "See [REDACTED LOCAL PATH] v0.6.2 now",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(_safe_text(raw), expected)
+
 
 class TestV062DurableLargeProjectBrowse(unittest.TestCase):
     def _build_large_codex_fixture(self, root: Path, total_threads: int = 260):

@@ -80,6 +80,7 @@ def _search_rank_key(summary, needle):
 _LOCAL_PREFIXES = ("/Users", "/home", "/private/var", "/Volumes")
 _CJK_TRAILING_PUNCT = r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
 _PATH_STOP = r"\s`\x22'<>\])}" + _CJK_TRAILING_PUNCT
+_SPACED_WORD_STOP = r"\s`\x22'<>\[\](){}/,;:|&?!*$\\" + _CJK_TRAILING_PUNCT
 ABS_PATH = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_./])(?i:file://(?:localhost)?)/+"
@@ -93,6 +94,41 @@ _SAFE_LOCAL_PATH_SCAN = re.compile(
     rf"|(?P<relcode>`(?!/)(?!(?i:[^`\s]*file://))[^`\s]+`)"
     rf"|(?P<local>{ABS_PATH.pattern})",
 )
+_SPACED_DIR_CONT = re.compile(
+    rf"(?P<words>(?: +(?![-/])[^{_SPACED_WORD_STOP}]+){{1,6}})"
+    rf"(?P<tail>/(?!/)[^{_PATH_STOP}]+)"
+)
+_SPACED_FILE_EXTS = frozenset({
+    "bak", "cfg", "conf", "crt", "csv", "db", "doc", "docx", "env", "gz", "htm",
+    "html", "ini", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "key", "lock",
+    "log", "md", "pdf", "pem", "plist", "png", "ppt", "pptx", "py", "sh", "sql",
+    "sqlite", "sqlite3", "svg", "tmp", "toml", "ts", "tsv", "tsx", "txt", "webp",
+    "xls", "xlsx", "xml", "yaml", "yml", "zip", "zsh", "zst",
+})
+_SPACED_FILE_CONT = re.compile(
+    rf"(?P<words>(?: +(?![-/])[^{_SPACED_WORD_STOP}]+){{0,5}}"
+    rf" +(?![-/])[^{_SPACED_WORD_STOP}]+\.(?P<ext>[A-Za-z][A-Za-z0-9]{{1,7}}))"
+    rf"(?=$|[\s`\x22'<>\])}},;:!?.{_CJK_TRAILING_PUNCT}])"
+)
+_LOCAL_ROOT_SLASH = tuple(root + "/" for root in _LOCAL_PREFIXES)
+_SPACED_RATIO_PAIR = re.compile(r"[A-Z0-9]{1,4}/[A-Z0-9]{1,4}")
+_SPACED_QUOTED_BREAK = re.compile(
+    r"(?:&&|\|\||[;|><]|\$\(|`|(?i:https?://|file://)| +(?:"
+    + "|".join(re.escape(root + "/") for root in _LOCAL_PREFIXES)
+    + r"))"
+)
+_SPACED_CLI_FLAG = re.compile(r" +-[A-Za-z-]")
+_SPACED_PROSE_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "call",
+    "can", "check", "do", "does", "for", "from", "get", "had", "has", "have",
+    "if", "in", "into", "is", "it", "must", "not", "of", "on", "onto", "open",
+    "or", "per", "read", "run", "see", "set", "should", "than", "that", "the",
+    "then", "this", "to", "use", "versus", "via", "vs", "was", "were", "when",
+    "where", "which", "while", "will", "with", "without",
+    "的", "和", "与", "或", "及", "后", "前", "中", "内", "里", "上", "下",
+    "并", "再", "在", "对", "为", "是", "请", "把", "将", "从", "到", "按",
+    "用", "看", "查", "读", "含", "有", "无", "非", "不", "见", "等", "已",
+})
 ERROR_CODES = frozenset({"source_unavailable", "waiting_source_stable", "unsupported_format",
                          "resource_exhausted", "processing_timeout", "metadata_unavailable",
                          "history_processing_failed", "narrow_query_required", "coverage_unverified",
@@ -151,12 +187,91 @@ def _time(value):
     return ""
 
 
+def _ends_with_file_ext(path_text):
+    segment = path_text.rsplit("/", 1)[-1].rstrip(",;:")
+    dot = segment.rfind(".")
+    return dot > 0 and segment[dot + 1:].casefold() in _SPACED_FILE_EXTS
+
+
+def _extend_spaced_local_path(value, start, end):
+    """Extend a matched local path across space-containing segments without eating prose."""
+    line_end = value.find("\n", end)
+    if line_end < 0:
+        line_end = len(value)
+    if line_end > end and value[line_end - 1] == "\r":
+        line_end -= 1
+
+    pos = end
+    while pos < line_end and value[pos] == " ":
+        if pos > start and (value[pos - 1] in ",;:" or _ends_with_file_ext(value[start:pos])):
+            break
+        match = _SPACED_DIR_CONT.match(value, pos, line_end)
+        if match is None:
+            break
+        words = match.group("words").split()
+        if any(word.casefold() in _SPACED_PROSE_STOP_WORDS for word in words):
+            break
+        tail = match.group("tail")
+        if tail.startswith(_LOCAL_ROOT_SLASH):
+            break
+        if (
+            len(words) == 1
+            and "/" not in tail[1:]
+            and "." not in tail[1:]
+            and _SPACED_RATIO_PAIR.fullmatch(words[0] + tail)
+        ):
+            break
+        pos = match.end()
+
+    if (
+        pos < line_end
+        and value[pos] == " "
+        and not (pos > start and (value[pos - 1] in ",;:" or _ends_with_file_ext(value[start:pos])))
+    ):
+        file_match = _SPACED_FILE_CONT.match(value, pos, line_end)
+        if file_match is not None and file_match.group("ext").casefold() in _SPACED_FILE_EXTS:
+            words = file_match.group("words").split()
+            if not any(word.casefold() in _SPACED_PROSE_STOP_WORDS for word in words):
+                pos = file_match.end()
+
+    if (
+        start > 0
+        and value[start - 1] in ('"', "'", "`")
+        and (start == 1 or not (value[start - 2].isalnum() or value[start - 2] in "_./"))
+    ):
+        quote = value[start - 1]
+        close = value.find(quote, pos, line_end)
+        if close > pos:
+            tail = value[pos:close]
+            if tail.startswith(" ") and not _SPACED_QUOTED_BREAK.search(tail):
+                flag_match = _SPACED_CLI_FLAG.search(tail)
+                if flag_match is not None and "/" not in tail[flag_match.start():]:
+                    tail = tail[:flag_match.start()]
+                    close = pos + flag_match.start()
+                words = tail.split()
+                if words and words[0].casefold() not in _SPACED_PROSE_STOP_WORDS:
+                    pos = close
+
+    return pos
+
+
 def _safe_text(value):
     value, _ = sanitize(value)
-    value = _SAFE_LOCAL_PATH_SCAN.sub(
-        lambda m: "[REDACTED LOCAL PATH]" if m.group("local") is not None else m.group(0),
-        value,
-    )
+    parts = []
+    pos = 0
+    while True:
+        match = _SAFE_LOCAL_PATH_SCAN.search(value, pos)
+        if match is None:
+            parts.append(value[pos:])
+            break
+        if match.group("local") is None:
+            parts.append(value[pos:match.end()])
+            pos = match.end()
+        else:
+            parts.append(value[pos:match.start()])
+            parts.append("[REDACTED LOCAL PATH]")
+            pos = _extend_spaced_local_path(value, match.start(), match.end())
+    value = "".join(parts)
     return value.encode("utf-8", errors="replace").decode("utf-8")
 
 

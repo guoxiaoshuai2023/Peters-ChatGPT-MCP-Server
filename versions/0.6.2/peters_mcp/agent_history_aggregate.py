@@ -72,6 +72,7 @@ class _Search:
     project_canonicals: dict = field(default_factory=dict)
     source_more: dict = field(default_factory=dict)
     source_waterline: dict = field(default_factory=dict)
+    emitted_canonicals: set = field(default_factory=set)
     ordered: list | None = None
     offset: int = 0
     validation: tuple | None = None
@@ -206,14 +207,26 @@ def _merge(groups, query=""):
         ))
         sources = sorted({hit.summary["source_id"] for hit in same})
         vouchers = tuple(sorted({voucher for hit in same for voucher in hit.vouchers}))
-        rows.append(({**best.summary, "matched_sources": sources}, vouchers))
+        rows.append(({**best.summary, "matched_sources": sources}, vouchers, best.canonical))
     rows.sort(key=lambda item: _search_rank_key(item[0], needle), reverse=True)
     return rows
 
 
+def _has_unresolved_non_primary(hits_by_source):
+    primary_canonicals = {
+        hit.canonical for hits in hits_by_source.values() for hit in hits if hit.primary
+    }
+    return any(
+        not hit.primary and hit.canonical not in primary_canonicals
+        for hits in hits_by_source.values()
+        for hit in hits
+    )
+
+
 def _validation_tasks(page):
     grouped = {}
-    for _, vouchers in page:
+    for item in page:
+        vouchers = item[1]
         for voucher in vouchers:
             grouped.setdefault(voucher[0], set()).add(voucher)
     tasks = []
@@ -498,30 +511,35 @@ class AggregateFind:
                         return self._continuation(state, scope, params)
                 if state.ordered is None:
                     state.ordered = _merge(state.hits, query=query)
+                unemitted = [row for row in state.ordered if row[2] not in state.emitted_canonicals]
                 if not state.source_more:
                     break
-                max_waterline = max(state.source_waterline.get(src, "") for src in state.source_more)
-                safe_count = 0
-                for summary, _ in state.ordered:
-                    if (summary.get("updated_at") or "") > max_waterline:
-                        safe_count += 1
-                    else:
+                if _has_unresolved_non_primary(state.hits):
+                    refill_sources = sorted(state.source_more)
+                else:
+                    max_waterline = max(state.source_waterline.get(src, "") for src in state.source_more)
+                    safe_count = 0
+                    for summary, _, _ in unemitted:
+                        if (summary.get("updated_at") or "") > max_waterline:
+                            safe_count += 1
+                        else:
+                            break
+                    needed = (state.page_limit or limit) + 1
+                    if needed <= safe_count:
                         break
-                needed = state.offset + (state.page_limit or limit)
-                if needed <= safe_count:
-                    break
-                refill_sources = [
-                    src for src in sorted(state.source_more)
-                    if state.source_waterline.get(src, "") >= max_waterline
-                ]
+                    refill_sources = [
+                        src for src in sorted(state.source_more)
+                        if state.source_waterline.get(src, "") >= max_waterline
+                    ]
                 for src in refill_sources:
                     next_off = state.source_more.pop(src)
                     state.scans.append(_Task(src, browse_offset=next_off))
                 state.ordered = None
                 if time.monotonic() >= scan_deadline:
                     return self._continuation(state, scope, params)
-            end = min(len(state.ordered), state.offset + (state.page_limit or limit))
-            page = state.ordered[state.offset:end]
+            page_size = state.page_limit or limit
+            page = unemitted[:page_size]
+            consumed = page
             if state.validation is None:
                 state.validation = _validation_tasks(page)
             seconds = _PAGE_SECONDS
@@ -542,11 +560,13 @@ class AggregateFind:
             coverage = [state.coverage[source] for source in state.sources]
             if unified(self._core.policy):
                 coverage = [{**item, "state": coverage_status(item["warnings"])} for item in coverage]
-            more = (end < len(state.ordered)) or bool(state.source_more)
-            state.offset = end
+            for _, _, canonical in consumed:
+                state.emitted_canonicals.add(canonical)
+            state.offset += len(consumed)
+            more = (len(unemitted) > len(consumed)) or bool(state.source_more)
             state.validation = None
             result = {"status": "ready" if coverage else "no_enabled_sources", "projection_version": VERSION,
-                      "threads": [summary for summary, _ in page], "coverage": coverage,
+                      "threads": [summary for summary, _, _ in page], "coverage": coverage,
                       "coverage_complete": bool(coverage) and all(item["coverage_complete"] for item in coverage),
                       "has_more": more, "next_cursor": self._cursor(state, scope, params) if more else None}
             if query and not state.ordered:

@@ -186,12 +186,20 @@ class TestV062CjkLocalPathRedaction(unittest.TestCase):
         samples = [
             "见 https://github.com/example/repo/issues/1 与 docs/guide.md 说明",
             "参考 https://example.com/Users/alice/profile 和 src/Users/demo/file.py",
+            "链接 https://例子.测试/Users/demo/index.html。",
+            "文档 https://example.org/文档/Users/demo/index.html。",
+            "参阅 `文档/Users/demo/index.html`。",
             "相对路径 ../Users/alice/readme.md 与 ./home/demo/index.html 与 my_file:///Users/alice/a.md",
             "正常中文句子，包含标点（括号）、书名号《规范》与引号「内容」。",
         ]
         for text in samples:
             with self.subTest(text=text):
                 self.assertEqual(_safe_text(text), text)
+        # Ensure inline code with leading local path or file:// still redacts!
+        self.assertEqual(_safe_text("运行 `/Users/alice/work.sh` 即可"), "运行 `[REDACTED LOCAL PATH]` 即可")
+        self.assertEqual(_safe_text("查看 `file:///Users/alice/work.md`"), "查看 `[REDACTED LOCAL PATH]`")
+        self.assertEqual(_safe_text("查看 `cat /Users/alice/work.md`"), "查看 `cat [REDACTED LOCAL PATH]`")
+        self.assertEqual(_safe_text("查看 `打开file:///Users/alice/work.md`"), "查看 `打开[REDACTED LOCAL PATH]`")
 
     def test_record_iter_redacts_cjk_adjacent_title_and_messages_without_dropping(self):
         class _DummyPolicy:
@@ -575,6 +583,104 @@ class TestV062DurableLargeProjectBrowse(unittest.TestCase):
         self.assertEqual(seen, expected)
         self.assertGreater(len(scan_calls), 2)
 
+    def test_aggregate_linked_non_primary_canonical_resolves_without_duplicate_or_skip(self):
+        from types import SimpleNamespace
+
+        digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
+
+        def _hit(source: str, native: str, title: str, ts: str, *, primary: bool, canonical_key: str) -> dict:
+            return {
+                "summary": {
+                    "source_id": source,
+                    "agent": source,
+                    "surface": "local",
+                    "stable_thread_id": digest(f"{source}:{native}"),
+                    "title": title,
+                    "updated_at": ts,
+                    "project_id": "p-link",
+                    "thread_ref": f"ref-{source}-{native}",
+                    "source_adapter": source,
+                    "match": {"in": "project"},
+                },
+                "canonical": digest(canonical_key),
+                "primary": primary,
+                "vouchers": [[source, native, digest(native + ":p")]],
+            }
+
+        codeg_hits = [
+            _hit("codeg", "cg-link", "Recent linked session", "2026-12-05T10:10:00Z", primary=False, canonical_key="shared-1"),
+            _hit("codeg", "cg-a", "Codeg A", "2026-12-05T10:08:00Z", primary=True, canonical_key="cg-a"),
+            _hit("codeg", "cg-b", "Codeg B", "2026-12-05T10:06:00Z", primary=True, canonical_key="cg-b"),
+            _hit("codeg", "cg-c", "Codeg C", "2026-12-05T10:04:00Z", primary=True, canonical_key="cg-c"),
+        ]
+        codex_hits = [
+            _hit("codex", "cx-a", "Codex A", "2026-12-05T10:09:00Z", primary=True, canonical_key="cx-a"),
+            _hit("codex", "cx-b", "Codex B", "2026-12-05T10:07:00Z", primary=True, canonical_key="cx-b"),
+            _hit("codex", "cx-c", "Codex C", "2026-12-05T10:05:00Z", primary=True, canonical_key="cx-c"),
+            _hit("codex", "cx-d", "Codex D", "2026-12-05T10:03:00Z", primary=True, canonical_key="cx-d"),
+            _hit("codex", "cx-e", "Codex E", "2026-12-05T10:02:00Z", primary=True, canonical_key="cx-e"),
+            _hit("codex", "cx-f", "Codex F", "2026-12-05T10:01:00Z", primary=True, canonical_key="cx-f"),
+            _hit("codex", "cx-orig", "Canonical original", "2026-12-05T10:00:00Z", primary=True, canonical_key="shared-1"),
+        ]
+
+        class _Core(AgentHistoryCore):
+            def __init__(self):
+                super().__init__(None, None, None, b"link-key" * 4)
+
+            def _configuration(self, project, actor, policy_actor):
+                return SimpleNamespace(key=digest(str((project, actor, policy_actor))))
+
+            def _sources(self, scope, source_id, agent):
+                return ("codeg", "codex")
+
+        def runner(source, operation, cursor, arguments):
+            if operation == "scan_agent_source":
+                off = arguments.get("browse_offset", 0)
+                if source == "codeg":
+                    return {
+                        "status": "ready",
+                        "rows": codeg_hits,
+                        "coverage": {"source_id": "codeg", "warnings": [], "coverage_complete": True},
+                        "source_has_more": False,
+                        "next_browse_offset": None,
+                    }
+                chunk = codex_hits[off : off + 4]
+                nxt = off + len(chunk)
+                has_more = nxt < len(codex_hits)
+                return {
+                    "status": "ready",
+                    "rows": chunk,
+                    "coverage": {"source_id": "codex", "warnings": [], "coverage_complete": True},
+                    "source_has_more": has_more,
+                    "next_browse_offset": nxt if has_more else None,
+                }
+            if operation == "validate_agent_hits":
+                return {"status": "ready"}
+            raise AssertionError(operation)
+
+        broker = AggregateFind(_Core(), runner)
+        caller = {"actor": "f" * 64, "policy_actor": "local"}
+        titles = []
+        cursor = ""
+        while True:
+            page = broker.find("p-link", "", "", cursor, 3, caller)
+            while page["status"] == "processing":
+                page = broker.find("p-link", "", "", page["next_cursor"], 3, caller)
+            self.assertEqual(page["status"], "ready")
+            self.assertTrue(page["coverage_complete"])
+            titles.extend(t["title"] for t in page["threads"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+
+        self.assertEqual(
+            titles,
+            [
+                "Codex A", "Codeg A", "Codex B", "Codeg B", "Codex C",
+                "Codeg C", "Codex D", "Codex E", "Codex F", "Canonical original",
+            ],
+        )
+
 
 class TestV062CooperativeGitContinuity(unittest.TestCase):
     def test_git_metadata_warming_yields_and_deduplicates_worktree_remotes(self):
@@ -606,6 +712,36 @@ class TestV062CooperativeGitContinuity(unittest.TestCase):
             self.assertGreaterEqual(len(checkpoints), 2)
             # Second call is a no-op.
             self.assertEqual(list(idx.ensure_git_metadata_loaded_iter()), [])
+
+    def test_git_metadata_warming_resumes_cleanly_after_mid_scan_cancellation(self):
+        with tempfile.TemporaryDirectory(prefix="v062-git-resume-") as td:
+            root = Path(td).resolve()
+            repo = root / "repo-main"
+            sha = _init_repo(repo, remote_url="https://github.com/example/resume-repo.git")
+            wt2 = root / "repo-wt2"
+            _git(repo, "worktree", "add", "-b", "wt-resume", str(wt2))
+
+            catalog = Catalog([Project(id="p1", name="P1", root=repo)])
+            snapshots = catalog.repositories.discover_all()
+            idx = ProjectGitIndex(catalog, snapshots)
+
+            # Cancel immediately after first scanning checkpoint.
+            gen = idx.ensure_git_metadata_loaded_iter()
+            first = next(gen)
+            self.assertEqual(first, {"phase": "scanning"})
+            gen.close()
+
+            # Retry on same index must still complete loading and match migrated worktree!
+            resumed = list(idx.ensure_git_metadata_loaded_iter())
+            self.assertGreaterEqual(len(resumed), 2)
+            matched = idx.match_by_git_continuity(
+                str((root / "deleted-wt").resolve()),
+                git_origin_urls=("https://github.com/example/resume-repo.git",),
+                git_shas=(sha,),
+                project_id="p1",
+            )
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched["project_id"], "p1")
 
     def test_transient_projection_shares_git_index_cache_for_moved_worktree_reads(self):
         with tempfile.TemporaryDirectory(prefix="v062-git-cache-") as td:

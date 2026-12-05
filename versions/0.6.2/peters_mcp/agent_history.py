@@ -78,13 +78,20 @@ def _search_rank_key(summary, needle):
         summary.get("stable_thread_id") or "",
     )
 _LOCAL_PREFIXES = ("/Users", "/home", "/private/var", "/Volumes")
+_CJK_TRAILING_PUNCT = r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
+_PATH_STOP = r"\s`\x22'<>\])}" + _CJK_TRAILING_PUNCT
 ABS_PATH = re.compile(
     r"(?:"
     r"(?<![A-Za-z0-9_./])(?i:file://(?:localhost)?)/+"
     r"|(?<![A-Za-z0-9_.:/])/+"
     r")(?:"
     + "|".join(re.escape(root.lstrip("/") + "/") for root in _LOCAL_PREFIXES)
-    + r")[^\s`\x22'<>\])}\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019]+",
+    + rf")[^{_PATH_STOP}]+",
+)
+_SAFE_LOCAL_PATH_SCAN = re.compile(
+    rf"(?P<web>(?i:https?://)[^{_PATH_STOP}]+)"
+    rf"|(?P<relcode>`(?!/)(?!(?i:[^`\s]*file://))[^`\s]+`)"
+    rf"|(?P<local>{ABS_PATH.pattern})",
 )
 ERROR_CODES = frozenset({"source_unavailable", "waiting_source_stable", "unsupported_format",
                          "resource_exhausted", "processing_timeout", "metadata_unavailable",
@@ -146,7 +153,10 @@ def _time(value):
 
 def _safe_text(value):
     value, _ = sanitize(value)
-    value = ABS_PATH.sub("[REDACTED LOCAL PATH]", value)
+    value = _SAFE_LOCAL_PATH_SCAN.sub(
+        lambda m: "[REDACTED LOCAL PATH]" if m.group("local") is not None else m.group(0),
+        value,
+    )
     return value.encode("utf-8", errors="replace").decode("utf-8")
 
 

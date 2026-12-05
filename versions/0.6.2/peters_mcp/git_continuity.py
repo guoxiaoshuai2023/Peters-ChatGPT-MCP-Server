@@ -146,6 +146,8 @@ class ProjectGitIndex:
                 aliases_by_project.setdefault(pid, []).append(Path(os.path.normpath(old_root)))
 
         self._remotes_loaded = False
+        self._loaded_projects: set[str] = set()
+        self._common_dir_remotes: dict[str, frozenset[str]] = {}
         for pid, project in (catalog.projects or {}).items():
             snap = self.snapshots.get(pid) or {}
             root = Path(project.root).resolve()
@@ -199,19 +201,19 @@ class ProjectGitIndex:
     def ensure_git_metadata_loaded_iter(self):
         if self._remotes_loaded:
             return
-        self._remotes_loaded = True
-        common_dir_remotes: dict[str, frozenset[str]] = {}
         for pid, info in self._projects.items():
+            if pid in self._loaded_projects:
+                continue
             remotes: set[str] = set()
             common_dirs: set[str] = set()
             for repo in info['git_repos']:
                 cdir = _git_common_dir(repo)
                 if cdir:
                     common_dirs.add(cdir)
-                    cached_urls = common_dir_remotes.get(cdir)
+                    cached_urls = self._common_dir_remotes.get(cdir)
                     if cached_urls is None:
                         cached_urls = _git_remote_urls(repo)
-                        common_dir_remotes[cdir] = cached_urls
+                        self._common_dir_remotes[cdir] = cached_urls
                     repo_urls = cached_urls
                 else:
                     repo_urls = _git_remote_urls(repo)
@@ -221,6 +223,8 @@ class ProjectGitIndex:
                 yield {'phase': 'scanning'}
             info['remotes'] = frozenset(remotes)
             info['common_dirs'] = frozenset(common_dirs)
+            self._loaded_projects.add(pid)
+        self._remotes_loaded = True
 
     def _ensure_git_metadata_loaded(self):
         if self._remotes_loaded:

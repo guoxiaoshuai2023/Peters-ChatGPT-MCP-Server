@@ -275,6 +275,26 @@ class TestV062CjkLocalPathRedaction(unittest.TestCase):
                 "参考（[REDACTED LOCAL PATH]）即可",
             ),
             (
+                '请查看"/Users/alice/Research and Development/spec.md"并确认',
+                '请查看"[REDACTED LOCAL PATH]"并确认',
+            ),
+            (
+                "请查看`/Users/alice/Research and Development/spec.md`并确认",
+                "请查看`[REDACTED LOCAL PATH]`并确认",
+            ),
+            (
+                "请读取 /Users/alice/my workspace/private/handoff.md，按说明处理。",
+                "请读取 [REDACTED LOCAL PATH]，按说明处理。",
+            ),
+            (
+                "Review /Users/alice/notes/release draft.md when ready.",
+                "Review [REDACTED LOCAL PATH] when ready.",
+            ),
+            (
+                "请先读 /Users/alice/Team 研究/notes.md，再按说明处理。",
+                "请先读 [REDACTED LOCAL PATH]，再按说明处理。",
+            ),
+            (
                 "Link [doc](file:///Users/alice/Example MCP Workspace/private/notes.md) ready",
                 "Link [doc]([REDACTED LOCAL PATH]) ready",
             ),

@@ -254,7 +254,10 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
         valid_opener = (
             opener not in _SYMMETRIC_DELIMS
             or start == 1
-            or not (value[start - 2].isalnum() or value[start - 2] in "_./")
+            or not (
+                (value[start - 2].isascii() and value[start - 2].isalnum())
+                or value[start - 2] in "_./"
+            )
         )
         if valid_opener and opener not in no_close_on_line:
             closer = _DELIM_PAIRS[opener]
@@ -302,12 +305,20 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
         words = match.group("words").split()
         if any(word.casefold() in _SPACED_PROSE_STOP_WORDS for word in words):
             break
-        # Prevent ASCII path + CJK prose + separate relative path (e.g. "app 以及 docs/guide.md").
+        # Prevent ASCII path + CJK prose + separate ASCII relative path (e.g. "app 以及 docs/guide.md"),
+        # while allowing single mixed-script folder names (e.g. "Team 研究/notes.md").
         prev_seg = value[max(seg_start, pos - 64):pos]
-        if _has_ascii_alpha(prev_seg) and not _has_cjk(prev_seg) and _has_cjk(words[0]):
+        if (
+            len(words) >= 2
+            and _has_ascii_alpha(prev_seg)
+            and not _has_cjk(prev_seg)
+            and _has_cjk(words[0])
+            and not _has_cjk(words[-1])
+        ):
             break
-        # Prevent unquoted lowercase English prose + relative path (e.g. "app alongside docs/guide.md").
-        if all(_is_pure_lower_ascii(word) for word in words):
+        # Prevent unquoted multi-word lowercase English prose + relative path (e.g. "app alongside docs/guide.md"),
+        # while allowing ordinary single-space lowercase folders (e.g. "my workspace/private/file.md").
+        if len(words) >= 2 and all(_is_pure_lower_ascii(word) for word in words):
             break
         tail = match.group("tail")
         if tail.startswith(_LOCAL_ROOT_SLASH):
@@ -337,11 +348,14 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
             words = file_match.group("words").split()
             if not any(word.casefold() in _SPACED_PROSE_STOP_WORDS for word in words):
                 prev_seg = value[max(seg_start, pos - 64):pos]
-                ascii_to_cjk = (
-                    _has_ascii_alpha(prev_seg) and not _has_cjk(prev_seg) and _has_cjk(words[0])
+                cjk_prose_to_ascii_file = (
+                    len(words) >= 2
+                    and _has_ascii_alpha(prev_seg)
+                    and not _has_cjk(prev_seg)
+                    and _has_cjk(words[0])
+                    and not _has_cjk(words[-1])
                 )
-                stem_words = [word.rsplit(".", 1)[0] if i == len(words) - 1 else word for i, word in enumerate(words)]
-                if not ascii_to_cjk and not all(_is_pure_lower_ascii(w) for w in stem_words):
+                if not cjk_prose_to_ascii_file:
                     pos = file_match.end()
 
     return pos

@@ -386,6 +386,30 @@ class AggregateFind:
                         raise _malformed()
                 elif next_offset is not None:
                     raise _malformed()
+                prev_cov = state.coverage.get(task.source)
+                if prev_cov is not None and task.browse_offset > 0:
+                    merged_warnings = sorted(set(prev_cov.get("warnings", ())) | set(cov.get("warnings", ())))
+                    cov = {
+                        **cov,
+                        "warnings": merged_warnings,
+                        "coverage_complete": (
+                            bool(prev_cov.get("coverage_complete"))
+                            and bool(cov.get("coverage_complete"))
+                            and not merged_warnings
+                        ),
+                    }
+                    if "state" in cov or "state" in prev_cov:
+                        cov["state"] = coverage_status(merged_warnings)
+                    if prev_cov.get("unverified_project_candidates") or cov.get("unverified_project_candidates"):
+                        cov["unverified_project_candidates"] = max(
+                            prev_cov.get("unverified_project_candidates", 0),
+                            cov.get("unverified_project_candidates", 0),
+                        )
+                    if prev_cov.get("unsupported_agent_types") or cov.get("unsupported_agent_types"):
+                        cov["unsupported_agent_types"] = sorted(
+                            set(prev_cov.get("unsupported_agent_types", ()))
+                            | set(cov.get("unsupported_agent_types", ()))
+                        )
                 state.coverage[task.source] = cov
                 if task.browse_offset > 0 and task.source in state.hits:
                     existing = state.hits[task.source]
@@ -434,6 +458,8 @@ class AggregateFind:
                 report = state.coverage[task.source]
                 report["coverage_complete"] = False
                 report["warnings"] = sorted(set(report["warnings"]) | {"resource_exhausted"})
+                if "state" in report:
+                    report["state"] = coverage_status(report["warnings"])
             return None
         # Keep the full ordered set and its untouched offset. The next call
         # validates only this prefix, with a fresh collection of alias proofs.

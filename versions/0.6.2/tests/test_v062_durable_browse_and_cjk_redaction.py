@@ -681,6 +681,94 @@ class TestV062DurableLargeProjectBrowse(unittest.TestCase):
             ],
         )
 
+    def test_aggregate_omitted_indivisible_row_preserves_incomplete_coverage_after_refill(self):
+        from types import SimpleNamespace
+        from peters_mcp import agent_history_aggregate as agg_mod
+
+        digest = lambda s: hashlib.sha256(s.encode()).hexdigest()
+        total = 130
+        all_hits = []
+        for i in range(total):
+            native = f"cx-{i:04d}"
+            sec = 20000 - i * 10
+            ts = f"2026-12-05T{sec // 3600:02d}:{(sec % 3600) // 60:02d}:{sec % 60:02d}Z"
+            all_hits.append({
+                "summary": {
+                    "source_id": "codex",
+                    "agent": "codex",
+                    "surface": "local",
+                    "stable_thread_id": digest(f"codex:{native}"),
+                    "title": f"Row #{i:03d}",
+                    "updated_at": ts,
+                    "project_id": "p-omit",
+                    "thread_ref": f"ref-{native}",
+                    "source_adapter": "codex",
+                    "match": {"in": "project"},
+                },
+                "canonical": digest(native),
+                "primary": True,
+                "vouchers": [["codex", native, digest(native + ":p")]],
+            })
+
+        class _Core(AgentHistoryCore):
+            def __init__(self):
+                super().__init__(None, None, None, b"omit-key" * 4)
+
+            def _configuration(self, project, actor, policy_actor):
+                return SimpleNamespace(key=digest(str((project, actor, policy_actor))))
+
+            def _sources(self, scope, source_id, agent):
+                return ("codex",)
+
+        now = [0.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def runner(source, operation, cursor, arguments):
+            if operation == "scan_agent_source":
+                off = arguments.get("browse_offset", 0)
+                chunk = all_hits[off : off + 64]
+                nxt = off + len(chunk)
+                has_more = nxt < len(all_hits)
+                return {
+                    "status": "ready",
+                    "rows": chunk,
+                    "coverage": {"source_id": "codex", "warnings": [], "coverage_complete": True},
+                    "source_has_more": has_more,
+                    "next_browse_offset": nxt if has_more else None,
+                }
+            if operation == "validate_agent_hits":
+                vouchers = json.loads(arguments["vouchers"])
+                if any(v[1] == "cx-0000" for v in vouchers):
+                    now[0] += 100.0
+                    return {"status": "processing", "next_cursor": "slow-row"}
+                return {"status": "ready"}
+            raise AssertionError(operation)
+
+        with mock.patch.object(agg_mod.time, "monotonic", side_effect=fake_monotonic):
+            broker = AggregateFind(_Core(), runner)
+            caller = {"actor": "a" * 64, "policy_actor": "local"}
+            delivered = []
+            last_page = None
+            cursor = ""
+            while True:
+                page = broker.find("p-omit", "", "", cursor, 2, caller)
+                while page["status"] == "processing":
+                    page = broker.find("p-omit", "", "", page["next_cursor"], 2, caller)
+                self.assertEqual(page["status"], "ready")
+                delivered.extend(t["title"] for t in page["threads"])
+                last_page = page
+                if not page["has_more"]:
+                    break
+                cursor = page["next_cursor"]
+
+        self.assertEqual(len(delivered), total - 1)
+        self.assertEqual(len(set(delivered)), total - 1)
+        self.assertNotIn("Row #000", delivered)
+        self.assertFalse(last_page["coverage_complete"])
+        self.assertIn("resource_exhausted", last_page["coverage"][0]["warnings"])
+
 
 class TestV062CooperativeGitContinuity(unittest.TestCase):
     def test_git_metadata_warming_yields_and_deduplicates_worktree_remotes(self):

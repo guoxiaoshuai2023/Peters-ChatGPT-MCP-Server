@@ -2,6 +2,7 @@
 
 本文面向任意一台正式主机上的本地维护 Agent、独立验收方（Codex）与操作者，提供统一、可重复执行的版本基线、多机升级同步、权限调整、看板刷新、验收对接与安全回滚规范。
 
+> **长期产品原则与 Agent 底层指令**：[`AGENTS.md`](AGENTS.md)（研发集中于 Mac mini、部署分散于各使用端；使用端通过 GitHub Issue 反馈真实缺陷，不卷入核心研发与中间候选循环）
 > **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
 > **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）

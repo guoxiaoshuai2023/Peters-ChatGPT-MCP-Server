@@ -1,6 +1,6 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.1`](versions/0.6.1/AGENT_HISTORY.md)**（正式 Tag `v0.6.1`，`main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32`） · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.1`](versions/0.6.1/AGENT_HISTORY.md)**（正式 Tag `v0.6.1`，`main` 代码合并提交 `60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`，独立验收冻结提交 `2ca76c5ee844338924e13ed9083775692d467c32`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
 > - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.1/`](versions/0.6.1/)**（`source_content_fingerprint` `3870b9d299cbe38a7f45718f1dba20af919093d0f91aad8407f0fa81e26c88d1`；正式生产候选包 `candidate_fingerprint` `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e`；生成检查用回滚包 `rollback_fingerprint` `283cd883b51d9e61756b6ae80f60998d7e3e80ebca21d4bb5eb220e0dca7db14`；推荐安全回滚版本 `v0.6.0` `candidate_fingerprint` `69a165e22d63f733802317da04e887b9e62c245c2ab525d1c4a7c26662b94a3f`）。

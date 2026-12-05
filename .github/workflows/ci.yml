@@ -1,4 +1,4 @@
-name: Verification CI (v0.5.5-v0.6.1 frozen & v0.6.1 stable)
+name: Verification CI (v0.5.5-v0.6.1 frozen & v0.6.2 candidate)
 
 on:
   pull_request:
@@ -31,10 +31,10 @@ jobs:
       - name: Install locked dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r versions/0.6.1/requirements.lock
+          python -m pip install -r versions/0.6.2/requirements.lock
 
-      - name: Run synthetic unit and security regression suite (versions/0.6.1)
-        working-directory: versions/0.6.1
+      - name: Run synthetic unit and security regression suite (versions/0.6.2)
+        working-directory: versions/0.6.2
         shell: bash
         run: |
           set -euo pipefail
@@ -55,7 +55,7 @@ jobs:
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
           )
-          echo "Running ${#TARGETS[@]} deterministic unittest targets (v0.6.1)..."
+          echo "Running ${#TARGETS[@]} deterministic unittest targets (v0.6.2)..."
           PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
 
       - name: Run independent ops layer tests & validate RELEASES.json
@@ -63,7 +63,7 @@ jobs:
           PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s ops/tests -v
           PYTHONDONTWRITEBYTECODE=1 python -B ops/mcp_ops.py validate-releases
 
-      - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5-v0.6.1 frozen & v0.6.1 stable)
+      - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5-v0.6.1 frozen & v0.6.2 candidate)
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
           import json
@@ -72,7 +72,7 @@ jobs:
           import tempfile
           from pathlib import Path
 
-          for version_dir in ("versions/0.5.5", "versions/0.5.6", "versions/0.5.7", "versions/0.5.8", "versions/0.5.9", "versions/0.6.0", "versions/0.6.1"):
+          for version_dir in ("versions/0.5.5", "versions/0.5.6", "versions/0.5.7", "versions/0.5.8", "versions/0.5.9", "versions/0.6.0", "versions/0.6.1", "versions/0.6.2"):
               src = Path(version_dir).resolve()
               spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
               with tempfile.TemporaryDirectory(prefix=f"ci-build-{src.name}-") as tmp:

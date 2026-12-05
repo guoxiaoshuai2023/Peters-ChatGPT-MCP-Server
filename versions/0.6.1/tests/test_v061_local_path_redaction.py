@@ -1,12 +1,12 @@
 """Regression tests for v0.6.1 local private path and file:// URI redaction.
 
 Verifies:
-1. _safe_text() redacts file:///Users/..., file://localhost/Users/..., uppercase
-   FILE:///Users/..., markdown [label](file:///Users/...), bare /Users/...,
-   //Users/..., and all configured _LOCAL_PREFIXES (/Users, /home, /private/var,
-   /Volumes) to [REDACTED LOCAL PATH].
+1. _safe_text() redacts file:///Users/demo/..., file://localhost/Users/demo/...,
+   uppercase FILE:///Users/demo/..., markdown [label](file:///Users/demo/...),
+   bare /Users/demo/..., //Users/demo/..., and all configured _LOCAL_PREFIXES
+   (/Users, /home, /private/var, /Volumes) to [REDACTED LOCAL PATH].
 2. Normal web URLs (https://..., http://...), lowercase API paths (/users/...),
-   and relative paths (../Users/...) are NOT falsely redacted.
+   and relative paths (../Users/demo/...) are NOT falsely redacted.
 3. Visible assistant text and UI-visible task completion notifications remain
    intact (only the local private file:// log path is redacted), preserving
    message count, pagination, and turn fidelity.
@@ -62,8 +62,8 @@ class TestV061LocalPathRedaction(unittest.TestCase):
         text = (
             "PR https://github.com/example-org/example-repo/pull/18 and "
             "https://example.com/Users/demo/avatar.png and "
-            "https://home/dashboard and http://Volumes/status and "
-            "GET /users/profile and relative ../Users/demo/readme.md and ./home/index.html"
+            "https://home/example/dashboard and http://Volumes/status and "
+            "GET /users/profile and relative ../Users/demo/readme.md and ./home/example/index.html"
         )
         self.assertEqual(_safe_text(text), text)
 

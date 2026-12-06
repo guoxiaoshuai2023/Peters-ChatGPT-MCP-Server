@@ -322,8 +322,7 @@ def _find_delim_opener(value, start):
 def _scan_unquoted_path_list_end(value, eq_end, line_end, no_close_on_line):
     """Scan forward across an unquoted shell PATH value, preserving matched ${...}, $(...), and component quotes."""
     i = eq_end
-    brace_depth = 0
-    paren_depth = 0
+    stack = []
     quote = None
     while i < line_end:
         ch = value[i]
@@ -339,35 +338,32 @@ def _scan_unquoted_path_list_end(value, eq_end, line_end, no_close_on_line):
                     i += 1
                     continue
                 no_close_on_line.add(ch)
-            break
-        if ch == "$" and i + 1 < line_end and value[i + 1] == "{":
-            if "}" not in no_close_on_line:
-                if value.find("}", i + 2, line_end) >= 0:
-                    brace_depth += 1
-                    i += 2
-                    continue
-                no_close_on_line.add("}")
-            break
-        if ch == "$" and i + 1 < line_end and value[i + 1] == "(":
-            if ")" not in no_close_on_line:
-                if value.find(")", i + 2, line_end) >= 0:
-                    paren_depth += 1
-                    i += 2
-                    continue
-                no_close_on_line.add(")")
-            break
-        if brace_depth > 0:
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth -= 1
+            if not stack:
+                break
             i += 1
             continue
-        if paren_depth > 0:
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                paren_depth -= 1
+        if ch == "$" and i + 1 < line_end and value[i + 1] in ("{", "("):
+            closer = "}" if value[i + 1] == "{" else ")"
+            if closer not in no_close_on_line:
+                if value.find(closer, i + 2, line_end) >= 0:
+                    stack.append(value[i + 1])
+                    i += 2
+                    continue
+                no_close_on_line.add(closer)
+            if not stack:
+                break
+            i += 2
+            continue
+        if stack:
+            top = stack[-1]
+            if top == "{" and ch == "{":
+                stack.append("{")
+            elif top == "{" and ch == "}":
+                stack.pop()
+            elif top == "(" and ch == "(":
+                stack.append("(")
+            elif top == "(" and ch == ")":
+                stack.pop()
             i += 1
             continue
         if _PATH_LIST_UNQUOTED_STOP.match(ch) is not None:
@@ -381,8 +377,7 @@ def _split_path_list_members(rhs, *, track_quotes):
     members = []
     start = 0
     n = len(rhs)
-    brace_depth = 0
-    paren_depth = 0
+    stack = []
     quote = None
     i = 0
     while i < n:
@@ -392,36 +387,30 @@ def _split_path_list_members(rhs, *, track_quotes):
                 quote = None
             i += 1
             continue
-        if track_quotes and ch in ('"', "'"):
+        if (track_quotes or stack) and ch in ('"', "'"):
             if rhs.find(ch, i + 1) >= 0:
                 quote = ch
             i += 1
             continue
-        if not track_quotes and ch == "'":
+        if not track_quotes and not stack and ch == "'":
             if rhs.find("'", i + 1) >= 0:
                 quote = "'"
             i += 1
             continue
-        if ch == "$" and i + 1 < n and rhs[i + 1] == "{":
-            brace_depth += 1
+        if ch == "$" and i + 1 < n and rhs[i + 1] in ("{", "("):
+            stack.append(rhs[i + 1])
             i += 2
             continue
-        if ch == "$" and i + 1 < n and rhs[i + 1] == "(":
-            paren_depth += 1
-            i += 2
-            continue
-        if brace_depth > 0:
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth -= 1
-            i += 1
-            continue
-        if paren_depth > 0:
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")":
-                paren_depth -= 1
+        if stack:
+            top = stack[-1]
+            if top == "{" and ch == "{":
+                stack.append("{")
+            elif top == "{" and ch == "}":
+                stack.pop()
+            elif top == "(" and ch == "(":
+                stack.append("(")
+            elif top == "(" and ch == ")":
+                stack.pop()
             i += 1
             continue
         if ch == ":":
@@ -497,8 +486,7 @@ def _find_shell_quote_close(value, quote_idx, line_end):
     if quote == "'":
         return value.find("'", quote_idx + 1, line_end)
     i = quote_idx + 1
-    brace_depth = 0
-    paren_depth = 0
+    stack = []
     nested_quote = None
     while i < line_end:
         ch = value[i]
@@ -507,25 +495,22 @@ def _find_shell_quote_close(value, quote_idx, line_end):
                 nested_quote = None
             i += 1
             continue
-        if ch == "$" and i + 1 < line_end and value[i + 1] == "{":
-            brace_depth += 1
+        if ch == "$" and i + 1 < line_end and value[i + 1] in ("{", "("):
+            stack.append(value[i + 1])
             i += 2
             continue
-        if ch == "$" and i + 1 < line_end and value[i + 1] == "(":
-            paren_depth += 1
-            i += 2
-            continue
-        if brace_depth > 0 or paren_depth > 0:
+        if stack:
+            top = stack[-1]
             if ch in ('"', "'"):
                 nested_quote = ch
-            elif ch == "{" and brace_depth > 0:
-                brace_depth += 1
-            elif ch == "}" and brace_depth > 0:
-                brace_depth -= 1
-            elif ch == "(" and paren_depth > 0:
-                paren_depth += 1
-            elif ch == ")" and paren_depth > 0:
-                paren_depth -= 1
+            elif top == "{" and ch == "{":
+                stack.append("{")
+            elif top == "{" and ch == "}":
+                stack.pop()
+            elif top == "(" and ch == "(":
+                stack.append("(")
+            elif top == "(" and ch == ")":
+                stack.pop()
             i += 1
             continue
         if ch == '"':

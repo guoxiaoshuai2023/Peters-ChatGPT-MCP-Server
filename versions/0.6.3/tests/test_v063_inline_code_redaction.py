@@ -138,6 +138,22 @@ class TestV063InlineCodeLocalPathRedaction(unittest.TestCase):
                 "`PATH=\"${PATH}\":[REDACTED LOCAL PATH]:bin::/usr/bin`",
             ),
             (
+                "PATH=\"${PATH:-$(dirname /Users/alice/probe/bin)}:/Users/alice/SDK:bin::/usr/bin\"",
+                "PATH=\"${PATH:-$(dirname [REDACTED LOCAL PATH])}:[REDACTED LOCAL PATH]:bin::/usr/bin\"",
+            ),
+            (
+                "PATH=\"$(dirname ${HOME:-/Users/alice/probe/bin}):/Users/alice/SDK:bin::/usr/bin\"",
+                "PATH=\"$(dirname ${HOME:-[REDACTED LOCAL PATH]}):[REDACTED LOCAL PATH]:bin::/usr/bin\"",
+            ),
+            (
+                "PATH=${PATH:-$(dirname /Users/alice/probe/bin)}:/Users/alice/SDK:bin::/usr/bin",
+                "PATH=${PATH:-$(dirname [REDACTED LOCAL PATH])}:[REDACTED LOCAL PATH]:bin::/usr/bin",
+            ),
+            (
+                "PATH=\"${PATH:-$(dirname \"/Users/alice/Research and Development/bin\")}:/Users/alice/SDK:bin::/usr/bin\"",
+                "PATH=\"${PATH:-$(dirname \"[REDACTED LOCAL PATH]\")}:[REDACTED LOCAL PATH]:bin::/usr/bin\"",
+            ),
+            (
                 "参数「WORKDIR=/Users/alice/Research and Development」。",
                 "参数「WORKDIR=[REDACTED LOCAL PATH]」。",
             ),

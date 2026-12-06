@@ -5,29 +5,29 @@
 > **长期产品原则与 Agent 底层指令**：[`AGENTS.md`](AGENTS.md)（研发集中于 Mac mini、部署分散于各使用端；使用端通过 GitHub Issue 反馈真实缺陷，不卷入核心研发与中间候选循环）
 > **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
-> **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（受测主机已完成 Gemini Web 代表性读写实测、受测账号与版本的 Gemini for Mac 原生只读实测及 ChatGPT 共用入口代表性只读复验；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略）
+> **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（受测主机已完成 Gemini Web 与受测账号/版本 Gemini for Mac 代表性核心读写实测、ChatGPT 共用入口代表性只读复验及隔离文件探针边界取证；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略）
 > **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）
 
 ---
 
 ## 1. 当前正式稳定维护基线
 
-以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.3`**：
+以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.4`**：
 
 | 项 | 权威核定值 |
 | --- | --- |
-| 正式版本 / Tag / Release | **`v0.6.3`**（Tag `v0.6.3` 指向已验收 `main` 代码合并提交 `27d5e95afd3131a2f58c1079068f80f89d9d6fc6`，其版本树与独立验收冻结提交 `a8270ee89e6aa8eb839252ea2e32f8468a4b9441` 逐字节一致） |
-| 正式源码目录 | `versions/0.6.3/`（冻结只读） |
-| `source_content_fingerprint`（源码内容指纹） | `a8e099ca9ed3918fc677b555987538de39c13e16dc90eccfb2b4a8b2dc4cf301` |
-| `candidate_fingerprint`（66 文件，正式生产运行包） | `1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e` |
-| `rollback_fingerprint`（66 文件，生成检查包） | `54fa6a85845c3e69167b250cf29157ec88fd3cb63012dce752ab14d0aac151f7` |
-| 推荐安全回滚版本 | `0.6.2`（`candidate_fingerprint = 982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9`） |
-| 依赖锁定文件 | `versions/0.6.3/requirements.lock`（Python 3.12 / macOS arm64） |
+| 正式版本 / Tag / Release | **`v0.6.4`**（Tag `v0.6.4` 指向已验收 `main` 代码合并提交 `797edf4a0f6ae878c6791cc20b8339603286c80f`，其版本树与独立验收冻结提交 `84961dff6d61c2a9c689bb147b62e73c8c1a0182` 逐字节一致） |
+| 正式源码目录 | `versions/0.6.4/`（冻结只读） |
+| `source_content_fingerprint`（源码内容指纹） | `41e84f4ab907cd914e40460c207e91405cf0cbb08e96821cdd7653ee39133f2e` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `42ab3b4b5ea130e6d3474ea8a8a5ca4f09e5d299526d065a269dd920c25cb962` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `7f5cc8edf60a7336298a3da8bf9af663a1d0b5052025e096eca7b8eea2a541ce` |
+| 推荐安全回滚版本 | `0.6.3`（`candidate_fingerprint = 1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e`） |
+| 依赖锁定文件 | `versions/0.6.4/requirements.lock`（Python 3.12 / macOS arm64） |
 | 历史实验线（勿用于生产） | 根目录 `peters_mcp/` 仅为早期独立实验线，保留供查阅 |
 
 > **冻结与分离原则**：
-> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.3/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
-> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.6.3` 稳定指针更新提交与 `v0.6.3` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
+> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.4/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
+> 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；`v0.6.4` 稳定指针更新提交与 `v0.6.4` 业务代码合并提交/Tag 分开追踪，确保 Tag 始终绑定真实获验版本树。
 > 3. **正式版本 ≠ 全机全项目已验收**：每台主机的实际部署指纹、生效权限及真实 ChatGPT 验收状态由本机运行态快照与独立验收账本分别追踪。
 
 ---
@@ -171,13 +171,13 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
    PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
 
    # 2) 当前稳定运行包全量合成回归测试
-   cd versions/0.6.3 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
+   cd versions/0.6.4 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
    ```
 2. **日常故障定位顺序**：先看 `dashboard.html`（区分未授权 / 无样本 / 需重验 / 健康或同步异常 / 绿灯退化）-> 再用 `ops/mcp_ops.py inspect --profile ... --no-write` 检查活进程 PID、HTTP `401`、plist 漂移与 `lint` -> 必要时查看本机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`。隔离复现一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b`，绝不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。
 3. **公开仓库隐私红线**：严禁向 Git 提交任何本机个人绝对路径、真实业务项目 ID/标题/会话正文、真实域名/隧道 ID、凭据/Token/私钥、`__pycache__` 或主机私有验收回执；所有公开测试一律仅使用合成数据。
-4. **已登记的非阻断容量边界（`v0.6.3` 现状说明，不影响当前真实业务规模）**：
-   - **上游单项目元数据上限（`versions/0.6.3/peters_mcp/history.py`）**：自 `v0.6.2` 起已通过惰性逐页续扫闭合原 `v0.6.0` 登记的 P2-1（256 行 / 512 KiB 跨源聚合空查询截断）及大项目 `resource_exhausted` 截断问题；上游单项目 Codex SQLite 元数据快照仍保留 `MAX_CANDIDATES = 2048` / `MAX_METADATA_BYTES = 8 MiB` 安全边界，超过 2,048 条时诚实返回 `narrow_query_required`（显式关键词检索不受影响）。
-   - **P2-2 零命中统计提示截断（`versions/0.6.3/peters_mcp/agent_history.py`）**：当单项目历史超过 256 条且定向非空查询零命中时，`total_project_threads` / `browse_hint` 统计提示上限停留在 256（提示统计偏差，不影响实际线程发现）。
+4. **已登记的非阻断容量边界（`v0.6.4` 现状说明，不影响当前真实业务规模）**：
+   - **上游单项目元数据上限（`versions/0.6.4/peters_mcp/history.py`）**：自 `v0.6.2` 起已通过惰性逐页续扫闭合原 `v0.6.0` 登记的 P2-1（256 行 / 512 KiB 跨源聚合空查询截断）及大项目 `resource_exhausted` 截断问题；上游单项目 Codex SQLite 元数据快照仍保留 `MAX_CANDIDATES = 2048` / `MAX_METADATA_BYTES = 8 MiB` 安全边界，超过 2,048 条时诚实返回 `narrow_query_required`（显式关键词检索不受影响）。
+   - **P2-2 零命中统计提示截断（`versions/0.6.4/peters_mcp/agent_history.py`）**：当单项目历史超过 256 条且定向非空查询零命中时，`total_project_threads` / `browse_hint` 统计提示上限停留在 256（提示统计偏差，不影响实际线程发现）。
 
 ---
 
@@ -186,5 +186,5 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
 - 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
-- Gemini 接入与能力矩阵指南（受测主机已完成 Gemini Web 代表性读写与受测版本 Gemini for Mac 原生只读实测）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
-- 正式发布 Tag：`v0.6.3`（当前稳定基线，`27d5e95afd3131a2f58c1079068f80f89d9d6fc6`）、`v0.6.2`（推荐安全回滚基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（历史稳定基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）
+- Gemini 接入与能力矩阵指南（受测主机已完成 Gemini Web 与受测版本 Gemini for Mac 代表性核心读写及隔离探针边界取证）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
+- 正式发布 Tag：`v0.6.4`（当前稳定基线，`797edf4a0f6ae878c6791cc20b8339603286c80f`）、`v0.6.3`（推荐安全回滚基线，`27d5e95afd3131a2f58c1079068f80f89d9d6fc6`）、`v0.6.2`（历史稳定基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（历史稳定基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

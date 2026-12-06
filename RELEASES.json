@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.6.3",
+  "current_stable": "0.6.4",
   "releases": {
+    "0.6.4": {
+      "version": "0.6.4",
+      "status": "approved_production",
+      "tag": "v0.6.4",
+      "git_main_commit": "797edf4a0f6ae878c6791cc20b8339603286c80f",
+      "l4_frozen_commit": "84961dff6d61c2a9c689bb147b62e73c8c1a0182",
+      "version_dir": "versions/0.6.4",
+      "snapshot_id": "productized-four-source-history-0.6.4-candidate",
+      "source_content_fingerprint": "41e84f4ab907cd914e40460c207e91405cf0cbb08e96821cdd7653ee39133f2e",
+      "candidate_fingerprint": "42ab3b4b5ea130e6d3474ea8a8a5ca4f09e5d299526d065a269dd920c25cb962",
+      "rollback_fingerprint": "7f5cc8edf60a7336298a3da8bf9af663a1d0b5052025e096eca7b8eea2a541ce",
+      "payload_file_count": 66,
+      "recommended_rollback_version": "0.6.3",
+      "summary": "Unified linear-time home-shorthand (~/...) local path redaction and shell control-operator / quoted-argument boundary fidelity (Issue #22 follow-up: redacts ~/..., shell-escaped literals, and directly quoted path arguments including space-containing directories without extensions, while preserving unquoted shell operators, explicit sh -c/eval command tails, non-path tildes, relative paths, and web URLs), plus layered Gemini Web & Gemini for Mac core read/write evidence, wire-traced isolated file-probe platform boundary documentation, and per-host 14/18/27 tool surface SOP."
+    },
     "0.6.3": {
       "version": "0.6.3",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.6.3",
       "git_main_commit": "27d5e95afd3131a2f58c1079068f80f89d9d6fc6",
       "l4_frozen_commit": "a8270ee89e6aa8eb839252ea2e32f8468a4b9441",

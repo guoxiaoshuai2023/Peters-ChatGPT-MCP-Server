@@ -1,10 +1,10 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.3`](versions/0.6.3/AGENT_HISTORY.md)**（正式 Tag `v0.6.3`，`main` 代码合并提交 `27d5e95afd3131a2f58c1079068f80f89d9d6fc6`，独立验收冻结提交 `a8270ee89e6aa8eb839252ea2e32f8468a4b9441`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [Gemini 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.4`](versions/0.6.4/AGENT_HISTORY.md)**（正式 Tag `v0.6.4`，`main` 代码合并提交 `797edf4a0f6ae878c6791cc20b8339603286c80f`，独立验收冻结提交 `84961dff6d61c2a9c689bb147b62e73c8c1a0182`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [Gemini 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.3/`](versions/0.6.3/)**（`source_content_fingerprint` `a8e099ca9ed3918fc677b555987538de39c13e16dc90eccfb2b4a8b2dc4cf301`；正式生产候选包 `candidate_fingerprint` `1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e`；生成检查用回滚包 `rollback_fingerprint` `54fa6a85845c3e69167b250cf29157ec88fd3cb63012dce752ab14d0aac151f7`；推荐安全回滚版本 `v0.6.2` `candidate_fingerprint` `982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9`）。
-> - `v0.6.3` 从冻结的 `v0.6.2` 派生，通用闭合行内代码赋值（`HOME=...`、`--flag=...`）、中英文成对定界符与前向 POSIX `PATH` 列表（含长公有前缀、多段含空格私有目录、shell 复合表达式 `${...}`/`$(...)` 与相对/空分量）中的本机私有路径脱敏遗漏（Issue #22 后续），完整保真相对路径、网页链接与非 `file://` URI；并新增面向多客户端的 Gemini 远程接入支持（可选 `PETERS_MCP_SERVER_NAME` 多机名称区分、客户端中性候选 Markdown 文案、零依赖 Cloudflare Managed OAuth 注册助手 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py) 及 [`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)；受测主机已完成 Gemini Web 代表性读写、受测账号与版本的 Gemini for Mac 原生只读及 ChatGPT 共用入口代表性只读复验，Google 回调侧支持单条精确 URI），不触动既有 ChatGPT 回调与权限模型。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.4/`](versions/0.6.4/)**（`source_content_fingerprint` `41e84f4ab907cd914e40460c207e91405cf0cbb08e96821cdd7653ee39133f2e`；正式生产候选包 `candidate_fingerprint` `42ab3b4b5ea130e6d3474ea8a8a5ca4f09e5d299526d065a269dd920c25cb962`；生成检查用回滚包 `rollback_fingerprint` `7f5cc8edf60a7336298a3da8bf9af663a1d0b5052025e096eca7b8eea2a541ce`；推荐安全回滚版本 `v0.6.3` `candidate_fingerprint` `1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e`）。
+> - `v0.6.4` 从冻结的 `v0.6.3` 派生，将家目录简写路径（`~/...`）统一并入严格 $O(n)$ 线性时间脱敏管线，并补齐未引用 shell 控制符（`;`、`|`、`||`、`&&`、尾随 `&`、`&>`）、shell 转义字面字符（`\;`、`\|`、`\&`、`\ `、`\\`）、直接引用路径参数（含带空格与 `;`/`|`/`&` 的无扩展名目录）与显式 `sh -c`/`eval` 命令尾部的语义区分（Issue #22 后续），完整保真非路径波浪号、孤立 `~/`、相对路径与网页链接；同时在 [`GEMINI_CLIENT.md`](GEMINI_CLIENT.md) 与 [`MAINTAINING.md`](MAINTAINING.md) 分层归档受测主机正式 `v0.6.3` 上 Gemini Web 与 Gemini for Mac（`1.150.3.1601`）的代表性核心读写实证、隔离文件探针观察边界（保持 `file_export_tools.py` 既定 `2026-07-28` fail-closed 门控）及 14/18/27 工具分机部署规程。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
 > - **根目录 `peters_mcp/` 为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
 
 ---
@@ -126,7 +126,7 @@ PY
 
 在 ChatGPT 开启开发者模式，添加你的远程 MCP 地址 `https://mcp.example.com/mcp` 并完成 OAuth，然后在对话中选择该工具。入口可能随界面更新而变化，参见 [OpenAI 官方开发者模式说明](https://developers.openai.com/api/docs/guides/developer-mode)。启用候选保存时，将客户端权限设为读取可用、写入需要逐次确认。
 
-如需在同一套远程 MCP 服务、Cloudflare Tunnel 与权限策略上接入 **Gemini Web**（已端到端实测通过；**Gemini for Mac** 原生入口已核实，远程调用待桌面端恢复后复验），参见 [Gemini 标准接入与能力矩阵指南](GEMINI_CLIENT.md) 及零外部依赖 OAuth 辅助脚本 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)。
+如需在同一套远程 MCP 服务、Cloudflare Tunnel 与权限策略上接入 **Gemini Web** 与 **Gemini for Mac**（受测主机与受测版本 `1.150.3.1601` 已完成代表性核心读写实测，原件二进制导出与附件回存边界详见能力矩阵），参见 [Gemini 标准接入与能力矩阵指南](GEMINI_CLIENT.md) 及零外部依赖 OAuth 辅助脚本 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)。
 
 可以这样提问：
 

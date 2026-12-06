@@ -106,6 +106,38 @@ class TestV063InlineCodeLocalPathRedaction(unittest.TestCase):
                 "export PATH=\"/Applications/Example Tool/bin:[REDACTED LOCAL PATH]:$PATH\" && echo ok",
             ),
             (
+                "export PATH=\"${PATH:-/Users/alice/probe/bin}:/usr/bin\"",
+                "export PATH=\"${PATH:-[REDACTED LOCAL PATH]}:/usr/bin\"",
+            ),
+            (
+                "export PATH=\"${PATH:-/Users/alice/Research and Development/bin}:/usr/bin\"",
+                "export PATH=\"${PATH:-[REDACTED LOCAL PATH]}:/usr/bin\"",
+            ),
+            (
+                "PATH=\"$(dirname /Users/alice/probe/bin):$PATH\"",
+                "PATH=\"$(dirname [REDACTED LOCAL PATH]):$PATH\"",
+            ),
+            (
+                "PATH=\"$(dirname '/Users/alice/Research and Development/bin'):$PATH\"",
+                "PATH=\"$(dirname '[REDACTED LOCAL PATH]'):$PATH\"",
+            ),
+            (
+                "PATH=${PATH}:/Users/alice/SDK:bin::/usr/bin",
+                "PATH=${PATH}:[REDACTED LOCAL PATH]:bin::/usr/bin",
+            ),
+            (
+                "PATH=\"${PATH}\":/Users/alice/SDK:bin::/usr/bin",
+                "PATH=\"${PATH}\":[REDACTED LOCAL PATH]:bin::/usr/bin",
+            ),
+            (
+                "PATH=\"${PATH}\":\"/Users/alice/Research and Development/bin\":bin::/usr/bin",
+                "PATH=\"${PATH}\":\"[REDACTED LOCAL PATH]\":bin::/usr/bin",
+            ),
+            (
+                "`PATH=\"${PATH}\":/Users/alice/SDK:bin::/usr/bin`",
+                "`PATH=\"${PATH}\":[REDACTED LOCAL PATH]:bin::/usr/bin`",
+            ),
+            (
                 "参数「WORKDIR=/Users/alice/Research and Development」。",
                 "参数「WORKDIR=[REDACTED LOCAL PATH]」。",
             ),

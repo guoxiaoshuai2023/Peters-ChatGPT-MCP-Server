@@ -119,6 +119,12 @@ _SAFE_LOCAL_PATH_SCAN = re.compile(
     rf"|(?P<pathlist>{_PATH_LIST_ENV_PATTERN})"
     rf"|(?P<local>{ABS_PATH.pattern})",
 )
+_SAFE_LOCAL_PATH_SCAN_PLAIN = re.compile(
+    rf"(?P<web>(?i:https?://)[^{_PATH_STOP}]+)"
+    rf"|(?P<relcode>`(?!/)[^{_RELCODE_STOP}]+`)"
+    rf"|(?P<local>{ABS_PATH.pattern})",
+)
+_LOCAL_ROOT_SUBSTRS = tuple(root.lstrip("/") + "/" for root in _LOCAL_PREFIXES)
 _SPACED_DIR_CONT = re.compile(
     rf"(?P<words>(?: +(?![-/])[^{_SPACED_WORD_STOP}]+){{1,6}})"
     rf"(?P<tail>/(?!/){_LOCAL_PATH_BODY})"
@@ -290,48 +296,268 @@ def _valid_delim_opener(value, open_idx):
 
 
 def _find_delim_opener(value, start):
-    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag=/label: prefix."""
+    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag=/label:/${VAR:- prefix."""
     if start <= 0:
         return -1
     if value[start - 1] in _DELIM_PAIRS:
         return start - 1
-    if value[start - 1] in ("=", ":"):
+    if value[start - 1] in ("=", ":", "-", "+", "?"):
         idx = start - 2
         limit = max(0, start - 1 - _MAX_ASSIGN_KEY_LEN)
         while (
             idx >= limit
             and value[idx] not in _DELIM_PAIRS
             and value[idx] not in _DELIM_CLOSERS
+            and value[idx] != "{"
             and not value[idx].isspace()
         ):
             idx -= 1
-        if idx >= 0 and idx < start - 2 and value[idx] in _DELIM_PAIRS:
+        if idx >= 1 and value[idx - 1:idx + 1] == "${":
+            return idx
+        if value[start - 1] in ("=", ":") and idx >= 0 and idx < start - 2 and value[idx] in _DELIM_PAIRS:
             return idx
     return -1
 
 
+def _scan_unquoted_path_list_end(value, eq_end, line_end, no_close_on_line):
+    """Scan forward across an unquoted shell PATH value, preserving matched ${...}, $(...), and component quotes."""
+    i = eq_end
+    brace_depth = 0
+    paren_depth = 0
+    quote = None
+    while i < line_end:
+        ch = value[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            if ch not in no_close_on_line:
+                if value.find(ch, i + 1, line_end) >= 0:
+                    quote = ch
+                    i += 1
+                    continue
+                no_close_on_line.add(ch)
+            break
+        if ch == "$" and i + 1 < line_end and value[i + 1] == "{":
+            if "}" not in no_close_on_line:
+                if value.find("}", i + 2, line_end) >= 0:
+                    brace_depth += 1
+                    i += 2
+                    continue
+                no_close_on_line.add("}")
+            break
+        if ch == "$" and i + 1 < line_end and value[i + 1] == "(":
+            if ")" not in no_close_on_line:
+                if value.find(")", i + 2, line_end) >= 0:
+                    paren_depth += 1
+                    i += 2
+                    continue
+                no_close_on_line.add(")")
+            break
+        if brace_depth > 0:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            i += 1
+            continue
+        if paren_depth > 0:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            i += 1
+            continue
+        if _PATH_LIST_UNQUOTED_STOP.match(ch) is not None:
+            break
+        i += 1
+    return i
+
+
+def _split_path_list_members(rhs, *, track_quotes):
+    """Split a POSIX PATH string on ':' outside ${...}, $(...), optional quotes, and URI '://' schemes."""
+    members = []
+    start = 0
+    n = len(rhs)
+    brace_depth = 0
+    paren_depth = 0
+    quote = None
+    i = 0
+    while i < n:
+        ch = rhs[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if track_quotes and ch in ('"', "'"):
+            if rhs.find(ch, i + 1) >= 0:
+                quote = ch
+            i += 1
+            continue
+        if not track_quotes and ch == "'":
+            if rhs.find("'", i + 1) >= 0:
+                quote = "'"
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and rhs[i + 1] == "{":
+            brace_depth += 1
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and rhs[i + 1] == "(":
+            paren_depth += 1
+            i += 2
+            continue
+        if brace_depth > 0:
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            i += 1
+            continue
+        if paren_depth > 0:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            i += 1
+            continue
+        if ch == ":":
+            is_uri_scheme = (
+                i + 2 < n
+                and rhs[i + 1:i + 3] == "//"
+                and i > start
+                and (rhs[i - 1].isalnum() or rhs[i - 1] in "_+.-")
+            )
+            if not is_uri_scheme:
+                members.append(rhs[start:i])
+                start = i + 1
+        i += 1
+    members.append(rhs[start:])
+    return members
+
+
+def _redact_local_paths_plain(value):
+    """Run the standard web/relcode/local redactor without re-entering PATH-list parsing."""
+    if not any(sub in value for sub in _LOCAL_ROOT_SUBSTRS):
+        return value
+    parts = []
+    pos = 0
+    n = len(value)
+    line_end = n
+    no_close_on_line = set()
+    while True:
+        match = _SAFE_LOCAL_PATH_SCAN_PLAIN.search(value, pos)
+        if match is None:
+            parts.append(value[pos:])
+            break
+        m_start = match.start()
+        m_end = match.end()
+        if match.group("local") is None:
+            parts.append(value[pos:m_end])
+            pos = m_end
+        else:
+            parts.append(value[pos:m_start])
+            parts.append("[REDACTED LOCAL PATH]")
+            pos = _extend_spaced_local_path(value, m_start, m_end, line_end, no_close_on_line)
+    return "".join(parts)
+
+
+def _redact_path_list_member(member, *, inner_quoted, is_last):
+    """Redact one colon-separated PATH member: literal private paths directly, compound expressions via plain scan."""
+    if len(member) >= 2 and member[0] in ('"', "'") and member[-1] == member[0] and member[0] not in member[1:-1]:
+        inner = member[1:-1]
+        if _PATH_LIST_PRIVATE_MEMBER.match(inner) is not None:
+            return member[0] + "[REDACTED LOCAL PATH]" + member[-1], True
+        return member[0] + _redact_local_paths_plain(inner) + member[-1], False
+    if _PATH_LIST_PRIVATE_MEMBER.match(member) is not None:
+        if not inner_quoted and is_last and " " in member:
+            sp = member.find(" ")
+            tail = member[sp:]
+            words = tail.split()
+            has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(member, sp, len(member))
+            if (
+                words
+                and not has_slash_or_ext
+                and (
+                    words[0].casefold() in _QUOTED_PREDICATE_STARTERS
+                    or (words[0] and words[0][0] in _QUOTED_PREDICATE_STARTERS)
+                )
+            ):
+                return "[REDACTED LOCAL PATH]" + tail, True
+        return "[REDACTED LOCAL PATH]", True
+    return _redact_local_paths_plain(member), False
+
+
+def _find_shell_quote_close(value, quote_idx, line_end):
+    """Find closing shell quote matching value[quote_idx], skipping nested ${...} and $(...) in double quotes."""
+    quote = value[quote_idx]
+    if quote == "'":
+        return value.find("'", quote_idx + 1, line_end)
+    i = quote_idx + 1
+    brace_depth = 0
+    paren_depth = 0
+    nested_quote = None
+    while i < line_end:
+        ch = value[i]
+        if nested_quote is not None:
+            if ch == nested_quote:
+                nested_quote = None
+            i += 1
+            continue
+        if ch == "$" and i + 1 < line_end and value[i + 1] == "{":
+            brace_depth += 1
+            i += 2
+            continue
+        if ch == "$" and i + 1 < line_end and value[i + 1] == "(":
+            paren_depth += 1
+            i += 2
+            continue
+        if brace_depth > 0 or paren_depth > 0:
+            if ch in ('"', "'"):
+                nested_quote = ch
+            elif ch == "{" and brace_depth > 0:
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == "(" and paren_depth > 0:
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            i += 1
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return -1
+
+
 def _redact_path_list_assignment(value, m_start, eq_end, line_end, no_close_on_line):
-    """Forward-scan a recognizable POSIX PATH-list assignment and redact each private colon member."""
-    inner_quoted = eq_end < line_end and value[eq_end] in ('"', "'")
+    """Forward-scan a recognizable POSIX PATH-list assignment and redact each private or compound colon member."""
+    inner_quoted = False
     val_start = eq_end
     val_end = eq_end
     closing_end = eq_end
     delimited = False
 
-    if inner_quoted:
+    if eq_end < line_end and value[eq_end] in ('"', "'"):
         quote = value[eq_end]
-        if quote not in no_close_on_line:
-            found = value.find(quote, eq_end + 1, line_end)
-            if found < 0:
-                no_close_on_line.add(quote)
-            else:
-                val_start = eq_end + 1
-                val_end = found
-                closing_end = found + 1
-                delimited = True
-        if not delimited:
+        if quote in no_close_on_line:
             return value[m_start:eq_end], eq_end
-    elif m_start > 0 and _valid_delim_opener(value, m_start - 1):
+        found = _find_shell_quote_close(value, eq_end, line_end)
+        if found < 0:
+            no_close_on_line.add(quote)
+            return value[m_start:eq_end], eq_end
+        if not (found + 1 < line_end and value[found + 1] == ":"):
+            inner_quoted = True
+            val_start = eq_end + 1
+            val_end = found
+            closing_end = found + 1
+            delimited = True
+
+    if not delimited and m_start > 0 and _valid_delim_opener(value, m_start - 1):
         opener = value[m_start - 1]
         if opener not in no_close_on_line:
             closer = _DELIM_PAIRS[opener]
@@ -359,49 +585,35 @@ def _redact_path_list_assignment(value, m_start, eq_end, line_end, no_close_on_l
                 closing_end = val_end
 
     if not delimited:
-        stop_m = _PATH_LIST_UNQUOTED_STOP.search(value, eq_end, line_end)
         val_start = eq_end
-        val_end = line_end if stop_m is None else stop_m.start()
+        val_end = _scan_unquoted_path_list_end(value, eq_end, line_end, no_close_on_line)
         closing_end = val_end
         if val_end == val_start:
             return value[m_start:eq_end], eq_end
 
     rhs = value[val_start:val_end]
-    members = _PATH_LIST_SPLIT.split(rhs)
+    members = _split_path_list_members(rhs, track_quotes=not inner_quoted)
     out_members = []
-    last_was_private = False
+    last_was_bare_private = False
     last_member_start = val_start
     cursor = val_start
     for idx, member in enumerate(members):
         is_last = idx == len(members) - 1
-        if _PATH_LIST_PRIVATE_MEMBER.match(member) is not None:
-            if not inner_quoted and is_last and " " in member:
-                sp = member.find(" ")
-                tail = member[sp:]
-                words = tail.split()
-                has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(member, sp, len(member))
-                if (
-                    words
-                    and not has_slash_or_ext
-                    and (
-                        words[0].casefold() in _QUOTED_PREDICATE_STARTERS
-                        or (words[0] and words[0][0] in _QUOTED_PREDICATE_STARTERS)
-                    )
-                ):
-                    out_members.append("[REDACTED LOCAL PATH]" + tail)
-                else:
-                    out_members.append("[REDACTED LOCAL PATH]")
-            else:
-                out_members.append("[REDACTED LOCAL PATH]")
-            if is_last:
-                last_was_private = True
-                last_member_start = cursor
-        else:
-            out_members.append(member)
+        redacted_member, was_private = _redact_path_list_member(
+            member, inner_quoted=inner_quoted, is_last=is_last
+        )
+        out_members.append(redacted_member)
+        if is_last and was_private and not (len(member) >= 2 and member[0] in ('"', "'")):
+            last_was_bare_private = True
+            last_member_start = cursor
         cursor += len(member) + 1
 
-    if not delimited and last_was_private and closing_end < line_end and value[closing_end] == " ":
-        closing_end = _extend_spaced_local_path(value, last_member_start, closing_end, line_end, no_close_on_line)
+    if not delimited and last_was_bare_private and closing_end < line_end and value[closing_end] == " ":
+        orig_end = closing_end
+        ext_end = _extend_spaced_local_path(value, last_member_start, closing_end, line_end, no_close_on_line)
+        if ext_end > orig_end:
+            colon_cut = value.find(":", orig_end, ext_end)
+            closing_end = colon_cut if colon_cut >= 0 else ext_end
 
     prefix = value[m_start:val_start]
     suffix = value[val_end:closing_end] if inner_quoted else ""
@@ -410,13 +622,14 @@ def _redact_path_list_assignment(value, m_start, eq_end, line_end, no_close_on_l
 
 def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
     """Extend a matched local path across space-containing segments in bounded linear work."""
-    # 1. Explicitly delimited local paths (ASCII quotes/backticks, parens, CJK brackets/quotes),
+    # 1. Explicitly delimited local paths (ASCII quotes/backticks, parens, CJK brackets/quotes, ${...}),
     #    including delimited assignments such as `WORKDIR=<local-root>/My Project` or `--root=...`.
     open_idx = _find_delim_opener(value, start)
     if open_idx >= 0:
         opener = value[open_idx]
-        if _valid_delim_opener(value, open_idx) and opener not in no_close_on_line:
-            closer = _DELIM_PAIRS[opener]
+        is_shell_brace = opener == "{" and open_idx >= 1 and value[open_idx - 1] == "$"
+        if (is_shell_brace or _valid_delim_opener(value, open_idx)) and opener not in no_close_on_line:
+            closer = "}" if is_shell_brace else _DELIM_PAIRS[opener]
             search_limit = min(line_end, end + _MAX_DELIM_PATH_TAIL)
             close = value.find(closer, end, search_limit)
             if close < 0:

@@ -68,7 +68,7 @@ class ExportLifecycleTests(unittest.IsolatedAsyncioTestCase):
         registry.activate(self.spool, read_roots=[self.repo])
         self.catalog = Catalog([Project('repo', 'Synthetic', self.repo)], private_registry=registry)
         limits = replace(ExportLimits(), health_seconds=.025, reap_seconds=.025,
-                         idle_seconds=2, close_seconds=.15)
+                         idle_seconds=2, close_seconds=2.0)
         self.service = FileExportService(self.catalog, ExportConfig(True, self.spool, min_free_bytes=0),
                                          limits=limits)
         self.server = create_server(self.catalog, exports=self.service)

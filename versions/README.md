@@ -2,6 +2,16 @@
 
 **当前正式稳定维护基线：[`v0.6.3`](0.6.3/AGENT_HISTORY.md)**（正式 Tag `v0.6.3` 指向已验收 `main` 代码合并提交 `27d5e95afd3131a2f58c1079068f80f89d9d6fc6`，独立验收冻结提交 `a8270ee89e6aa8eb839252ea2e32f8468a4b9441`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
+**最新维护候选快照：[`0.6.4`](0.6.4/RELEASE_NOTES.md)**（从冻结的 `0.6.3` 派生，闭合 Issue #22 后续家目录简写路径 `~/...` 脱敏遗漏，并完成 Gemini Web & Gemini for Mac 核心读写全能力闭环与原件二进制传输平台边界实证文档化，待独立验收与正式晋升）：
+- **家目录简写路径（`~/...`）统一线性时间脱敏（`agent_history.py`）**：将 `~/...`（含 `~/.codex/...`、`~/Library/Application Support/...`、`~/Documents/...`、中英文紧贴、行内代码 `` `~/...` ``、成对定界符、CLI/环境变量赋值与 POSIX `PATH` 列表分量）统一并入既有 `ABS_PATH`、`_PATH_LIST_PRIVATE_MEMBER`、`_SAFE_LOCAL_PATH_SCAN*` 与 `_extend_spaced_local_path` 管线，零额外分支、严格 $O(n)$ 线性时间，同时完整保真非路径波浪号（`10~20`、`~50%`、`~1/2`、`com~apple~CloudDocs`）、孤立 `~/` 接空白/标点、相对路径与网页链接；服务端通告版本升至 `0.6.4`。
+- **Gemini Web & Gemini for Mac 全能力闭环与平台边界实证（`GEMINI_CLIENT.md`、`MAINTAINING.md`）**：补齐受测主机 Gemini for Mac（`1.150.3.1601`）核心读写全链路实测（Codex 多页发现与全页读取、AntiGravity 完整逐条分页读取并闭合原 `18 vs 19` 展示计数差、Codeg/DeepSeek 零样本核实、原生确认卡片下候选 Markdown `不允许 / 允许一次` 字节级三方 SHA-256 闭环）；在隔离 Dev 探针中对 Gemini Web（`4 Neon` / `4 Carbon`）与 Gemini for Mac 逐一实证原件二进制导出与生成附件回存的平台硬限制（0 次 `resources/*` 调用、丢弃 `ImageContent`/`TextResourceContents`、`BlobResourceContents` 仅倾倒原始 Base64 文本且 4 MB 即中止轮次、无 `openai/fileParams` 且 Python Base64 回传触发护栏），明确保留 `file_export_tools.py` fail-closed 门控，并在 `MAINTAINING.md` 固化 14 工具 vs 27 工具分机配置模型与研发中心隔离 27 工具验证规程。[候选构建清单](0.6.4/BUILD_SPEC.json)
+
+| `v0.6.4` 候选固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `9f02bad7c8844bdfc3861bd4bbe1e4a6454c919be39bb6abcb525a3b5bc83a0d` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `49f895a0f71dfd642a086ca99ec1f8b1af988e6a0540f1306bc27f8ad81b1403` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `4d55f9e3d2399538749080491aa2c83f2c124a8fa7e64fccc6cbb8f65c68d500` |
+
 **当前正式版本快照：[`0.6.3`](0.6.3/AGENT_HISTORY.md)**（从冻结的 `0.6.2` 派生，通用闭合 Issue #22 后续行内代码赋值与 `PATH` 列表本机路径脱敏遗漏，并新增面向多客户端的 Gemini Web 正式接入支持，源码保持冻结不变）：
 - **行内代码赋值、中英文成对定界符与前向 POSIX `PATH` 列表本机路径脱敏（`agent_history.py`）**：收窄 `_SAFE_LOCAL_PATH_SCAN` 的 `relcode` 分支至单个不含空格的相对路径片段并统一由 `_redact_local_paths_plain` / `_redact_path_list_assignment` 在严格 $O(n)$ 时间内处理；完整脱敏反引号环境/参数赋值（如 `` `HOME=...` ``、`` `--root=...` ``）、中英文成对定界符包裹的含空格私有路径以及包含长公有前缀、多段含空格私有目录、shell 复合表达式（`${...}` / `$(...)` 任意嵌套）与相对/空分量的 `PATH` 列表，同时完整保真真实相对路径、公有 `PATH` 分量、网页 `http://`/`https://` 链接、非 `file://` URI（如 `s3://`）及行号/时间戳。
 - **多客户端支持（Gemini Web 已端到端实测通过，Gemini for Mac 原生入口已核实、远程调用待端侧恢复后验证；`server.py`、`candidates.py`、`deployment/register_gemini_oauth_client.py`、`GEMINI_CLIENT.md`）**：新增可选环境变量 `PETERS_MCP_SERVER_NAME`（默认 `"Peters ChatGPT MCP Server"`，不改 `ProgramArguments` / `access.local.json` 且向下回滚兼容）；将候选 Markdown 落盘来源与写操作确认提示泛化为客户端中性表达（保留 `readOnlyHint=false` 与预览票据绑定，并明确建议在 Gemini 保持 `始终询问 / 允许一次` 而非 `始终允许`）；提供零依赖 Cloudflare Managed OAuth 探测与 RFC 7591 注册助手及五类能力矩阵文档，不触动既有 ChatGPT 入口与权限模型。

@@ -155,6 +155,10 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - **`v2` 主机**：使用 `peters_mcp.agent_history_admin preview` 生成预览与 `preview_sha256` -> Owner 确认 diff -> 执行 `activate` -> 立即运行 `ops/mcp_ops.py refresh`。
 - **`v1` 主机**：按既有受控流程审阅并更新对应私有配置 -> 使用 `--check` 校验 -> 如变更启动参数则按需 origin-only 重启 -> 立即运行 `ops/mcp_ops.py refresh`。
 - **另一台主机更新快照后**：在本机运行 `ops/mcp_ops.py render --profile "$BASE/private/host-profile.local.json"`（或 `refresh`），即可同步最新 iCloud 状态重绘双机看板。正式机器的离线写操作与跨机 `record` 必须提供执行主机的 `--profile`（或已核验的本机输出目录，跨机目标 `--host-id` 绝不充当写入机边界证明），仅有对端快照不会放行未归属本机的写入。
+- **分机工具面差异（如 14 工具最小权限主机 vs 27 工具全能力主机）与研发隔离全量验证**：
+  - 同一正式版本（同一 `candidate_fingerprint`）天然包含全部 27 个产品工具；各主机实际暴露的工具数由本机私有部署配置显式决定——默认最小权限主机（`--file-inspection-only` 且 `original-exports` 关闭）暴露 **14 个核心工具**（项目/worktree/文件、多 Agent 历史、候选 Markdown 与只读文件写能力查询），显式启用 `native_file_save`（+4 工具）与 `original_export` + `chunked_export`（+9 工具）的主机暴露 **27 个完整工具**。
+  - **路径隔离硬约束（`validate_infrastructure_scope`）**：启用 `native_file_save` 或原件导出/分片时，`private-infrastructure/control` 与全部 `spool_roots` **不得与任何已授权项目根目录存在包含/重叠关系**（否则触发 `private_root_overlap` 拒启）。因此若某台主机将其服务工作区本身纳入了已授权项目根，除非经 Owner 明确授权将控制与暂存目录迁出所有项目根之外（例如本机 `~/Library/Application Support/<service-private>/` 同卷规范路径），否则应保持 14 工具最小权限配置不变。
+  - **研发中心隔离全能力验证**：核心研发主机无需放宽正式生产权限，即可在**所有已授权项目根之外且位于同一文件系统卷的解析后规范临时目录**中初始化隔离控制/暂存沙箱，使用同一正式版本源码完整拉起并验证全部 27 个 MCP 工具的注册与契约（含 `bootstrap_file_service`、`file_tools`、`file_export_tools`）。
 
 ---
 

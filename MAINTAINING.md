@@ -5,7 +5,7 @@
 > **长期产品原则与 Agent 底层指令**：[`AGENTS.md`](AGENTS.md)（研发集中于 Mac mini、部署分散于各使用端；使用端通过 GitHub Issue 反馈真实缺陷，不卷入核心研发与中间候选循环）
 > **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
-> **Gemini Web / Mac 标准接入与能力矩阵**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（复用同一套 Cloudflare Managed OAuth 远程入口与权限策略）
+> **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（Gemini Web 已端到端实测通过，Gemini for Mac 原生入口已核实、远程调用待验证；复用同一套 Cloudflare Managed OAuth 远程入口与权限策略）
 > **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）
 
 ---
@@ -182,5 +182,5 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
 - 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
-- Gemini Web / Mac 标准接入与能力矩阵指南：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
+- Gemini 接入与能力矩阵指南（Gemini Web 已实测，Gemini for Mac 远程调用待验证）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
 - 正式发布 Tag：`v0.6.2`（当前稳定基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（推荐安全回滚基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

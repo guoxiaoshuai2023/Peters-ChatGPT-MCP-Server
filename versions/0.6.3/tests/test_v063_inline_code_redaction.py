@@ -50,6 +50,34 @@ class TestV063InlineCodeLocalPathRedaction(unittest.TestCase):
                 "运行 `PATH=[REDACTED LOCAL PATH]:$PATH` 与 `-v [REDACTED LOCAL PATH]:/workspace:ro`",
             ),
             (
+                "`PATH=/Users/alice/My Tools:/Users/alice/Research and Development:/usr/bin`",
+                "`PATH=[REDACTED LOCAL PATH]:[REDACTED LOCAL PATH]:/usr/bin`",
+            ),
+            (
+                "`PATH=\"/Users/alice/My Tools:/Users/alice/Research and Development:/usr/bin\"`",
+                "`PATH=\"[REDACTED LOCAL PATH]:[REDACTED LOCAL PATH]:/usr/bin\"`",
+            ),
+            (
+                "`PATH=/Users/alice/bin:bin:tools/bin:/usr/bin`",
+                "`PATH=[REDACTED LOCAL PATH]:bin:tools/bin:/usr/bin`",
+            ),
+            (
+                "`PATH=/Users/alice/bin:node_modules/.bin:$PATH`",
+                "`PATH=[REDACTED LOCAL PATH]:node_modules/.bin:$PATH`",
+            ),
+            (
+                "`PATH=/Users/alice/bin::/usr/bin`",
+                "`PATH=[REDACTED LOCAL PATH]::/usr/bin`",
+            ),
+            (
+                "目录「PATH=/Users/alice/My Tools:node_modules/.bin:/Users/alice/Research and Development:/usr/bin」",
+                "目录「PATH=[REDACTED LOCAL PATH]:node_modules/.bin:[REDACTED LOCAL PATH]:/usr/bin」",
+            ),
+            (
+                "PATH=/Users/alice/bin:/usr/bin Log: /Users/alice/logs/2026-12-05T10:30:00.jsonl",
+                "PATH=[REDACTED LOCAL PATH]:/usr/bin Log: [REDACTED LOCAL PATH]",
+            ),
+            (
                 "参数「WORKDIR=/Users/alice/Research and Development」。",
                 "参数「WORKDIR=[REDACTED LOCAL PATH]」。",
             ),

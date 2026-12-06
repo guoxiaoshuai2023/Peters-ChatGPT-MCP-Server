@@ -1,6 +1,6 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.2`](versions/0.6.2/AGENT_HISTORY.md)**（正式 Tag `v0.6.2`，`main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [Gemini Web / Mac 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.2`](versions/0.6.2/AGENT_HISTORY.md)**（正式 Tag `v0.6.2`，`main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [Gemini 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
 > - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.2/`](versions/0.6.2/)**（`source_content_fingerprint` `b7fd26d671569dfeab27863ce299af4591dbebdb918a0bcd292cec7197f930a5`；正式生产候选包 `candidate_fingerprint` `982e376d53f248c85c52d94b71eda3b9b0d5266210eebb5961a412b93366c7d9`；生成检查用回滚包 `rollback_fingerprint` `724c85a6d259b9b5778be7d84d1877a23c51785e6a2c843b056b4f3ebbe2386a`；推荐安全回滚版本 `v0.6.1` `candidate_fingerprint` `83bbd45a5878064750a0c6e3cc298d616ea523ba8a3a92da9808c5a4da88b94e`）。
@@ -126,7 +126,7 @@ PY
 
 在 ChatGPT 开启开发者模式，添加你的远程 MCP 地址 `https://mcp.example.com/mcp` 并完成 OAuth，然后在对话中选择该工具。入口可能随界面更新而变化，参见 [OpenAI 官方开发者模式说明](https://developers.openai.com/api/docs/guides/developer-mode)。启用候选保存时，将客户端权限设为读取可用、写入需要逐次确认。
 
-如需在同一套远程 MCP 服务、Cloudflare Tunnel 与权限策略上接入 **Gemini Web** 与 **Gemini for Mac**，参见 [Gemini 标准接入与能力矩阵指南](GEMINI_CLIENT.md) 及零外部依赖 OAuth 辅助脚本 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)。
+如需在同一套远程 MCP 服务、Cloudflare Tunnel 与权限策略上接入 **Gemini Web**（已端到端实测通过；**Gemini for Mac** 原生入口已核实，远程调用待桌面端恢复后复验），参见 [Gemini 标准接入与能力矩阵指南](GEMINI_CLIENT.md) 及零外部依赖 OAuth 辅助脚本 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)。
 
 可以这样提问：
 

@@ -93,9 +93,30 @@ ABS_PATH = re.compile(
     + "|".join(re.escape(root.lstrip("/") + "/") for root in _LOCAL_PREFIXES)
     + rf"){_LOCAL_PATH_BODY}",
 )
+_PATH_LIST_ENV_PATTERN = (
+    r"(?<![A-Za-z0-9_])"
+    r"(?:PATH|CDPATH|CLASSPATH|FPATH|GOPATH|INFOPATH|LUA_PATH|MANPATH|MODULEPATH|"
+    r"NODE_PATH|PERL5LIB|PKG_CONFIG_PATH|PYTHONPATH|RUBYLIB|TEXINPUTS|"
+    r"LD_LIBRARY_PATH|LD_RUN_PATH|CMAKE_PREFIX_PATH|"
+    r"DYLD_(?:FALLBACK_)?(?:FRAMEWORK|LIBRARY)_PATH|"
+    r"XDG_(?:CONFIG|DATA)_DIRS|"
+    r"[A-Z][A-Z0-9_]*_(?:PATHS|DIRS|LIBRARY_PATH|FRAMEWORK_PATH|PREFIX_PATH|MODULE_PATH))"
+    r"="
+)
+_PATH_LIST_SPLIT = re.compile(r"(?<![A-Za-z0-9_+.-]):|:(?!//)")
+_PATH_LIST_PRIVATE_MEMBER = re.compile(
+    r"^(?:(?i:file://(?:localhost)?)/+|/+)(?:"
+    + "|".join(re.escape(root.lstrip("/") + "/") for root in _LOCAL_PREFIXES)
+    + r")(?=\S)"
+)
+_PATH_LIST_OUTER_BREAK = re.compile(
+    r"(?:&&|\|\||[;|><]|\$\(|`|, |[\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]| +(?i:https?://))"
+)
+_PATH_LIST_UNQUOTED_STOP = re.compile(rf"[\s`\x22'<>\])}};&|{_CJK_TRAILING_PUNCT}]")
 _SAFE_LOCAL_PATH_SCAN = re.compile(
     rf"(?P<web>(?i:https?://)[^{_PATH_STOP}]+)"
     rf"|(?P<relcode>`(?!/)[^{_RELCODE_STOP}]+`)"
+    rf"|(?P<pathlist>{_PATH_LIST_ENV_PATTERN})"
     rf"|(?P<local>{ABS_PATH.pattern})",
 )
 _SPACED_DIR_CONT = re.compile(
@@ -126,16 +147,6 @@ _SPACED_QUOTED_BREAK = re.compile(
 _SPACED_CLI_FLAG = re.compile(r" +-[A-Za-z-]")
 _SPACED_NEXT_ASSIGN = re.compile(r" +(?:-+[A-Za-z][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*)=")
 _SPACED_COLON_PATH_SEP = re.compile(r":(?=[/.~$:])")
-_PATH_LIST_ENV_VAR = re.compile(
-    r"^(?:"
-    r"PATH|CDPATH|CLASSPATH|FPATH|GOPATH|INFOPATH|LUA_PATH|MANPATH|MODULEPATH|"
-    r"NODE_PATH|PERL5LIB|PKG_CONFIG_PATH|PYTHONPATH|RUBYLIB|TEXINPUTS|"
-    r"LD_LIBRARY_PATH|LD_RUN_PATH|CMAKE_PREFIX_PATH|"
-    r"DYLD_(?:FALLBACK_)?(?:FRAMEWORK|LIBRARY)_PATH|"
-    r"XDG_(?:CONFIG|DATA)_DIRS|"
-    r"[A-Z][A-Z0-9_]*_(?:PATHS|DIRS|LIBRARY_PATH|FRAMEWORK_PATH|PREFIX_PATH|MODULE_PATH)"
-    r")$"
-)
 _MAX_ASSIGN_KEY_LEN = 64
 _DELIM_PAIRS = {
     '"': '"',
@@ -264,44 +275,22 @@ def _segment_ends_with_file_ext(value, seg_start, seg_end):
     return value[dot + 1:seg_end].casefold() in _SPACED_FILE_EXTS
 
 
-def _is_path_list_start(value, start):
-    """Return True when a local path sits inside a recognizable POSIX colon-separated PATH assignment."""
-    if start <= 0:
+def _valid_delim_opener(value, open_idx):
+    opener = value[open_idx]
+    if opener not in _DELIM_PAIRS:
         return False
-    prev = value[start - 1]
-    if prev in ('"', "'") and start >= 2 and value[start - 2] == "=":
-        eq_idx = start - 2
-    elif prev == "=":
-        eq_idx = start - 1
-    elif prev == ":":
-        idx = start - 2
-        limit = max(0, start - 1 - _MAX_ASSIGN_KEY_LEN)
-        eq_idx = -1
-        while idx >= limit and not value[idx].isspace():
-            ch = value[idx]
-            if ch == "=":
-                eq_idx = idx
-                break
-            if ch in _DELIM_PAIRS and not (ch in ('"', "'") and idx > 0 and value[idx - 1] == "="):
-                break
-            if ch in _DELIM_CLOSERS and ch not in ('"', "'"):
-                break
-            idx -= 1
-        if eq_idx < 0:
-            return False
-    else:
-        return False
-    key_end = eq_idx
-    idx = key_end - 1
-    limit = max(0, key_end - _MAX_ASSIGN_KEY_LEN)
-    while idx >= limit and ((value[idx].isascii() and value[idx].isalnum()) or value[idx] == "_"):
-        idx -= 1
-    key = value[idx + 1:key_end]
-    return bool(key) and _PATH_LIST_ENV_VAR.fullmatch(key) is not None
+    return (
+        opener not in _SYMMETRIC_DELIMS
+        or open_idx == 0
+        or not (
+            (value[open_idx - 1].isascii() and value[open_idx - 1].isalnum())
+            or value[open_idx - 1] in "_./"
+        )
+    )
 
 
 def _find_delim_opener(value, start):
-    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag=/PATH:... prefix."""
+    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag=/label: prefix."""
     if start <= 0:
         return -1
     if value[start - 1] in _DELIM_PAIRS:
@@ -321,90 +310,150 @@ def _find_delim_opener(value, start):
     return -1
 
 
-def _extend_spaced_local_path(
-    value,
-    start,
-    end,
-    line_end,
-    no_close_on_line,
-    *,
-    in_path_list=False,
-    active_delim=None,
-):
-    """Extend a matched local path across space-containing segments in bounded linear work.
+def _redact_path_list_assignment(value, m_start, eq_end, line_end, no_close_on_line):
+    """Forward-scan a recognizable POSIX PATH-list assignment and redact each private colon member."""
+    inner_quoted = eq_end < line_end and value[eq_end] in ('"', "'")
+    val_start = eq_end
+    val_end = eq_end
+    closing_end = eq_end
+    delimited = False
 
-    Returns (new_pos, next_active_delim) where next_active_delim is (open_idx, full_close_idx)
-    when the match stayed inside an explicitly delimited span.
-    """
+    if inner_quoted:
+        quote = value[eq_end]
+        if quote not in no_close_on_line:
+            found = value.find(quote, eq_end + 1, line_end)
+            if found < 0:
+                no_close_on_line.add(quote)
+            else:
+                val_start = eq_end + 1
+                val_end = found
+                closing_end = found + 1
+                delimited = True
+        if not delimited:
+            return value[m_start:eq_end], eq_end
+    elif m_start > 0 and _valid_delim_opener(value, m_start - 1):
+        opener = value[m_start - 1]
+        if opener not in no_close_on_line:
+            closer = _DELIM_PAIRS[opener]
+            found = value.find(closer, eq_end, line_end)
+            if found < 0:
+                no_close_on_line.add(opener)
+            else:
+                val_start = eq_end
+                val_end = found
+                delimited = True
+                rhs_raw = value[val_start:val_end]
+                cut = None
+                for rx in (_SPACED_NEXT_ASSIGN, _PATH_LIST_OUTER_BREAK):
+                    m = rx.search(rhs_raw)
+                    if m is not None and (cut is None or m.start() < cut):
+                        cut = m.start()
+                flag_m = _SPACED_CLI_FLAG.search(rhs_raw)
+                if flag_m is not None and "/" not in rhs_raw[flag_m.start():] and ":" not in rhs_raw[flag_m.start():]:
+                    if cut is None or flag_m.start() < cut:
+                        cut = flag_m.start()
+                if cut is not None:
+                    val_end = val_start + cut
+                    while val_end > val_start and value[val_end - 1] == " ":
+                        val_end -= 1
+                closing_end = val_end
+
+    if not delimited:
+        stop_m = _PATH_LIST_UNQUOTED_STOP.search(value, eq_end, line_end)
+        val_start = eq_end
+        val_end = line_end if stop_m is None else stop_m.start()
+        closing_end = val_end
+        if val_end == val_start:
+            return value[m_start:eq_end], eq_end
+
+    rhs = value[val_start:val_end]
+    members = _PATH_LIST_SPLIT.split(rhs)
+    out_members = []
+    last_was_private = False
+    last_member_start = val_start
+    cursor = val_start
+    for idx, member in enumerate(members):
+        is_last = idx == len(members) - 1
+        if _PATH_LIST_PRIVATE_MEMBER.match(member) is not None:
+            if not inner_quoted and is_last and " " in member:
+                sp = member.find(" ")
+                tail = member[sp:]
+                words = tail.split()
+                has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(member, sp, len(member))
+                if (
+                    words
+                    and not has_slash_or_ext
+                    and (
+                        words[0].casefold() in _QUOTED_PREDICATE_STARTERS
+                        or (words[0] and words[0][0] in _QUOTED_PREDICATE_STARTERS)
+                    )
+                ):
+                    out_members.append("[REDACTED LOCAL PATH]" + tail)
+                else:
+                    out_members.append("[REDACTED LOCAL PATH]")
+            else:
+                out_members.append("[REDACTED LOCAL PATH]")
+            if is_last:
+                last_was_private = True
+                last_member_start = cursor
+        else:
+            out_members.append(member)
+        cursor += len(member) + 1
+
+    if not delimited and last_was_private and closing_end < line_end and value[closing_end] == " ":
+        closing_end = _extend_spaced_local_path(value, last_member_start, closing_end, line_end, no_close_on_line)
+
+    prefix = value[m_start:val_start]
+    suffix = value[val_end:closing_end] if inner_quoted else ""
+    return prefix + ":".join(out_members) + suffix, closing_end
+
+
+def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
+    """Extend a matched local path across space-containing segments in bounded linear work."""
     # 1. Explicitly delimited local paths (ASCII quotes/backticks, parens, CJK brackets/quotes),
     #    including delimited assignments such as `WORKDIR=<local-root>/My Project` or `--root=...`.
-    full_close = -1
-    open_idx = -1
-    if active_delim is not None and active_delim[0] < start < active_delim[1]:
-        open_idx, full_close = active_delim
-    else:
-        open_idx = _find_delim_opener(value, start)
-        if open_idx >= 0:
-            opener = value[open_idx]
-            valid_opener = (
-                opener not in _SYMMETRIC_DELIMS
-                or open_idx == 0
-                or not (
-                    (value[open_idx - 1].isascii() and value[open_idx - 1].isalnum())
-                    or value[open_idx - 1] in "_./"
-                )
-            )
-            if valid_opener and opener not in no_close_on_line:
-                closer = _DELIM_PAIRS[opener]
-                search_limit = min(line_end, end + _MAX_DELIM_PATH_TAIL)
-                found = value.find(closer, end, search_limit)
-                if found < 0:
-                    if search_limit == line_end:
-                        no_close_on_line.add(opener)
-                else:
-                    full_close = found
-
-    next_delim = (open_idx, full_close) if full_close > end else None
-    if full_close > end:
-        close = full_close
-        tail = value[end:close]
-        cut = None
-        assign_match = _SPACED_NEXT_ASSIGN.search(tail)
-        if assign_match is not None:
-            cut = assign_match.start()
-        if in_path_list:
-            colon_idx = tail.find(":")
-            if colon_idx >= 0 and (cut is None or colon_idx < cut):
-                cut = colon_idx
-        else:
-            colon_sep_match = _SPACED_COLON_PATH_SEP.search(tail)
-            if colon_sep_match is not None and (cut is None or colon_sep_match.start() < cut):
-                cut = colon_sep_match.start()
-        if cut is not None:
-            tail = tail[:cut]
-            close = end + cut
-        if tail.startswith(" ") and not _SPACED_QUOTED_BREAK.search(tail):
-            flag_match = _SPACED_CLI_FLAG.search(tail)
-            if flag_match is not None and "/" not in tail[flag_match.start():]:
-                tail = tail[:flag_match.start()]
-                close = end + flag_match.start()
-            words = tail.split()
-            if words:
-                has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
-                    value, end, close
-                )
-                first = words[0]
-                is_predicate = (
-                    not has_slash_or_ext
-                    and (
-                        first.casefold() in _QUOTED_PREDICATE_STARTERS
-                        or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
-                    )
-                )
-                if not is_predicate:
-                    return close, next_delim
-        if in_path_list:
-            return end, next_delim
+    open_idx = _find_delim_opener(value, start)
+    if open_idx >= 0:
+        opener = value[open_idx]
+        if _valid_delim_opener(value, open_idx) and opener not in no_close_on_line:
+            closer = _DELIM_PAIRS[opener]
+            search_limit = min(line_end, end + _MAX_DELIM_PATH_TAIL)
+            close = value.find(closer, end, search_limit)
+            if close < 0:
+                if search_limit == line_end:
+                    no_close_on_line.add(opener)
+            elif close > end:
+                tail = value[end:close]
+                cut = None
+                assign_match = _SPACED_NEXT_ASSIGN.search(tail)
+                if assign_match is not None:
+                    cut = assign_match.start()
+                colon_sep_match = _SPACED_COLON_PATH_SEP.search(tail)
+                if colon_sep_match is not None and (cut is None or colon_sep_match.start() < cut):
+                    cut = colon_sep_match.start()
+                if cut is not None:
+                    tail = tail[:cut]
+                    close = end + cut
+                if tail.startswith(" ") and not _SPACED_QUOTED_BREAK.search(tail):
+                    flag_match = _SPACED_CLI_FLAG.search(tail)
+                    if flag_match is not None and "/" not in tail[flag_match.start():]:
+                        tail = tail[:flag_match.start()]
+                        close = end + flag_match.start()
+                    words = tail.split()
+                    if words:
+                        has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
+                            value, end, close
+                        )
+                        first = words[0]
+                        is_predicate = (
+                            not has_slash_or_ext
+                            and (
+                                first.casefold() in _QUOTED_PREDICATE_STARTERS
+                                or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
+                            )
+                        )
+                        if not is_predicate:
+                            return close
 
     # 2. Unquoted space-containing directory and filename continuations (strictly forward).
     pos = end
@@ -448,11 +497,6 @@ def _extend_spaced_local_path(
             break
         tail_start = match.start("tail")
         pos = match.end()
-        if in_path_list:
-            colon_in_tail = value.find(":", tail_start, pos)
-            if colon_in_tail >= 0:
-                pos = colon_in_tail
-                break
         new_slash = value.rfind("/", tail_start, pos)
         seg_start = new_slash + 1 if new_slash >= tail_start else tail_start + 1
 
@@ -480,7 +524,7 @@ def _extend_spaced_local_path(
                 if not cjk_prose_to_ascii_file:
                     pos = file_match.end()
 
-    return pos, next_delim
+    return pos
 
 
 def _safe_text(value):
@@ -490,75 +534,36 @@ def _safe_text(value):
     n = len(value)
     line_end = -1
     no_close_on_line = set()
-    active_delim = None
-    active_path_list = False
     while True:
         match = _SAFE_LOCAL_PATH_SCAN.search(value, pos)
         if match is None:
             parts.append(value[pos:])
             break
-        if match.group("local") is None:
-            parts.append(value[pos:match.end()])
-            pos = match.end()
-            if active_delim is not None and pos >= active_delim[1]:
-                active_delim = None
-                active_path_list = False
-        else:
-            m_start = match.start()
-            m_end = match.end()
+        m_start = match.start()
+        m_end = match.end()
+        if match.group("pathlist") is not None:
             if m_end > line_end:
                 nl = value.find("\n", m_end)
                 line_end = n if nl < 0 else nl
                 if line_end > m_end and value[line_end - 1] == "\r":
                     line_end -= 1
                 no_close_on_line.clear()
-                active_delim = None
-                active_path_list = False
-            gap = value[pos:m_start]
-            if active_delim is not None and (
-                m_start >= active_delim[1]
-                or "\n" in gap
-                or _SPACED_QUOTED_BREAK.search(gap) is not None
-            ):
-                active_delim = None
-                active_path_list = False
-            if active_path_list:
-                if (
-                    m_start == 0
-                    or value[m_start - 1] != ":"
-                    or (active_delim is None and any(ch.isspace() for ch in gap))
-                    or _SPACED_NEXT_ASSIGN.search(gap) is not None
-                    or _SPACED_QUOTED_BREAK.search(gap) is not None
-                ):
-                    active_path_list = False
-            in_path_list = active_path_list or _is_path_list_start(value, m_start)
-            if in_path_list:
-                scan_from = m_start
-                if value[m_start:m_start + 7].casefold() == "file://":
-                    scan_from = m_start + 7
-                colon_idx = value.find(":", scan_from, m_end)
-                if colon_idx >= 0:
-                    m_end = colon_idx
-            inherit_delim = (
-                active_delim
-                if active_delim is not None
-                and m_start > 0
-                and value[m_start - 1] in ("=", ":")
-                else None
-            )
+            parts.append(value[pos:m_start])
+            redacted, pos = _redact_path_list_assignment(value, m_start, m_end, line_end, no_close_on_line)
+            parts.append(redacted)
+        elif match.group("local") is None:
+            parts.append(value[pos:m_end])
+            pos = m_end
+        else:
+            if m_end > line_end:
+                nl = value.find("\n", m_end)
+                line_end = n if nl < 0 else nl
+                if line_end > m_end and value[line_end - 1] == "\r":
+                    line_end -= 1
+                no_close_on_line.clear()
             parts.append(value[pos:m_start])
             parts.append("[REDACTED LOCAL PATH]")
-            pos, next_delim = _extend_spaced_local_path(
-                value,
-                m_start,
-                m_end,
-                line_end,
-                no_close_on_line,
-                in_path_list=in_path_list,
-                active_delim=inherit_delim,
-            )
-            active_delim = next_delim
-            active_path_list = in_path_list and (active_delim is None or pos < active_delim[1])
+            pos = _extend_spaced_local_path(value, m_start, m_end, line_end, no_close_on_line)
     value = "".join(parts)
     return value.encode("utf-8", errors="replace").decode("utf-8")
 

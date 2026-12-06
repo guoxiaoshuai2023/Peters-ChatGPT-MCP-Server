@@ -78,6 +78,34 @@ class TestV063InlineCodeLocalPathRedaction(unittest.TestCase):
                 "PATH=[REDACTED LOCAL PATH]:/usr/bin Log: [REDACTED LOCAL PATH]",
             ),
             (
+                "`PATH=\"/Applications/Example Tool/bin:/Users/alice/Research and Development/bin:/usr/bin\"`",
+                "`PATH=\"/Applications/Example Tool/bin:[REDACTED LOCAL PATH]:/usr/bin\"`",
+            ),
+            (
+                "`PATH=\"/Applications/Example Tool/bin:/Users/alice/bin:bin:/usr/bin\"`",
+                "`PATH=\"/Applications/Example Tool/bin:[REDACTED LOCAL PATH]:bin:/usr/bin\"`",
+            ),
+            (
+                "`PATH=\"/opt/example/toolchains/cross-platform/development-kits/2026/stable/x86_64/bin:/Users/alice/Research and Development/bin:/usr/bin\"`",
+                "`PATH=\"/opt/example/toolchains/cross-platform/development-kits/2026/stable/x86_64/bin:[REDACTED LOCAL PATH]:/usr/bin\"`",
+            ),
+            (
+                "`PATH=\"Example Project/bin:/Users/alice/Research and Development/bin:/usr/bin\"`",
+                "`PATH=\"Example Project/bin:[REDACTED LOCAL PATH]:/usr/bin\"`",
+            ),
+            (
+                "`PATH=/Applications/Example Tool/bin:/Users/alice/Research and Development/bin:node_modules/.bin:/usr/bin`",
+                "`PATH=/Applications/Example Tool/bin:[REDACTED LOCAL PATH]:node_modules/.bin:/usr/bin`",
+            ),
+            (
+                "目录「PATH=Example Project/bin:/Users/alice/Research and Development/bin:bin:/usr/bin」。",
+                "目录「PATH=Example Project/bin:[REDACTED LOCAL PATH]:bin:/usr/bin」。",
+            ),
+            (
+                "export PATH=\"/Applications/Example Tool/bin:/Users/alice/Research and Development/bin:$PATH\" && echo ok",
+                "export PATH=\"/Applications/Example Tool/bin:[REDACTED LOCAL PATH]:$PATH\" && echo ok",
+            ),
+            (
                 "参数「WORKDIR=/Users/alice/Research and Development」。",
                 "参数「WORKDIR=[REDACTED LOCAL PATH]」。",
             ),

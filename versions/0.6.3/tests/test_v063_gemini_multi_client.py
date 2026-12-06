@@ -195,6 +195,46 @@ class TestV063GeminiOAuthHelper(unittest.TestCase):
             self.assertEqual(saved["client_id"], "synthetic-client-id-1234")
             self.assertEqual(saved["client_secret"], "synthetic-secret-never-echo")
 
+    def test_http_error_sanitizes_upstream_body_and_never_leaks_secrets(self):
+        mcp_url = "https://mcp.example.com/mcp"
+        team = "https://demo-team.cloudflareaccess.com"
+        reg_url = f"{team}/cdn-cgi/access/oauth/registration"
+        redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abcdef0123456789abcdef01"
+
+        def failing_opener(req, timeout=20.0):
+            url = req.full_url
+            if url == mcp_url:
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+            if url == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp":
+                return _FakeResponse(200, {"resource": mcp_url, "authorization_servers": [team]})
+            if url == f"{team}/.well-known/oauth-authorization-server":
+                return _FakeResponse(200, {
+                    "issuer": team,
+                    "registration_endpoint": reg_url,
+                    "code_challenge_methods_supported": ["S256"],
+                })
+            if url == reg_url:
+                body = json.dumps({
+                    "error": "invalid_redirect_uri",
+                    "error_description": "should-not-leak-sensitive-detail",
+                    "client_secret": "leaky-upstream-secret-xyz",
+                }).encode("utf-8")
+                raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(body))
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "unused.json"
+            with self.assertRaises(RuntimeError) as ctx:
+                self.helper.register_oauth_client(
+                    mcp_url, redirect_uri, "Peters MCP - Gemini Test", output_path=out_file, opener=failing_opener
+                )
+            msg = str(ctx.exception)
+            self.assertIn("HTTP 400", msg)
+            self.assertIn("error=invalid_redirect_uri", msg)
+            self.assertNotIn("leaky-upstream-secret-xyz", msg)
+            self.assertNotIn("should-not-leak-sensitive-detail", msg)
+            self.assertFalse(out_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

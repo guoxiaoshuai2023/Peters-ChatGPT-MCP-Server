@@ -80,6 +80,9 @@ def _search_rank_key(summary, needle):
 _LOCAL_PREFIXES = ("/Users", "/home", "/private/var", "/Volumes")
 _CJK_TRAILING_PUNCT = r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
 _PATH_STOP = r"\s`\x22'<>\])}" + _CJK_TRAILING_PUNCT
+_LOCAL_PATH_BODY = (
+    rf"[^{_PATH_STOP}:]+(?::(?![/.~$]|[{_PATH_STOP}]|$)[^{_PATH_STOP}:]*)*"
+)
 _RELCODE_STOP = r"\s`=:;,\x22'()\[\]{}<>|&$!?*\\" + _CJK_TRAILING_PUNCT
 _SPACED_WORD_STOP = r"\s`\x22'<>\[\](){}/,;:|&?!*$\\" + _CJK_TRAILING_PUNCT
 ABS_PATH = re.compile(
@@ -88,7 +91,7 @@ ABS_PATH = re.compile(
     r"|(?<![A-Za-z0-9_./])(?<!://)(?:(?<!:)/+|/(?!/))"
     r")(?:"
     + "|".join(re.escape(root.lstrip("/") + "/") for root in _LOCAL_PREFIXES)
-    + rf")[^{_PATH_STOP}]+",
+    + rf"){_LOCAL_PATH_BODY}",
 )
 _SAFE_LOCAL_PATH_SCAN = re.compile(
     rf"(?P<web>(?i:https?://)[^{_PATH_STOP}]+)"
@@ -97,7 +100,7 @@ _SAFE_LOCAL_PATH_SCAN = re.compile(
 )
 _SPACED_DIR_CONT = re.compile(
     rf"(?P<words>(?: +(?![-/])[^{_SPACED_WORD_STOP}]+){{1,6}})"
-    rf"(?P<tail>/(?!/)[^{_PATH_STOP}]+)"
+    rf"(?P<tail>/(?!/){_LOCAL_PATH_BODY})"
 )
 _SPACED_FILE_EXTS = frozenset({
     "bak", "cfg", "conf", "crt", "csv", "db", "doc", "docx", "env", "gz", "htm",
@@ -122,7 +125,7 @@ _SPACED_QUOTED_BREAK = re.compile(
 )
 _SPACED_CLI_FLAG = re.compile(r" +-[A-Za-z-]")
 _SPACED_NEXT_ASSIGN = re.compile(r" +(?:-+[A-Za-z][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*)=")
-_ASSIGN_DELIMS = frozenset({'"', "'", "`", "("})
+_SPACED_COLON_PATH_SEP = re.compile(r":(?=[/.~$])")
 _MAX_ASSIGN_KEY_LEN = 64
 _DELIM_PAIRS = {
     '"': '"',
@@ -137,6 +140,7 @@ _DELIM_PAIRS = {
     "\u201c": "\u201d",  # “”
     "\u2018": "\u2019",  # ‘’
 }
+_DELIM_CLOSERS = frozenset(_DELIM_PAIRS.values())
 _SYMMETRIC_DELIMS = frozenset({'"', "'", "`"})
 _MAX_DELIM_PATH_TAIL = 1024
 _QUOTED_PREDICATE_STARTERS = frozenset({
@@ -251,19 +255,22 @@ def _segment_ends_with_file_ext(value, seg_start, seg_end):
 
 
 def _find_delim_opener(value, start):
-    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag= prefix."""
+    """Return index of enclosing delimiter opener directly before start or its KEY=/--flag=/PATH:... prefix."""
     if start <= 0:
         return -1
     if value[start - 1] in _DELIM_PAIRS:
         return start - 1
-    if value[start - 1] == "=":
+    if value[start - 1] in ("=", ":"):
         idx = start - 2
         limit = max(0, start - 1 - _MAX_ASSIGN_KEY_LEN)
-        while idx >= limit and (
-            (value[idx].isascii() and value[idx].isalnum()) or value[idx] in "_.-"
+        while (
+            idx >= limit
+            and value[idx] not in _DELIM_PAIRS
+            and value[idx] not in _DELIM_CLOSERS
+            and not value[idx].isspace()
         ):
             idx -= 1
-        if idx >= 0 and idx < start - 2 and value[idx] in _ASSIGN_DELIMS:
+        if idx >= 0 and idx < start - 2 and value[idx] in _DELIM_PAIRS:
             return idx
     return -1
 
@@ -292,10 +299,16 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
                     no_close_on_line.add(opener)
             elif close > end:
                 tail = value[end:close]
+                cut = None
                 assign_match = _SPACED_NEXT_ASSIGN.search(tail)
                 if assign_match is not None:
-                    tail = tail[:assign_match.start()]
-                    close = end + assign_match.start()
+                    cut = assign_match.start()
+                colon_sep_match = _SPACED_COLON_PATH_SEP.search(tail)
+                if colon_sep_match is not None and (cut is None or colon_sep_match.start() < cut):
+                    cut = colon_sep_match.start()
+                if cut is not None:
+                    tail = tail[:cut]
+                    close = end + cut
                 if tail.startswith(" ") and not _SPACED_QUOTED_BREAK.search(tail):
                     flag_match = _SPACED_CLI_FLAG.search(tail)
                     if flag_match is not None and "/" not in tail[flag_match.start():]:

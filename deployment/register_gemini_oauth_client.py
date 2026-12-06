@@ -107,11 +107,19 @@ def _http_json(
             return status, json.loads(raw)
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
+        parsed = urllib.parse.urlsplit(url)
+        safe_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        oauth_err = None
         try:
             detail = json.loads(raw)
+            if isinstance(detail, dict) and isinstance(detail.get("error"), str):
+                candidate = detail["error"].strip()
+                if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", candidate):
+                    oauth_err = candidate
         except ValueError:
-            detail = {"raw": raw[:400]}
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {json.dumps(detail, ensure_ascii=True)}") from None
+            pass
+        suffix = f" (error={oauth_err})" if oauth_err else ""
+        raise RuntimeError(f"HTTP {exc.code} from {safe_url}{suffix}") from None
 
 
 def _probe_unauthenticated_mcp(mcp_url: str, *, timeout: float = 15.0, opener=urllib.request.urlopen) -> dict:

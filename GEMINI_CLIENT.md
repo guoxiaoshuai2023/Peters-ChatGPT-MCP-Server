@@ -4,7 +4,7 @@
 
 > **核心原则（见 [`AGENTS.md`](AGENTS.md)）**：
 > - **一套统一核心产品**：Gemini 与 ChatGPT 复用同一套 `peters_mcp.cloudflare` 远程服务、同一条 Cloudflare Tunnel、同一套 `v2` / `v1` 项目与 Agent 历史授权策略，不派生独立 MCP 服务或重复权限配置体系。
-> - **推荐且唯一的标准生产路线**：**Cloudflare Managed OAuth 远程 Streamable HTTP（`https://<your-mcp-host>/mcp`）**，一次关联即可在同 Google 账号下的 **Gemini Web**、**Gemini for Mac** 与 **Gemini Mobile** 共享使用，避免本地 `stdio` 的多进程 `.reader-lock` 锁冲突、macOS 沙箱权限折腾与 `local`/远程策略漂移。
+> - **推荐的统一远程路线**：**Cloudflare Managed OAuth 远程 Streamable HTTP（`https://<your-mcp-host>/mcp`）**。该方案已在 **Gemini Web** 端到端实测通过；Google 当前公开帮助文档列出 Web 与移动端支持自定义关联应用，**Gemini for Mac** 桌面端虽内置相同 `Cloud MCP` 入口，但其远程调用与同账号同步在正式放行前仍需以一条可归因到桌面客户端的实测调用为证。相比本地 `stdio`，远程路线天然避免多进程 `.reader-lock` 锁冲突、macOS 沙箱权限折腾与 `local`/远程策略漂移。
 
 ---
 
@@ -12,9 +12,9 @@
 
 | 客户端 | 接入路线 | 当前支持状态 | 说明 |
 | --- | --- | --- | --- |
-| **Gemini Web** (`gemini.google.com`) | 远程 Cloud MCP（Streamable HTTP `2025-11-25` + OAuth 2.1 PKCE） | **完整支持并已端到端实测通过** | 在 `自定义 -> 关联应用 -> + 自定义` 添加 `https://<host>/mcp`，完成 OAuth 账号关联后即可通过 `@<服务器名>` 直接调用远程工具；对非只读工具（`save_candidate`）原生弹出人工确认卡片（支持拒绝/允许一次/始终允许）。 |
-| **Gemini for Mac** (`com.google.GeminiMacOS`) | 远程 Cloud MCP（同 Google 账号自动同步，亦可在桌面端 `自定义 -> 关联应用 -> + 自定义 -> Cloud MCP` 发起） | **同账号架构对齐，需桌面端 Google 会话在线** | 桌面端内置相同的 `连接器` 与 `Cloud MCP` 入口，共享同一 Google 账号的关联应用；如桌面端自身出现 Google 账号令牌刷新失败（如代理/TLS 错误或待更新客户端），属于 Gemini 桌面端本地网络/客户端状态，不影响 MCP 服务端。桌面端还提供 `本地 MCP (stdio)` 入口，仅作为离线备选，不推荐作为主力生产路线。 |
-| **ChatGPT Web** | 同一远程 Cloud MCP（Streamable HTTP + Cloudflare Managed OAuth） | **零影响并存** | 共享同一后端进程与权限策略；追加 Google OAuth 回调白名单不会破坏既有 ChatGPT 回调与会话。 |
+| **Gemini Web** (`gemini.google.com`) | 远程 Cloud MCP（Streamable HTTP `2025-11-25` + OAuth 2.1 PKCE） | **已端到端实测通过** | 需具备 Gemini 自定义关联应用（Custom Connected Apps）功能资格并开启 Gemini 活动记录的个人 Google 账号。在 `自定义 -> 关联应用 -> + 自定义` 添加 `https://<host>/mcp`，完成 OAuth 账号关联后即可通过 `@<服务器名>` 调用远程工具。对于非只读工具（`save_candidate`），默认弹出人工确认卡片（`不允许 / 允许一次 / 始终允许`）；操作者应保持 **Always ask / 每次询问**（每次核对 `prepare_candidate` 展示的精确路径与正文后仅点击 **允许一次**，切勿选择 **始终允许**）。 |
+| **Gemini for Mac** (`com.google.GeminiMacOS`) | 远程 Cloud MCP（桌面端 `自定义 -> 关联应用 -> + 自定义 -> Cloud MCP`） | **原生入口已核实，远程调用待验证** | 已在 Mac mini 桌面端实见 `连接器` 与自定义 `Cloud MCP` / OAuth 高级设置界面，但 Google 当前公开说明仅正式列出 Web 与移动端，且测试机当前桌面端（`1.150.3.1601`）因客户端自身网络/重连故障（`无法加载应用` / `正在重新关联`）尚未完成可归因的远程调用。桌面端正式支持结论需待桌面客户端恢复正常并补验至少一条归因于桌面端、与本机服务端审计一对一匹配的远程只读调用后再确认；桌面端另提供 `本地 MCP (stdio)` 入口，不推荐作为主力生产路线。 |
+| **ChatGPT Web** | 同一远程 Cloud MCP（Streamable HTTP + Cloudflare Managed OAuth） | **共用入口实测兼容** | 共享同一后端进程、Tunnel 与权限策略；在 Cloudflare Managed OAuth 中追加 Google 回调白名单不会破坏既有 ChatGPT 回调配置（注：若在 Cloudflare 执行应用级 `Revoke existing tokens`，会同时令共用该 Access 应用的 ChatGPT 会话失效，详见第 6 节）。 |
 
 ---
 
@@ -108,9 +108,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B deployment/register_gemini_oauth_client.py 
 | **项目/Worktree/文件读取与检索**<br>(`list_projects`, `list_worktrees`, `list_files`, `search`, `read_file`) | **当前产品可直接复用** | 与 ChatGPT 完全对等。支持默认目录与已登记 Git worktree、`expected_sha256` 续读、`exclude` 与撤权实时生效。 |
 | **多 Agent 历史发现与分页读取**<br>(`find_agent_threads`, `read_agent_thread`, `find_codex_threads`, `read_codex_thread`, `read_codex_thread_item`) | **当前产品可直接复用** | 与 ChatGPT 完全对等。支持 Codex、AntiGravity、Codeg、DeepSeek Harness、`query=""` 惰性逐页浏览、`view="latest_turn"`、合法 worktree 迁移续读与完整本机路径脱敏（`v0.6.3` 含行内代码赋值路径脱敏）。 |
 | **远程 OAuth 接入、持久刷新与零锁冲突** | **仅需配置即可实现** | 通过 Cloudflare Managed OAuth `Allowed redirect URIs`（`https://oauth-redirect.googleusercontent.com/r/*`）+ `Grant session duration`（`168h`–`336h`）+ RFC 7591 客户端注册脚本即可跨主机复用，不改动核心认证安全边界。 |
-| **多主机无冲突命名与跨客户端候选文档署名**<br>(`PETERS_MCP_SERVER_NAME`, `prepare_candidate`, `save_candidate`) | **产品通用兼容改进（已在 `v0.6.3` 落地）** | `PETERS_MCP_SERVER_NAME` 解决多主机接入 Gemini 时的同名冲突且保持 `v0.6.2`/`v0.6.1` 无损回滚；`prepare_candidate` / `save_candidate` 署名中性化为“由 AI 客户端经 MCP 交付”。**实测确认** Gemini Web 对 `save_candidate`（`readOnlyHint=False`）原生强制弹出人工确认卡片（拒绝 -> 零写入/零 RPC；允许一次 -> 字节级 SHA-256 一致落盘）。 |
-| **原件二进制导出与大文件分片**<br>(`find_files`, `export_file`, `get_file_export_status`, `prepare_chunked_export` 等) | **受 Gemini 平台自身限制（兼需客户端适配验证）** | Peters 原件导出与 `raw-parts-v1` 分片要求客户端具备已验证的受保护 `ResourceLink` / `resources/read` 二进制物化与原生沙箱接收/重组能力（当前仅在 ChatGPT 协议 `2026-07-28` 验证）。Gemini Connected Apps Platform 当前最高协议为 `2025-11-25`，其 `resources/read` 面向 MCP Apps HTML UI iframe（`ui://...`），尚无与 ChatGPT 对等的原生二进制文件物化/沙箱接收链路。服务端继续 fail-closed 返回 `client_ingestion_unverified`，**不削弱安全契约**，且不影响 `list_projects` 与所有核心工具正常使用。 |
-| **生成附件原件回存**<br>(`save_generated_file`, `refresh_file_source`) | **受 Gemini 平台自身限制** | 现有回存机制依赖 OpenAI Apps SDK 专有元数据 `meta={"openai/fileParams": ["file"]}` 与受信文件下载源；Gemini Connected Apps Platform 尚无对等的生成附件原生签名引用传递机制。只读状态查询工具（`get_write_capabilities`, `inspect_file_destination`, `get_file_save_status`, `cancel_file_save`）可正常响应，但不支持从 Gemini 回存任意二进制生成附件；文本/方案交付请直接使用已完整闭环的 `prepare_candidate` + `save_candidate`。 |
+| **多主机无冲突命名与跨客户端候选文档署名**<br>(`PETERS_MCP_SERVER_NAME`, `prepare_candidate`, `save_candidate`) | **产品通用兼容改进（已在 `v0.6.3` 落地）** | `PETERS_MCP_SERVER_NAME` 解决多主机接入 Gemini 时的同名冲突且保持 `v0.6.2`/`v0.6.1` 无损回滚；`prepare_candidate` / `save_candidate` 署名中性化为“由 AI 客户端经 MCP 交付”。**重要确认约束**：`prepare_candidate` 仅绑定目标路径与精确字节，**不代表用户批准**；`save_candidate` 标记为 `readOnlyHint=False`，Gemini Web 默认弹出确认卡片（`不允许 / 允许一次 / 始终允许`），但 Google 文档明确一旦勾选 `始终允许`，后续调用可能不再逐次询问。因此请始终保持 **Always ask / 每次询问**，在核对精确目标路径与完整正文后仅点击 **允许一次**（实测确认：点 `不允许` -> 零 `save_candidate` RPC / 零落盘；点 `允许一次` -> 字节级 SHA-256 一致落盘）。 |
+| **原件二进制导出与大文件分片**<br>(`find_files`, `export_file`, `get_file_export_status`, `prepare_chunked_export` 等) | **受 Gemini 平台自身限制（兼需客户端适配验证；基于协议握手与源码审阅评估）** | 隔离验证环境未启用导出挂载（`exports=None`），因此本项结论基于实测观察到的 Gemini 协议版本（`MCP-Protocol-Version: 2025-11-25`）与冻结源码审阅，而非在 Dev 入口触发的运行时导出调用返回。Peters 原件导出与 `raw-parts-v1` 分片要求客户端具备已验证的受保护 `ResourceLink` / `resources/read` 二进制物化与原生沙箱接收/重组能力（当前仅在 ChatGPT 协议 `2026-07-28` 验证），否则服务端按源码 `client_ingestion_unverified` 分支 fail-closed 拒绝；Gemini 当前公开协议为 `2025-11-25`，其 `resources/read` 面向 MCP Apps HTML UI（`ui://...`），无对等原生二进制物化/重组链路。本轮保留既有协议与权限门控不变，未对导出链路做运行时实测放行。 |
+| **生成附件原件回存**<br>(`save_generated_file`, `refresh_file_source`, `cancel_file_save`, `inspect_file_destination`, `get_write_capabilities`, `get_file_save_status`) | **受 Gemini 平台自身限制（基于协议与源码审阅评估；未在 Gemini 实测回存）** | 生成附件回存依赖 OpenAI Apps SDK 专有元数据 `meta={"openai/fileParams": ["file"]}` 与受信下载源；Gemini Connected Apps Platform 无对等机制。工具属性边界需严格区分：`get_write_capabilities` 与 `get_file_save_status` 为只读查询；`inspect_file_destination` 仅在非 `file_inspection_only` 的完整写配置下挂载；**`cancel_file_save` 为非只读变更操作（`readOnlyHint=False`），并非只读工具**，且在 `file_inspection_only=True` 的隔离 Dev 环境中未挂载。文本/方案交付请使用已在 Gemini Web 实测闭环的 `prepare_candidate` + `save_candidate`。 |
 
 ---
 
@@ -126,8 +126,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B deployment/register_gemini_oauth_client.py 
 
 ---
 
-## 6. 撤销与回滚
+## 6. 撤销与回滚（严格区分影响范围）
 
-- **从 Gemini 侧撤销**：在 `https://gemini.google.com/customize/connectors` 打开对应自定义应用，点击 **禁止 / 断开连接 / 移除应用**；也可在 `https://myaccount.google.com/accountlinking` 解除账号关联。
-- **从 Cloudflare 侧撤销**：在对应 Access Application 的 **Additional settings -> Managed OAuth** 中删除 `https://oauth-redirect.googleusercontent.com/r/*` 并按需点击 **Revoke existing tokens**；不会影响 ChatGPT 回调或本机 MCP 运行包。
-- **回滚 `PETERS_MCP_SERVER_NAME`**：直接移除 plist 中的 `EnvironmentVariables` 条目或保持不变，回滚至 `v0.6.2`/`v0.6.1` 均完全兼容。
+1. **仅撤销 Gemini 接入（零影响 ChatGPT）**：
+   - 在 `https://gemini.google.com/customize/connectors` 打开对应自定义应用，点击 **禁止 / 断开连接 / 移除应用**；
+   - 或在 `https://myaccount.google.com/accountlinking` 解除与对应 Cloudflare Access 域名的账号关联。
+   - 该操作仅断开 Gemini 客户端连接，不影响 ChatGPT 或本机 MCP 运行包。
+2. **阻止今后新的 Gemini OAuth 注册（保留既有 ChatGPT 配置）**：
+   - 在 Cloudflare Access Application 的 **Additional settings -> Managed OAuth** 中仅删除 `https://oauth-redirect.googleusercontent.com/r/*` 并保存（**保留** ChatGPT 回调 URI 与原有 Owner-only 策略）。
+   - 该操作阻止后续新的 Google OAuth 注册与回调，不改变既有 ChatGPT 回调白名单。
+3. **应用级紧急会话撤销（影响共享该 Access 应用的全部客户端，包括 ChatGPT）**：
+   - Cloudflare Access 的 **Revoke existing tokens**（应用级会话撤销）会终止**同一 Access Application 下的全部活动会话**；若 ChatGPT 与 Gemini 共用该 Access 应用，执行此操作后 ChatGPT 用户也需要重新完成 OAuth 登录。
+   - 仅在发生疑似令牌泄露需要全应用强制失效时使用此项；日常取消 Gemini 接入请使用步骤 1 与步骤 2。
+4. **回滚 `PETERS_MCP_SERVER_NAME`**：
+   - 直接移除 plist 中的 `EnvironmentVariables` 条目或保持不变，回滚至 `v0.6.2`/`v0.6.1` 均完全兼容。

@@ -34,8 +34,32 @@ class TestV063InlineCodeLocalPathRedaction(unittest.TestCase):
     def test_general_inline_code_and_colon_local_path_boundaries(self):
         cases = [
             (
-                "运行 `PATH=/usr/bin:/Users/alice/bin` 验证",
-                "运行 `PATH=/usr/bin:[REDACTED LOCAL PATH]` 验证",
+                "运行 `PATH=/usr/bin:/Users/alice/bin:/usr/local/bin` 验证",
+                "运行 `PATH=/usr/bin:[REDACTED LOCAL PATH]:/usr/local/bin` 验证",
+            ),
+            (
+                "运行 `PATH=/Users/alice/bin:/Users/alice/tools:/usr/bin` 验证",
+                "运行 `PATH=[REDACTED LOCAL PATH]:[REDACTED LOCAL PATH]:/usr/bin` 验证",
+            ),
+            (
+                "运行 `PATH=/usr/bin:/Users/alice/My Bin:/usr/local/bin` 验证",
+                "运行 `PATH=/usr/bin:[REDACTED LOCAL PATH]:/usr/local/bin` 验证",
+            ),
+            (
+                "运行 `PATH=/Users/alice/bin:$PATH` 与 `-v /Users/alice/work:/workspace:ro`",
+                "运行 `PATH=[REDACTED LOCAL PATH]:$PATH` 与 `-v [REDACTED LOCAL PATH]:/workspace:ro`",
+            ),
+            (
+                "参数「WORKDIR=/Users/alice/Research and Development」。",
+                "参数「WORKDIR=[REDACTED LOCAL PATH]」。",
+            ),
+            (
+                "参数『--root=/Users/alice/My Project --dry-run』与（目录:/Users/alice/Research and Development）。",
+                "参数『--root=[REDACTED LOCAL PATH] --dry-run』与（目录:[REDACTED LOCAL PATH]）。",
+            ),
+            (
+                "日志 /Users/alice/logs/2026-12-05T10:30:00.jsonl 与 /Users/alice/app.py:42。",
+                "日志 [REDACTED LOCAL PATH] 与 [REDACTED LOCAL PATH]。",
             ),
             (
                 "路径:/Users/alice/report.md，完成",

@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.6.2",
+  "current_stable": "0.6.3",
   "releases": {
+    "0.6.3": {
+      "version": "0.6.3",
+      "status": "approved_production",
+      "tag": "v0.6.3",
+      "git_main_commit": "27d5e95afd3131a2f58c1079068f80f89d9d6fc6",
+      "l4_frozen_commit": "a8270ee89e6aa8eb839252ea2e32f8468a4b9441",
+      "version_dir": "versions/0.6.3",
+      "snapshot_id": "productized-four-source-history-0.6.3-candidate",
+      "source_content_fingerprint": "a8e099ca9ed3918fc677b555987538de39c13e16dc90eccfb2b4a8b2dc4cf301",
+      "candidate_fingerprint": "1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e",
+      "rollback_fingerprint": "54fa6a85845c3e69167b250cf29157ec88fd3cb63012dce752ab14d0aac151f7",
+      "payload_file_count": 66,
+      "recommended_rollback_version": "0.6.2",
+      "summary": "General inline-code, paired-delimiter, and forward POSIX PATH-list local path redaction with shell compound expression support (resolving Issue #22 follow-up while preserving relative paths, web URLs, and non-file URIs), plus Gemini Web multi-client product support via optional PETERS_MCP_SERVER_NAME, client-neutral candidate delivery copy, Cloudflare Managed OAuth RFC 7591 client registration helper, and GEMINI_CLIENT.md (Gemini for Mac native remote RPC pending desktop verification)."
+    },
     "0.6.2": {
       "version": "0.6.2",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.6.2",
       "git_main_commit": "92f78c90f703170f8ad34e746b4823e6f965282b",
       "l4_frozen_commit": "eff3221adaa29fcabf2610a58b77940a407d7122",

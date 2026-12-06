@@ -1,4 +1,4 @@
-name: Verification CI (v0.5.5-v0.6.2 frozen & v0.6.3 candidate)
+name: Verification CI (v0.5.5-v0.6.2 frozen & v0.6.3 stable)
 
 on:
   pull_request:

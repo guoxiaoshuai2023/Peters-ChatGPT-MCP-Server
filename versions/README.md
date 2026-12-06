@@ -1,8 +1,19 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.6.2`](0.6.2/AGENT_HISTORY.md)**（正式 Tag `v0.6.2` 指向已验收 `main` 代码合并提交 `92f78c90f703170f8ad34e746b4823e6f965282b`，独立验收冻结提交 `eff3221adaa29fcabf2610a58b77940a407d7122`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.6.3`](0.6.3/AGENT_HISTORY.md)**（正式 Tag `v0.6.3` 指向已验收 `main` 代码合并提交 `27d5e95afd3131a2f58c1079068f80f89d9d6fc6`，独立验收冻结提交 `a8270ee89e6aa8eb839252ea2e32f8468a4b9441`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.6.2`](0.6.2/AGENT_HISTORY.md)**（从冻结的 `0.6.1` 派生，闭合中大型压缩 Codex 项目浏览截断、中文紧贴路径脱敏边界及后台 QoS Git 连续性预热问题，并沉淀仓库长期原则 [`AGENTS.md`](../AGENTS.md)，源码保持冻结不变）：
+**当前正式版本快照：[`0.6.3`](0.6.3/AGENT_HISTORY.md)**（从冻结的 `0.6.2` 派生，通用闭合 Issue #22 后续行内代码赋值与 `PATH` 列表本机路径脱敏遗漏，并新增面向多客户端的 Gemini Web 正式接入支持，源码保持冻结不变）：
+- **行内代码赋值、中英文成对定界符与前向 POSIX `PATH` 列表本机路径脱敏（`agent_history.py`）**：收窄 `_SAFE_LOCAL_PATH_SCAN` 的 `relcode` 分支至单个不含空格的相对路径片段并统一由 `_redact_local_paths_plain` / `_redact_path_list_assignment` 在严格 $O(n)$ 时间内处理；完整脱敏反引号环境/参数赋值（如 `` `HOME=...` ``、`` `--root=...` ``）、中英文成对定界符包裹的含空格私有路径以及包含长公有前缀、多段含空格私有目录、shell 复合表达式（`${...}` / `$(...)` 任意嵌套）与相对/空分量的 `PATH` 列表，同时完整保真真实相对路径、公有 `PATH` 分量、网页 `http://`/`https://` 链接、非 `file://` URI（如 `s3://`）及行号/时间戳。
+- **多客户端支持（Gemini Web 已端到端实测通过，Gemini for Mac 原生入口已核实、远程调用待端侧恢复后验证；`server.py`、`candidates.py`、`deployment/register_gemini_oauth_client.py`、`GEMINI_CLIENT.md`）**：新增可选环境变量 `PETERS_MCP_SERVER_NAME`（默认 `"Peters ChatGPT MCP Server"`，不改 `ProgramArguments` / `access.local.json` 且向下回滚兼容）；将候选 Markdown 落盘来源与写操作确认提示泛化为客户端中性表达（保留 `readOnlyHint=false` 与预览票据绑定，并明确建议在 Gemini 保持 `始终询问 / 允许一次` 而非 `始终允许`）；提供零依赖 Cloudflare Managed OAuth 探测与 RFC 7591 注册助手及五类能力矩阵文档，不触动既有 ChatGPT 入口与权限模型。
+- **正式验收与发布状态**：已完成完整 bare-metal 单元测试（1,036 项全通过，其中 `versions/0.6.3` 1,007 项及独立运维层 29 项）、9 版本可复构校验（`0.5.5`–`0.6.3`）、隔离 Mini Dev 双客户端（Gemini Web 与 ChatGPT Web 同进程）端到端实测、Mini Codex R1–R7 独立工程与安全验收 PASS（`a8270ee89e6aa8eb839252ea2e32f8468a4b9441`）、合并 `main`（`27d5e95afd3131a2f58c1079068f80f89d9d6fc6`）、合并后 CI 11/11 绿灯与正式生产 ChatGPT Web 复验，正式确立为当前稳定维护基线（正式 Tag / Release `v0.6.3`，推荐安全回滚版本 `v0.6.2`）。[构建清单](0.6.3/BUILD_SPEC.json)
+
+| `v0.6.3` 正式固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `a8e099ca9ed3918fc677b555987538de39c13e16dc90eccfb2b4a8b2dc4cf301` |
+| `candidate_fingerprint`（66 文件，正式生产运行包） | `1b92944f923bf86fb812cb47103987f78994bc04d4bbb0fcd4c58634640e162e` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `54fa6a85845c3e69167b250cf29157ec88fd3cb63012dce752ab14d0aac151f7` |
+
+**冻结推荐回滚快照：[`0.6.2`](0.6.2/AGENT_HISTORY.md)**（从冻结的 `0.6.1` 派生，闭合中大型压缩 Codex 项目浏览截断、中文紧贴路径脱敏边界及后台 QoS Git 连续性预热问题，并沉淀仓库长期原则 [`AGENTS.md`](../AGENTS.md)，现作为 `v0.6.3` 推荐安全回滚基线，源码保持冻结不变）：
 - **显式单源与跨源聚合惰性逐页续扫（`agent_history.py`、`agent_history_aggregate.py`）**：将空查询（`query=""`）由首屏全量解压投影改造为按页惰性核验（`_BrowseSession`）与跨源 k-路惰性补批（64 行 / 512 KiB 有界分块），支持跨源关联会话 canonical 解析、单调覆盖告警累计与中途撤权即时阻断，彻底消除 250+ 压缩 Codex 线程在 macOS 后台 QoS 下的 `resource_exhausted` 截断及原 256 行跨源聚合浏览截断（保留单项目 2,048 条 / 8 MiB 上游元数据安全上限）。
 - **中文/Unicode 紧贴本机路径脱敏与正常链接保真（`agent_history.py`）**：收紧 `ABS_PATH` 前瞻至 ASCII 边界并排除尾部中文标点，同时通过 `_SAFE_LOCAL_PATH_SCAN` 原子保留 `http://`/`https://` 网页链接（含 IDN 域名与中文目录段）及反引号中文相对路径。
 - **可重试协作式 Git 连续性预热与缓存（`git_continuity.py`、`history.py`）**：按仓库让出 `ensure_git_metadata_loaded_iter`、同 `common_dir` 远端探测去重、批量提交校验与跨单线程读取共享 `scope` 绑定 `ProjectGitIndex` 缓存，消除旧工作树单线程读取在后台 QoS 下的步骤超时。

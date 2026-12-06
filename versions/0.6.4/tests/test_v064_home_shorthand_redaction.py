@@ -178,6 +178,30 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
                 "`cat ~/Documents/a.md;cat ~/Documents/b.md&&cat ~/Documents/c.md|wc -l`",
                 "`cat [REDACTED LOCAL PATH];cat [REDACTED LOCAL PATH]&&cat [REDACTED LOCAL PATH]|wc -l`",
             ),
+            (
+                '`open "~/Work;Archive/report.md"` 与 `open "/Users/alice/Work;Archive/report.md"`',
+                '`open "[REDACTED LOCAL PATH]"` 与 `open "[REDACTED LOCAL PATH]"`',
+            ),
+            (
+                '`open "~/Work|Archive/report.md"` 与 `open \'/Users/alice/Work|Archive/report.md\'`',
+                '`open "[REDACTED LOCAL PATH]"` 与 `open \'[REDACTED LOCAL PATH]\'`',
+            ),
+            (
+                '`open "~/Work&&Archive/report.md"` 与 `open "~/My Dir/Work;Archive/report.md"`',
+                '`open "[REDACTED LOCAL PATH]"` 与 `open "[REDACTED LOCAL PATH]"`',
+            ),
+            (
+                r"`cat ~/Reports/2026\;Forecast.txt` 与 `cat ~/Reports/2026\|Forecast.txt` 与 `cat ~/Reports/2026\&\&Forecast.txt`",
+                "`cat [REDACTED LOCAL PATH]` 与 `cat [REDACTED LOCAL PATH]` 与 `cat [REDACTED LOCAL PATH]`",
+            ),
+            (
+                r"`cat ~/Reports/2026\;Forecast.txt; echo done` 与 `cat ~/Reports/foo\\; echo ready`",
+                "`cat [REDACTED LOCAL PATH]; echo done` 与 `cat [REDACTED LOCAL PATH]; echo ready`",
+            ),
+            (
+                '`sh -c "~/script.sh; echo ready"` 与 `sh -c "~/script.sh && echo ok"`',
+                '`sh -c "[REDACTED LOCAL PATH]; echo ready"` 与 `sh -c "[REDACTED LOCAL PATH] && echo ok"`',
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -226,7 +250,7 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
                 ),
                 Message(
                     role="assistant",
-                    text="已核对 `cat ~/Documents/notes.md|wc -l`，约 ~50% 变更见 https://example.com/~alice/docs。",
+                    text="已核对 `cat ~/Documents/notes.md|wc -l`、`open \"~/Work;Archive/report.md\"` 与 `cat ~/Reports/2026\\;Forecast.txt`，约 ~50% 变更见 https://example.com/~alice/docs。",
                     position="step:2",
                     turn_id="t1",
                 ),
@@ -247,7 +271,7 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
         )
         self.assertEqual(
             record.entries[1].text,
-            "已核对 `cat [REDACTED LOCAL PATH]|wc -l`，约 ~50% 变更见 https://example.com/~alice/docs。",
+            "已核对 `cat [REDACTED LOCAL PATH]|wc -l`、`open \"[REDACTED LOCAL PATH]\"` 与 `cat [REDACTED LOCAL PATH]`，约 ~50% 变更见 https://example.com/~alice/docs。",
         )
         self.assertNotIn("~/.codex", record.title)
         self.assertNotIn("~/Library", record.entries[0].text)

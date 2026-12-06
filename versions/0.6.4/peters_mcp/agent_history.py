@@ -81,11 +81,12 @@ _LOCAL_PREFIXES = ("/Users", "/home", "/private/var", "/Volumes")
 _CJK_TRAILING_PUNCT = r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
 _PATH_STOP = r"\s`\x22'<>\])}" + _CJK_TRAILING_PUNCT
 _LOCAL_PATH_STOP = _PATH_STOP + r";|"
-_LOCAL_PATH_SEG = rf"[^{_LOCAL_PATH_STOP}:&]+"
-_LOCAL_PATH_OPT = rf"[^{_LOCAL_PATH_STOP}:&]*"
+_LOCAL_PATH_SEG = rf"[^{_LOCAL_PATH_STOP}:&\\]+"
+_LOCAL_PATH_OPT = rf"[^{_LOCAL_PATH_STOP}:&\\]*"
+_LOCAL_PATH_ESC = r"\\(?:[ ;|&\\]|(?![ ;|&\\]))"
 _LOCAL_PATH_BODY = (
-    rf"(?:{_LOCAL_PATH_SEG}|&(?!&|[{_LOCAL_PATH_STOP}]|$){_LOCAL_PATH_OPT})"
-    rf"(?:(?:&(?!&|[{_LOCAL_PATH_STOP}]|$)|:(?![/.~$:]|[{_LOCAL_PATH_STOP}]|$)){_LOCAL_PATH_OPT})*"
+    rf"(?:{_LOCAL_PATH_SEG}|(?:{_LOCAL_PATH_ESC}|&(?!&|[{_LOCAL_PATH_STOP}]|$)){_LOCAL_PATH_OPT})"
+    rf"(?:(?:{_LOCAL_PATH_ESC}|&(?!&|[{_LOCAL_PATH_STOP}]|$)|:(?![/.~$:]|[{_LOCAL_PATH_STOP}]|$)){_LOCAL_PATH_OPT})*"
 )
 _RELCODE_STOP = r"\s`=:;,\x22'()\[\]{}<>|&$!?*\\" + _CJK_TRAILING_PUNCT
 _SPACED_WORD_STOP = r"\s`\x22'<>\[\](){}/,;:|&?!*$\\" + _CJK_TRAILING_PUNCT
@@ -162,6 +163,11 @@ _SPACED_RATIO_PAIR = re.compile(
 )
 _SPACED_QUOTED_BREAK = re.compile(
     r"(?:&&|\|\||[;|><]|\$\(|`|, |[\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]|(?i:https?://|file://)| +(?:"
+    + "|".join(re.escape(root + "/") for root in _LOCAL_PREFIXES)
+    + r"|~/))"
+)
+_QUOTED_LITERAL_BREAK = re.compile(
+    r"(?:[><]|\$\(|`|, |[\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f]|(?i:https?://|file://)| +(?:"
     + "|".join(re.escape(root + "/") for root in _LOCAL_PREFIXES)
     + r"|~/))"
 )
@@ -647,26 +653,40 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
                 if cut is not None:
                     tail = tail[:cut]
                     close = end + cut
-                if tail.startswith(" ") and not _SPACED_QUOTED_BREAK.search(tail):
-                    flag_match = _SPACED_CLI_FLAG.search(tail)
-                    if flag_match is not None and "/" not in tail[flag_match.start():]:
-                        tail = tail[:flag_match.start()]
-                        close = end + flag_match.start()
-                    words = tail.split()
-                    if words:
-                        has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
-                            value, end, close
-                        )
-                        first = words[0]
-                        is_predicate = (
-                            not has_slash_or_ext
-                            and (
-                                first.casefold() in _QUOTED_PREDICATE_STARTERS
-                                or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
-                            )
-                        )
-                        if not is_predicate:
+                is_shell_quote = opener in ('"', "'")
+                break_rx = _QUOTED_LITERAL_BREAK if is_shell_quote else _SPACED_QUOTED_BREAK
+                if (
+                    (tail.startswith(" ") or (is_shell_quote and tail.startswith((";", "|", "&"))))
+                    and not break_rx.search(tail)
+                ):
+                    if tail.startswith((";", "|", "&")):
+                        if (
+                            " " not in tail
+                            or "/" in tail
+                            or _segment_ends_with_file_ext(value, end, close)
+                        ):
                             return close
+                    else:
+                        flag_match = _SPACED_CLI_FLAG.search(tail)
+                        if flag_match is not None and "/" not in tail[flag_match.start():]:
+                            tail = tail[:flag_match.start()]
+                            close = end + flag_match.start()
+                        words = tail.split()
+                        if words:
+                            has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
+                                value, end, close
+                            )
+                            first = words[0]
+                            is_predicate = (
+                                not has_slash_or_ext
+                                and (
+                                    first in ("&&", "||", "|", ";")
+                                    or first.casefold() in _QUOTED_PREDICATE_STARTERS
+                                    or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
+                                )
+                            )
+                            if not is_predicate:
+                                return close
 
     # 2. Unquoted space-containing directory and filename continuations (strictly forward).
     pos = end

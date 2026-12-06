@@ -202,6 +202,26 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
                 '`sh -c "~/script.sh; echo ready"` 与 `sh -c "~/script.sh && echo ok"`',
                 '`sh -c "[REDACTED LOCAL PATH]; echo ready"` 与 `sh -c "[REDACTED LOCAL PATH] && echo ok"`',
             ),
+            (
+                '`cd "~/Documents/Notes; Archive"` 与 `cd "/Users/alice/Documents/A | B"` 与 `cd "~/Documents/A && B"`',
+                '`cd "[REDACTED LOCAL PATH]"` 与 `cd "[REDACTED LOCAL PATH]"` 与 `cd "[REDACTED LOCAL PATH]"`',
+            ),
+            (
+                "`cd '/Users/alice/Documents/A & B'` 与 `cd \"~/Documents/A; Team/Folder\"`",
+                "`cd '[REDACTED LOCAL PATH]'` 与 `cd \"[REDACTED LOCAL PATH]\"`",
+            ),
+            (
+                '`sh -c "~/script.sh; cat docs/guide.md"` 与 `sh -c "~/script.sh;pwd"` 与 `sh -c "~/script.sh | cat docs/guide.md"`',
+                '`sh -c "[REDACTED LOCAL PATH]; cat docs/guide.md"` 与 `sh -c "[REDACTED LOCAL PATH];pwd"` 与 `sh -c "[REDACTED LOCAL PATH] | cat docs/guide.md"`',
+            ),
+            (
+                '`bash -lc "~/My Scripts/run.sh; cat docs/guide.md"` 与 `/bin/sh -ce "~/script.sh&&echo ok"` 与 `eval "~/script.sh; echo ok"`',
+                '`bash -lc "[REDACTED LOCAL PATH]; cat docs/guide.md"` 与 `/bin/sh -ce "[REDACTED LOCAL PATH]&&echo ok"` 与 `eval "[REDACTED LOCAL PATH]; echo ok"`',
+            ),
+            (
+                "`sh -c 'open \"~/Documents/Notes; Archive\"; echo ready'`",
+                "`sh -c 'open \"[REDACTED LOCAL PATH]\"; echo ready'`",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):

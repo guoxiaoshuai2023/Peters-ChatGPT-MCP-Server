@@ -171,6 +171,13 @@ _QUOTED_LITERAL_BREAK = re.compile(
     + "|".join(re.escape(root + "/") for root in _LOCAL_PREFIXES)
     + r"|~/))"
 )
+_SHELL_CMD_QUOTE_PREFIX = re.compile(
+    r"(?:^|[\s`(|&;])(?:"
+    r"(?:(?:/(?:usr/(?:local/)?)?bin/|/opt/homebrew/bin/)?(?:sh|bash|zsh|dash|ksh|ash|fish))"
+    r"(?:\s+(?:-o\s+[A-Za-z0-9_-]+|-[A-Za-z-]+)){0,4}\s+-[A-Za-z]*c[A-Za-z]*"
+    r"|eval"
+    r")\s+$"
+)
 _SPACED_CLI_FLAG = re.compile(r" +-[A-Za-z-]")
 _SPACED_NEXT_ASSIGN = re.compile(r" +(?:-+[A-Za-z][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*)=")
 _SPACED_COLON_PATH_SEP = re.compile(r":(?=[/.~$:])")
@@ -653,40 +660,36 @@ def _extend_spaced_local_path(value, start, end, line_end, no_close_on_line):
                 if cut is not None:
                     tail = tail[:cut]
                     close = end + cut
-                is_shell_quote = opener in ('"', "'")
+                is_shell_quote = (
+                    opener in ('"', "'")
+                    and _SHELL_CMD_QUOTE_PREFIX.search(value[max(0, open_idx - 80):open_idx]) is None
+                )
                 break_rx = _QUOTED_LITERAL_BREAK if is_shell_quote else _SPACED_QUOTED_BREAK
                 if (
                     (tail.startswith(" ") or (is_shell_quote and tail.startswith((";", "|", "&"))))
                     and not break_rx.search(tail)
                 ):
                     if tail.startswith((";", "|", "&")):
-                        if (
-                            " " not in tail
-                            or "/" in tail
-                            or _segment_ends_with_file_ext(value, end, close)
-                        ):
+                        return close
+                    flag_match = _SPACED_CLI_FLAG.search(tail)
+                    if flag_match is not None and "/" not in tail[flag_match.start():]:
+                        tail = tail[:flag_match.start()]
+                        close = end + flag_match.start()
+                    words = tail.split()
+                    if words:
+                        has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
+                            value, end, close
+                        )
+                        first = words[0]
+                        is_predicate = (
+                            not has_slash_or_ext
+                            and (
+                                first.casefold() in _QUOTED_PREDICATE_STARTERS
+                                or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
+                            )
+                        )
+                        if not is_predicate:
                             return close
-                    else:
-                        flag_match = _SPACED_CLI_FLAG.search(tail)
-                        if flag_match is not None and "/" not in tail[flag_match.start():]:
-                            tail = tail[:flag_match.start()]
-                            close = end + flag_match.start()
-                        words = tail.split()
-                        if words:
-                            has_slash_or_ext = ("/" in tail) or _segment_ends_with_file_ext(
-                                value, end, close
-                            )
-                            first = words[0]
-                            is_predicate = (
-                                not has_slash_or_ext
-                                and (
-                                    first in ("&&", "||", "|", ";")
-                                    or first.casefold() in _QUOTED_PREDICATE_STARTERS
-                                    or (first and first[0] in _QUOTED_PREDICATE_STARTERS)
-                                )
-                            )
-                            if not is_predicate:
-                                return close
 
     # 2. Unquoted space-containing directory and filename continuations (strictly forward).
     pos = end

@@ -80,8 +80,12 @@ def _search_rank_key(summary, needle):
 _LOCAL_PREFIXES = ("/Users", "/home", "/private/var", "/Volumes")
 _CJK_TRAILING_PUNCT = r"\u3001\u3002\uff0c\uff1b\uff1a\uff01\uff1f\uff09\u3011\u300b\u300d\u300f\u201d\u2019"
 _PATH_STOP = r"\s`\x22'<>\])}" + _CJK_TRAILING_PUNCT
+_LOCAL_PATH_STOP = _PATH_STOP + r";|"
+_LOCAL_PATH_SEG = rf"[^{_LOCAL_PATH_STOP}:&]+"
+_LOCAL_PATH_OPT = rf"[^{_LOCAL_PATH_STOP}:&]*"
 _LOCAL_PATH_BODY = (
-    rf"[^{_PATH_STOP}:]+(?::(?![/.~$:]|[{_PATH_STOP}]|$)[^{_PATH_STOP}:]*)*"
+    rf"(?:{_LOCAL_PATH_SEG}|&(?!&|[{_LOCAL_PATH_STOP}]|$){_LOCAL_PATH_OPT})"
+    rf"(?:(?:&(?!&|[{_LOCAL_PATH_STOP}]|$)|:(?![/.~$:]|[{_LOCAL_PATH_STOP}]|$)){_LOCAL_PATH_OPT})*"
 )
 _RELCODE_STOP = r"\s`=:;,\x22'()\[\]{}<>|&$!?*\\" + _CJK_TRAILING_PUNCT
 _SPACED_WORD_STOP = r"\s`\x22'<>\[\](){}/,;:|&?!*$\\" + _CJK_TRAILING_PUNCT

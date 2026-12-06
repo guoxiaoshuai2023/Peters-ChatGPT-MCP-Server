@@ -138,6 +138,46 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
                 "变量 `WORKDIR=~/app is ready` 说明",
                 "变量 `WORKDIR=[REDACTED LOCAL PATH] is ready` 说明",
             ),
+            (
+                "`cat ~/Documents/notes.md; echo ready`",
+                "`cat [REDACTED LOCAL PATH]; echo ready`",
+            ),
+            (
+                "`ls ~/Documents&&echo done`",
+                "`ls [REDACTED LOCAL PATH]&&echo done`",
+            ),
+            (
+                "`cat ~/Documents/notes.md|wc -l`",
+                "`cat [REDACTED LOCAL PATH]|wc -l`",
+            ),
+            (
+                "`cat ~/Documents/notes.md||echo fail` 与 `ls ~/Documents& echo bg` 与 `cat ~/Documents/notes.md&>/dev/null`",
+                "`cat [REDACTED LOCAL PATH]||echo fail` 与 `ls [REDACTED LOCAL PATH]& echo bg` 与 `cat [REDACTED LOCAL PATH]&>/dev/null`",
+            ),
+            (
+                "`cat /Users/alice/notes.md; echo ready` 与 `ls /Users/alice/dir&&echo done` 与 `cat /Users/alice/notes.md|wc -l`",
+                "`cat [REDACTED LOCAL PATH]; echo ready` 与 `ls [REDACTED LOCAL PATH]&&echo done` 与 `cat [REDACTED LOCAL PATH]|wc -l`",
+            ),
+            (
+                "`cat ~/R&D/notes.md` 与 `cat /Users/alice/R&D/notes.md`",
+                "`cat [REDACTED LOCAL PATH]` 与 `cat [REDACTED LOCAL PATH]`",
+            ),
+            (
+                "`--config=\"~/Library/Application Support/Example Tool/config.toml\"`",
+                "`--config=\"[REDACTED LOCAL PATH]\"`",
+            ),
+            (
+                "`cat ~/Library/Application\\ Support/Example\\ Tool/config.toml; echo ok`",
+                "`cat [REDACTED LOCAL PATH]; echo ok`",
+            ),
+            (
+                "`cp ~/My\\ Workspace/file.md ~/Other\\ Workspace/dest.md`",
+                "`cp [REDACTED LOCAL PATH] [REDACTED LOCAL PATH]`",
+            ),
+            (
+                "`cat ~/Documents/a.md;cat ~/Documents/b.md&&cat ~/Documents/c.md|wc -l`",
+                "`cat [REDACTED LOCAL PATH];cat [REDACTED LOCAL PATH]&&cat [REDACTED LOCAL PATH]|wc -l`",
+            ),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -150,7 +190,8 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
             "数值范围 10~20，约 ~50%，耗时 ~30s，比例 ~1/2，日期 ~2026/12。",
             "标识符 com~apple~CloudDocs 与 `com~apple~CloudDocs`。",
             "网页链接 https://example.com/~alice/docs 与 `https://example.com/~alice/docs`。",
-            "网页波浪段 https://example.com/~/docs 与 `https://example.com/~/docs`。",
+            "网页波浪段 https://example.com/~/docs 与 `https://example.com/~/docs` 与 https://例子.测试/~/公开。",
+            "网页查询参数 https://example.com/a?x=1&y=2;z=3 与 `https://example.com/a?x=1&y=2;z=3`。",
             "赋值网页 URL=https://example.com/~/docs 与 `URL=https://example.com/~/docs`。",
             "相对路径 docs/guide.md 与 `docs/guide.md` 与 docs/~/guide.md 与 `docs/~/guide.md`。",
             "孤立家目录符号 cd ~/ && ls，以及 `~/`、`~//`、`~///`、路径 ~/。",
@@ -172,20 +213,20 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
         thread = Thread(
             native_id="home-shorthand-thread",
             agent="codex",
-            title="核查 ~/.codex/worktrees/ab12/repo 变更",
+            title="核查 `cat ~/.codex/worktrees/ab12/repo/a.md; echo ready` 变更",
             updated_at="2026-12-06T12:00:00Z",
         )
         projection = Projection(
             messages=(
                 Message(
                     role="user",
-                    text="请核对 `~/Library/Application Support/Example/config.json` 与 docs/guide.md。",
+                    text="请核对 `~/Library/Application Support/Example/config.json` 与 `ls ~/Documents&&echo done` 与 docs/guide.md。",
                     position="step:1",
                     turn_id="t1",
                 ),
                 Message(
                     role="assistant",
-                    text="已核对 ~/Documents/notes.md，约 ~50% 变更见 https://example.com/~alice/docs。",
+                    text="已核对 `cat ~/Documents/notes.md|wc -l`，约 ~50% 变更见 https://example.com/~alice/docs。",
                     position="step:2",
                     turn_id="t1",
                 ),
@@ -196,17 +237,17 @@ class TestV064HomeShorthandPathRedaction(unittest.TestCase):
             latest_turn_id="t1",
         )
         record = core._record("codex", thread, projection, "ctx", ("codex", "home-shorthand-thread"), "codex")
-        self.assertEqual(record.title, "核查 [REDACTED LOCAL PATH] 变更")
+        self.assertEqual(record.title, "核查 `cat [REDACTED LOCAL PATH]; echo ready` 变更")
         self.assertEqual(len(record.entries), 2)
         self.assertEqual([e.position for e in record.entries], ["step:1", "step:2"])
         self.assertEqual([e.turn_id for e in record.entries], ["t1", "t1"])
         self.assertEqual(
             record.entries[0].text,
-            "请核对 `[REDACTED LOCAL PATH]` 与 docs/guide.md。",
+            "请核对 `[REDACTED LOCAL PATH]` 与 `ls [REDACTED LOCAL PATH]&&echo done` 与 docs/guide.md。",
         )
         self.assertEqual(
             record.entries[1].text,
-            "已核对 [REDACTED LOCAL PATH]，约 ~50% 变更见 https://example.com/~alice/docs。",
+            "已核对 `cat [REDACTED LOCAL PATH]|wc -l`，约 ~50% 变更见 https://example.com/~alice/docs。",
         )
         self.assertNotIn("~/.codex", record.title)
         self.assertNotIn("~/Library", record.entries[0].text)

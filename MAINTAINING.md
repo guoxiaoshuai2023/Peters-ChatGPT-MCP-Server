@@ -5,7 +5,7 @@
 > **长期产品原则与 Agent 底层指令**：[`AGENTS.md`](AGENTS.md)（研发集中于 Mac mini、部署分散于各使用端；使用端通过 GitHub Issue 反馈真实缺陷，不卷入核心研发与中间候选循环）
 > **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
-> **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（受测主机已完成 Gemini Web 与受测账号/版本 Gemini for Mac 代表性核心读写实测、ChatGPT 共用入口代表性只读复验及隔离文件探针边界取证；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略）
+> **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（已完成正式 `v0.6.4` 27 工具主机上的 Gemini Web 与 Gemini for Mac 核心读写、受控候选交付、`2026-07-28` 二进制门控及 ChatGPT 完整 27 工具共用入口验收；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略，按方案 A 锁定 Gemini 正式范围并保留二进制文件能力为未来可重评需求）
 > **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）
 
 ---
@@ -157,7 +157,7 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - **另一台主机更新快照后**：在本机运行 `ops/mcp_ops.py render --profile "$BASE/private/host-profile.local.json"`（或 `refresh`），即可同步最新 iCloud 状态重绘双机看板。正式机器的离线写操作与跨机 `record` 必须提供执行主机的 `--profile`（或已核验的本机输出目录，跨机目标 `--host-id` 绝不充当写入机边界证明），仅有对端快照不会放行未归属本机的写入。
 - **分机工具面差异（如 14 工具最小权限主机 vs 18 / 27 工具主机）与研发隔离枚举校验**：
   - 同一正式版本（同一 `candidate_fingerprint`）包含完整工具模块；各主机实际注册的工具数由本机私有部署配置显式决定——默认最小权限基线（`--file-inspection-only` 且 `original-exports` 关闭）注册 **14 个核心工具**（项目/worktree/文件、多 Agent 历史、候选 Markdown 写入及只读文件写能力查询），启用 `native_file_save` 后注册 **18 个工具**（+4），进一步挂载 `original-exports` 后注册 **27 个工具**（+9，注：即便 `chunked-exports` 处于关闭态，挂载原件导出时仍会列出全部 27 项工具定义，因此需将**工具定义注册**、**具体配置启用（含分片就绪）**与**端到端客户端实测可用**三者严格区分）。
-  - **路径隔离硬约束（`validate_infrastructure_scope`）**：启用 `native_file_save` 或原件导出/分片时，`private-infrastructure/control` 与全部 `spool_roots` **不得与任何已授权项目根目录存在包含/重叠关系**（否则触发 `private_root_overlap` 拒启且不创建目录）。因此若某台主机将其服务工作区本身纳入了已授权项目根，除非经 Owner 明确授权将控制与暂存目录迁出所有项目根之外（例如本机 `~/Library/Application Support/<service-private>/` 同卷规范路径）并另行完成端到端实测验收，否则应保持 14 工具最小权限配置不变。
+  - **路径隔离硬约束（`validate_infrastructure_scope`）与 `sources` 精确来源固定**：启用 `native_file_save` 或原件导出/分片时，`control_directory` 与全部 `spool_roots` **不得与任何已授权项目根目录、有效 worktree 或历史目录存在包含/重叠关系**（否则触发 `private_root_overlap` 拒启且不创建目录），且应位于与授权项目相同的本地卷以支持原子只新建硬链接（例如将私有 `config`、`control`、`spool` 统一置于本机 `~/Library/Application Support/<service-private>/`，权限 `0700`/`0600`）。启用 `save_generated_file` 时，`original-files.local.json` 的 `sources` 仅配置经真实证据核验的精确 HTTPS 域名（严禁通配符）；若主机运行的代理/TUN 将外部域名解析为 `198.18.0.0/15` Fake-IP（`file_source.py` 会按设计以 `source_nonpublic` 拒绝非公网地址），可在不放宽安全检查的前提下，利用 `file_config.py` 原生支持的公网 IP 固定映射（`"<exact-host>": ["<verified-public-ipv4>", ...]`）并逐一核验直连 TLS 证书后执行 origin-only 重载。
   - **研发中心隔离启动与工具枚举校验**：核心研发主机无需放宽正式生产权限，即可在**所有已授权项目根之外且位于同一文件系统卷的解析后规范临时目录**中初始化隔离控制/暂存沙箱，对同一源码执行 `bootstrap_file_service`、文件/导出服务加载、SDK 工具枚举（核对 14 / 18 / 27 档位注册）及 `private_root_overlap` 作用域拦截校验（该项验证覆盖隔离启动、枚举与作用域检查，不等同于生产端到端业务验收）。
 
 ---
@@ -186,5 +186,5 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
 - 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
-- Gemini 接入与能力矩阵指南（受测主机已完成 Gemini Web 与受测版本 Gemini for Mac 代表性核心读写及隔离探针边界取证）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
+- Gemini 接入与能力矩阵指南（正式 `v0.6.4` 27 工具共用入口验收与方案 A 边界）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
 - 正式发布 Tag：`v0.6.4`（当前稳定基线，`797edf4a0f6ae878c6791cc20b8339603286c80f`）、`v0.6.3`（推荐安全回滚基线，`27d5e95afd3131a2f58c1079068f80f89d9d6fc6`）、`v0.6.2`（历史稳定基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（历史稳定基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

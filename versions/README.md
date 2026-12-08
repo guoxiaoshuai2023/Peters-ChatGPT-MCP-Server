@@ -2,6 +2,16 @@
 
 **当前正式稳定维护基线：[`v0.6.4`](0.6.4/AGENT_HISTORY.md)**（正式 Tag `v0.6.4` 指向已验收 `main` 代码合并提交 `797edf4a0f6ae878c6791cc20b8339603286c80f`，独立验收冻结提交 `84961dff6d61c2a9c689bb147b62e73c8c1a0182`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
+**最新维护候选快照：[`0.6.5`](0.6.5/RELEASE_NOTES.md)**（从冻结的 `0.6.4` 派生，闭合 [Issue #33](https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server/issues/33) 正常目录项目增长、热 `v2` 授权激活及 Worktree 增减在后台 QoS 下引发的跨项目工作区校验超时与 `processing -> restart_required` 循环；待独立验收与合并发布后晋升稳定基线）：
+- **零 TTL 实时物理戳验证与协作式工作区发现（`workspaces.py`）**：将 `_contained_primary_repos_iter` 改为父目录分组的相对 `dir_fd` 无符号链接遍历（至多 4 个文件描述符）、每项目一次性预过滤策略与兄弟项目重叠前缀，并按 128 目录、按内含仓库、按关联 Worktree 协作式让出 `authorization_check` 检查点；新增零 TTL 实时 `lstat` 目录见证与局部普通文件写入时间戳刷新（不触发全树重扫与 Git 探针，目录/符号链接/`.git` 变化立即全量复扫）、按仓库粒度实时戳验证缓存（`_repo_discovery_cache`）及挂载在 `scope_policy` 上的进程内 `WeakKeyDictionary` 共享发现缓存，保留全部授权、撤权、`exclude`、跨项目重叠及 FD 预算安全边界。
+- **热 `v2` 策略激活视图缓存与父进程拓扑复核解耦（`catalog.py`、`history_process.py`、`history.py`、`server.py`）**：修复 `Catalog._current_view` 在热 `v2` 激活后停滞在启动代次导致每次请求重建空缓存视图的问题（按 `(generation_digest, project_tokens)` 有界缓存）；将父进程 `_verify_delivery_topology` 的全拓扑冷复核预算与 Worker 单步 3 秒心跳解耦；将单项目 `v2` Codex 游标指纹收敛至该单项目已解重叠的指纹，消除无关项目 Worktree 变更造成的连带失效；服务端通告版本升至 `0.6.5`。[构建清单](0.6.5/BUILD_SPEC.json)
+
+| `0.6.5` 候选固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `ddb7c6ce53c6fa067ec2e46c70ad850664a35aa9f1bc7200c21700a18a52a79d` |
+| `candidate_fingerprint`（66 文件，生产候选运行包） | `3232df369a74e2eb7569596f1ee348fcd6f9766395b1975f74422ad786ea5c39` |
+| `rollback_fingerprint`（66 文件，生成检查包） | `ee0b1586474687ca3f5340284f20e74f06b0a7ed5d42c4f87640f67f1b666b52` |
+
 **当前正式版本快照：[`0.6.4`](0.6.4/RELEASE_NOTES.md)**（从冻结的 `0.6.3` 派生，闭合 Issue #22 后续家目录简写路径 `~/...` 脱敏与相邻 shell 控制符/引号语义边界问题，并沉淀受测主机正式 `v0.6.3` 上的 Gemini Web / Gemini for Mac 代表性核心读写证据与隔离探针观察边界，源码保持冻结不变）：
 - **家目录简写路径（`~/...`）统一线性时间脱敏与相邻 shell 控制符保真（`agent_history.py`）**：将 `~/...`（含 `~/.codex/...`、`~/Library/Application Support/...`、`~/Documents/...`、中英文紧贴、行内代码 `` `~/...` ``、成对定界符、CLI/环境变量赋值与 POSIX `PATH` 列表分量）统一并入既有 `ABS_PATH`、`_PATH_LIST_PRIVATE_MEMBER`、`_SAFE_LOCAL_PATH_SCAN*` 与 `_extend_spaced_local_path` 管线，并收紧 `_LOCAL_PATH_BODY` 在未引用/未转义的 `;`、`|`、`||`、`&&`、尾随 `&` 与 `&>` 处的停止边界，同时完整遮蔽 shell 转义字面字符（`\;`、`\|`、`\&`、`\ `、`\\` 且不误吞 `\\;`）、直接引用的路径参数（含带空格与 `;`/`|`/`&` 的无扩展名目录，如 `cd "~/Documents/Notes; Archive"`）及路径段内单 `&`（如 `R&D`），并依据显式 `sh -c`/`eval` 前缀保留命令字符串尾部；严格 $O(n)$ 线性时间，完整保真非路径波浪号（`10~20`、`~50%`、`~1/2`、`com~apple~CloudDocs`）、孤立 `~/` 接空白/标点、相对路径与网页链接；服务端通告版本升至 `0.6.4`。
 - **Gemini Web & Gemini for Mac 实测证据分层归档与隔离工具枚举规程（`GEMINI_CLIENT.md`、`MAINTAINING.md`）**：归档受测主机正式 `v0.6.3` 上 Gemini for Mac（`1.150.3.1601`）的代表性核心读写证据（Codex 3 页各 20 条发现含 `coverage_unverified` 告警与 27 条公开正文多页读取、AntiGravity 25/25 完整分页读取与旧窗口 1 user + 18 assistant = 19 原生核查、Codeg/DeepSeek 受测窗口无正样本、原生确认卡下候选 Markdown 代表性受控交付）；分层归档隔离 Dev 文件探针观察（102 条 HTTP 中 `resources/*` 为 0、无 OpenAI 文件参数调用、594B 合成 PDF 文本对照、受测模式/载荷下未形成可信二进制导出或回存闭环，`file_export_tools.py` 维持与 `v0.6.3` 逐字节一致的 `2026-07-28` fail-closed 门控，域 4/5 取舍留待 Owner 拍板）；在 `MAINTAINING.md` 固化 14 / 18 / 27 分机配置差异与研发中心隔离启动/枚举/作用域校验规程。

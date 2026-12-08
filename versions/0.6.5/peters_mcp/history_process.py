@@ -120,12 +120,18 @@ class _ValidatedTopology:
     def __init__(self, project_id):
         self.project_id = project_id
         self.digest = None
+        self.all_digest = None
+        self.all_changed = False
 
     def observe(self, receipt):
         digest = receipt.digest_for(self.project_id)
         if self.digest is not None and self.digest != digest:
             raise AccessError("Project topology changed during validation.", code="restart_required")
         self.digest = digest
+        all_digest = receipt.digest_for(None)
+        if self.all_digest is not None and self.all_digest != all_digest:
+            self.all_changed = True
+        self.all_digest = all_digest
 
 
 def _worker(connection, spec, factory, task_ttl):
@@ -271,10 +277,16 @@ def _worker(connection, spec, factory, task_ttl):
                         if unified:
                             proof = task["topology"]
                             topo_project_id = _topology_project(task["operation"], task["arguments"], task["result"])
-                            if proof.digest is None or topo_project_id != proof.project_id:
-                                raise AccessError("Physical project scope was not verified.", code="restart_required")
-                            extra["topology_digest"] = proof.digest
-                            extra["topology_all_projects"] = (proof.project_id is None)
+                            if topo_project_id is None:
+                                if proof.all_changed or proof.all_digest is None:
+                                    raise AccessError("Project topology changed during validation.", code="restart_required")
+                                extra["topology_digest"] = proof.all_digest
+                                extra["topology_all_projects"] = True
+                            else:
+                                if proof.digest is None or topo_project_id != proof.project_id:
+                                    raise AccessError("Physical project scope was not verified.", code="restart_required")
+                                extra["topology_digest"] = proof.digest
+                                extra["topology_all_projects"] = False
                             extra["delivery_aliases"] = getattr(task["result"], "delivery_aliases", [])
                         send({"type": "delivery_start"})
                         # A late result is retained only in the child. A later demand

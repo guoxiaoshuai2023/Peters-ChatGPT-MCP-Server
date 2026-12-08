@@ -1374,6 +1374,40 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
                 self.assertEqual(_wt_entry(sr, wt_r)["branch"], "alpha修改")
             self.assertEqual(git_calls, [], "Unchanged Unicode branch must reuse warm cache with 0 Git calls")
 
+        # 1b. Trailing U+00A0 NO-BREAK SPACE (`alpha` -> `alpha\u00a0`) switch + warm reuse.
+        fixture_git(wt_d, "checkout", "alpha")
+        fixture_git(wt_r, "checkout", "alpha")
+        nbsp_branch = "alpha\u00a0"
+        nbsp_raced = set()
+        git_calls.clear()
+
+        def nbsp_git(root, op):
+            git_calls.append((Path(root), op))
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_d, repo_r) and p not in nbsp_raced:
+                nbsp_raced.add(p)
+                wt = wt_d if p == repo_d else wt_r
+                fixture_git(wt, "checkout", "-b", nbsp_branch)
+            return out
+
+        with patch.object(workspaces, "_git", nbsp_git):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            with local_tool_scope(catalog):
+                sd1 = catalog.repositories.discover("dir-sel")
+                sr1 = catalog.repositories.discover("repo-sel")
+            self.assertEqual(_wt_entry(sd1, wt_d)["branch"], nbsp_branch)
+            self.assertEqual(_wt_entry(sr1, wt_r)["branch"], nbsp_branch)
+            git_calls.clear()
+            for _ in range(3):
+                with local_tool_scope(catalog):
+                    sd = catalog.repositories.discover("dir-sel")
+                    sr = catalog.repositories.discover("repo-sel")
+                self.assertEqual(_wt_entry(sd, wt_d)["branch"], nbsp_branch)
+                self.assertEqual(_wt_entry(sr, wt_r)["branch"], nbsp_branch)
+            self.assertEqual(git_calls, [], "Unchanged U+00A0 branch must reuse warm cache with 0 Git calls")
+
         # 2. >256-byte selector switch sharing the first 256 bytes (`ref: refs/heads/...`) + warm reuse.
         # Construct multi-segment names so every path segment is <= 120 bytes (APFS-safe) while
         # `len("ref: refs/heads/" + b256) == 256` and `b288 = b256 + "/tail-extension-xyz"`.
@@ -1486,6 +1520,29 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
                     self.assertEqual(_wt_entry(rsr, rt_wt_r)["branch"], "rt-two")
                 self.assertEqual(rt_calls, [], "Unchanged reftable repo must reuse warm cache with 0 Git calls")
 
+                # Long >1,024-byte nested reftable branch (would ENAMETOOLONG as a loose ref!) must also warm-reuse!
+                rt_long_1 = "/".join(["r" * 96] * 12)  # 1,163 bytes
+                rt_long_2 = rt_long_1 + "-tail-end"    # 1,172 bytes
+                fixture_git(rt_wt_d, "checkout", "-b", rt_long_1)
+                fixture_git(rt_wt_r, "checkout", "-b", rt_long_1)
+                with local_tool_scope(rt_catalog):
+                    rt_catalog.repositories.discover_all()
+                rt_calls.clear()
+                for _ in range(3):
+                    with local_tool_scope(rt_catalog):
+                        rsd = rt_catalog.repositories.discover("rt-dir")
+                        rsr = rt_catalog.repositories.discover("rt-repo")
+                    self.assertEqual(_wt_entry(rsd, rt_wt_d)["branch"], rt_long_1)
+                    self.assertEqual(_wt_entry(rsr, rt_wt_r)["branch"], rt_long_1)
+                self.assertEqual(rt_calls, [], "Long >1,024-byte reftable branch must reuse warm cache with 0 Git calls")
+                fixture_git(rt_wt_d, "checkout", "-b", rt_long_2)
+                fixture_git(rt_wt_r, "checkout", "-b", rt_long_2)
+                with local_tool_scope(rt_catalog):
+                    rsd2 = rt_catalog.repositories.discover("rt-dir")
+                    rsr2 = rt_catalog.repositories.discover("rt-repo")
+                self.assertEqual(_wt_entry(rsd2, rt_wt_d)["branch"], rt_long_2)
+                self.assertEqual(_wt_entry(rsr2, rt_wt_r)["branch"], rt_long_2)
+
     def test_git_continuity_final_revalidation_rechecks_when_other_project_changes_mid_validation(self):
         """P2 R3 regression: when a thread's attribution relies on cross-project git_commit_continuity
         and another project's Git membership changes AFTER the initial continuity check during
@@ -1597,6 +1654,63 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
             })
         self.assertEqual(w_p2["status"], "ready")
         self.assertTrue(w_p2["entries"])
+
+        # Case 4: Unified Codex-backed `find_agent_threads` + `read_agent_thread` must ALSO enforce
+        # all-project topology stability during revalidation and parent delivery while keeping
+        # pre-change thread_ref & next_cursor valid once unrelated project changes settle!
+        core = AgentHistoryCore(policy, catalog, legacy, b"u" * 32)
+        with local_tool_scope(catalog):
+            ufind = legacy._drain(core.operation_iter("find_agent_threads", {
+                "project_id": "cont-a", "query": "Continuity Mid-Validation", "agent": "",
+                "source_id": "codex", "cursor": "", "limit": 10,
+                "actor": "a" * 64, "policy_actor": "local",
+            }))
+            ufind = legacy._drain(core.revalidate_result_iter("find_agent_threads", {
+                "project_id": "cont-a", "actor": "a" * 64, "policy_actor": "local",
+            }, ufind))
+        self.assertTrue(ufind._requires_all_projects_topology)
+        self.assertEqual(len(ufind["threads"]), 1)
+        tref = ufind["threads"][0]["thread_ref"]
+
+        with local_tool_scope(catalog):
+            uread = legacy._drain(core.operation_iter("read_agent_thread", {
+                "thread_ref": tref, "view": "all", "turn_id": "", "cursor": "", "limit": 2,
+                "max_chars": 800, "actor": "a" * 64, "policy_actor": "local",
+            }))
+        self.assertTrue(uread._requires_all_projects_topology)
+        self.assertIsNone(_topology_project("read_agent_thread", {}, uread))
+        self.assertTrue(uread["has_more"])
+        u_pre_cursor = uread["next_cursor"]
+
+        # Mutate cont-b mid-revalidation of unified `read_agent_thread` -> MUST raise restart_required!
+        orig_core_cfg = core._configuration_iter
+        core_cfg_calls = {"n": 0}
+
+        def mutate_cont_b_on_final_scope(*args, **kwargs):
+            core_cfg_calls["n"] += 1
+            if core_cfg_calls["n"] == 2:
+                _init_repo(proj_b / "unified-mid-repo", filename="umid.md")
+            return (yield from orig_core_cfg(*args, **kwargs))
+
+        with patch.object(core, "_configuration_iter", side_effect=mutate_cont_b_on_final_scope):
+            with self.assertRaises(AccessError) as ctx:
+                legacy._drain(core.revalidate_result_iter("read_agent_thread", {
+                    "actor": "a" * 64, "policy_actor": "local",
+                }, uread))
+        self.assertEqual(ctx.exception.code, "restart_required")
+
+        # Once cont-b is stable, pre-change `u_pre_cursor` on unified `read_agent_thread` succeeds cleanly!
+        with local_tool_scope(catalog):
+            uread2 = legacy._drain(core.operation_iter("read_agent_thread", {
+                "thread_ref": tref, "view": "all", "turn_id": "", "cursor": u_pre_cursor, "limit": 2,
+                "max_chars": 800, "actor": "a" * 64, "policy_actor": "local",
+            }))
+            uread2 = legacy._drain(core.revalidate_result_iter("read_agent_thread", {
+                "actor": "a" * 64, "policy_actor": "local",
+            }, uread2))
+        self.assertTrue(uread2._requires_all_projects_topology)
+        self.assertEqual(uread2["status"], "ready")
+        self.assertTrue(uread2["entries"])
 
 
 if __name__ == "__main__":

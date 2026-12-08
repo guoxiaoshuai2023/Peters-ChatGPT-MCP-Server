@@ -377,7 +377,7 @@ def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
             return False
         if _control_stamp(head_file) != recorded_head_stamp:
             return False
-        head_text = head_raw_text.strip()
+        head_text = head_raw_text.rstrip("\r\n")
         if head_text == "ref: refs/heads/.invalid":
             # Git reftable backend stores per-worktree HEAD and shared refs in tables.list.
             if pre_reftable == ("absent",):
@@ -414,7 +414,7 @@ def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
                 if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                     raise
                 return False
-            if ref_text is None or ref_text.strip() != head:
+            if ref_text is None or ref_text.rstrip("\r\n") != head:
                 return False
             if _control_stamp(ref_path) != recorded_stamp:
                 return False
@@ -1464,11 +1464,13 @@ class RepositoryRegistry:
         if facts is not None:
             facts.watch_root(root, git=True)
 
-        def _watch_head_ref(target_set, common, record):
+        def _watch_head_ref(target_set, common, record, *, is_reftable=False):
             if target_set is None:
                 return
             target_set.add(common / "packed-refs")
             target_set.add(common / "reftable" / "tables.list")
+            if is_reftable:
+                return
             branch = record.get("branch")
             if (isinstance(branch, str) and branch.startswith("refs/heads/")
                     and ".." not in Path(branch).parts and not any(ord(c) < 32 for c in branch)):
@@ -1575,6 +1577,7 @@ class RepositoryRegistry:
                     repo_pin = origin["repository_id"]
                     repo_common = origin["common"]
                     pre_stores = _ref_stores_stamp(repo_common) if (use_repo_cache or scan_meta_out is not None) else None
+                    is_reftable = bool(pre_stores is not None and pre_stores[1] != ("absent",))
                     records = _records(_git(repo_root, "worktrees"))
                     linked_idx = 0
                     for record in records:
@@ -1584,7 +1587,7 @@ class RepositoryRegistry:
                             continue
                         if record.get("bare"):
                             continue
-                        _watch_head_ref(r_head_refs, repo_common, record)
+                        _watch_head_ref(r_head_refs, repo_common, record, is_reftable=is_reftable)
                         if wt_path == root:
                             branch = record.get("branch")
                             r_main_meta = (branch.removeprefix("refs/heads/") if branch else None, record.get("HEAD"))
@@ -1694,6 +1697,7 @@ class RepositoryRegistry:
             if facts is not None:
                 facts.observe_registration(common)
             pre_stores = _ref_stores_stamp(common) if scan_meta_out is not None else None
+            is_reftable = bool(pre_stores is not None and pre_stores[1] != ("absent",))
             records = _records(_git(root, "worktrees"))
         except FileNotFoundError:
             if facts is not None and facts.locations[root] != ("absent",) and facts.locations[root / ".git"] != ("absent",):
@@ -1724,7 +1728,7 @@ class RepositoryRegistry:
             if path in roots:
                 continue
             roots.add(path)
-            _watch_head_ref(head_refs_out, common, record)
+            _watch_head_ref(head_refs_out, common, record, is_reftable=is_reftable)
             if path != root:
                 if linked_idx:
                     _time_left(5)

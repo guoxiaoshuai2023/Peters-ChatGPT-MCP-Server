@@ -846,6 +846,7 @@ class Record:
     fingerprint: str
     size: int
     source_instance: str = ""
+    uses_cross_project_continuity: bool = False
 
     @property
     def stable_id(self):
@@ -912,10 +913,11 @@ class _BrowseSession:
 
 
 class Prepared(dict):
-    def __init__(self, result, scope, vouchers):
+    def __init__(self, result, scope, vouchers, *, requires_all_projects_topology=False):
         super().__init__(result)
         self.scope = scope
         self.vouchers = vouchers
+        self._requires_all_projects_topology = bool(requires_all_projects_topology)
 
 
 class AgentHistoryCore:
@@ -1162,7 +1164,10 @@ class AgentHistoryCore:
         binding = _digest((config["scope"], stable_proof, scope.project))
         instance = scope.sources["codex"].instance_id if unified(self.policy) else ""
         canonical = canonical_identity("codex", instance, native_id)
-        return (yield from self._record_iter("codex", thread, original, binding, canonical, "codex", instance))
+        return (yield from self._record_iter(
+            "codex", thread, original, binding, canonical, "codex", instance,
+            uses_cross_project_continuity=bool(grant.get("_uses_cross_project_continuity")),
+        ))
 
     @staticmethod
     def _drain_iter(gen):
@@ -1172,10 +1177,15 @@ class AgentHistoryCore:
         except StopIteration as done:
             return done.value
 
-    def _record(self, source_id, thread, projection, context, canonical, backend, instance=""):
-        return self._drain_iter(self._record_iter(source_id, thread, projection, context, canonical, backend, instance))
+    def _record(self, source_id, thread, projection, context, canonical, backend, instance="",
+                *, uses_cross_project_continuity=False):
+        return self._drain_iter(self._record_iter(
+            source_id, thread, projection, context, canonical, backend, instance,
+            uses_cross_project_continuity=uses_cross_project_continuity,
+        ))
 
-    def _record_iter(self, source_id, thread, projection, context, canonical, backend, instance=""):
+    def _record_iter(self, source_id, thread, projection, context, canonical, backend, instance="",
+                     *, uses_cross_project_continuity=False):
         if not isinstance(projection, Projection) or len(projection.messages) > MAX_MESSAGES:
             raise _error("Thread projection exceeds the read budget.", "resource_exhausted")
         entries, size, positions = [], 0, set()
@@ -1202,7 +1212,8 @@ class AgentHistoryCore:
         agent = thread.agent if isinstance(thread.agent, str) and AGENT.fullmatch(thread.agent) else backend
         surface = thread.surface if isinstance(thread.surface, str) and AGENT.fullmatch(thread.surface) else "local"
         thread = replace(thread, agent=agent, surface=surface, updated_at=_time(thread.updated_at), title="")
-        return Record(source_id, thread, compact, context, canonical, backend, title, entries, fingerprint, size, instance)
+        return Record(source_id, thread, compact, context, canonical, backend, title, entries, fingerprint, size,
+                      instance, uses_cross_project_continuity=bool(uses_cross_project_continuity))
 
     def _load(self, scope, source_id, native_id, *, adapter=None, thread=None, allow_link=True,
               codex_config=None, codex_row=None):
@@ -2085,7 +2096,8 @@ class AgentHistoryCore:
                          "source_revision": _digest((frozen.canonical, frozen.projection.revision)),
                          "has_more": more, "next_cursor": self._token(scope, "read", key=cache_id, position=position,
                                                                    offset=offset, parameters=params) if more else None},
-                        scope.key, ("read", project_id, SnapshotProof.from_record(frozen)))
+                        scope.key, ("read", project_id, SnapshotProof.from_record(frozen)),
+                        requires_all_projects_topology=frozen.uses_cross_project_continuity)
 
     def operation_iter(self, operation, arguments):
         if operation == "find_agent_threads":
@@ -2129,6 +2141,7 @@ class AgentHistoryCore:
             raise _restart()
         codex_config = None
         codex_validated_rows = []
+        uses_continuity = bool(getattr(result, "_requires_all_projects_topology", False))
         if kind == "find":
             for item in evidence:
                 source, thread, proof = item[0], item[1], item[2]
@@ -2144,6 +2157,8 @@ class AgentHistoryCore:
                     codex_validated_rows.append((thread, codex_row))
                 else:
                     current = yield from self._load(scope, source, thread)
+                if current.uses_cross_project_continuity:
+                    uses_continuity = True
                 if current.proof != proof:
                     if (guard is None
                             or current.canonical[0] not in {"codex", "antigravity"}
@@ -2152,13 +2167,21 @@ class AgentHistoryCore:
                 yield {"phase": "authorization_check"}
         else:
             current = yield from self._load(scope, evidence.source_id, evidence.native_id)
+            if current.uses_cross_project_continuity:
+                uses_continuity = True
             if self._same_snapshot(scope, evidence, current):
                 result["appended_since_snapshot"] = True
+        result._requires_all_projects_topology = uses_continuity
         final_scope = None
         if kind != "find" or evidence:
             final_scope = yield from self._configuration_iter(project_id, arguments["actor"], arguments["policy_actor"])
             if final_scope.key != scope.key:
                 raise _restart()
+            if uses_continuity:
+                before_all = {pid: data["fingerprint"] for pid, data in scope.worktrees.items()}
+                after_all = {pid: data["fingerprint"] for pid, data in final_scope.worktrees.items()}
+                if after_all != before_all:
+                    raise _restart()
         if codex_config is not None:
             # Re-verify Codex scope, live SQLite metadata, and live file identity once
             # after the batch, reusing final_scope's fresh workspace discovery.

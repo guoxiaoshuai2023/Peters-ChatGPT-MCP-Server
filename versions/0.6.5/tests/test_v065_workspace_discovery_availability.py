@@ -433,15 +433,16 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
         legacy = HistoryAccess(None, catalog=catalog, unified_policy=policy)
         self.addCleanup(legacy.close)
 
-        # Inject 0.12s per _probe across 5 repos (~0.60s+ total > tight step_seconds=0.45s,
-        # wait_seconds=0.35s) so non-yielding discovery WOULD hit step_timeout -> restart_required,
-        # whereas cooperative yielding converges smoothly via processing -> ready!
+        # Inject 0.25s per _probe across 5 repos (~1.25s+ total > step_seconds=0.90s,
+        # wait_seconds=0.50s) so non-yielding discovery WOULD hit step_timeout -> restart_required,
+        # whereas cooperative yielding converges smoothly via processing -> ready even under taskpolicy -b!
         worker = IsolatedHistory(
             legacy,
             _factory=_slow_probe_build_core,
-            wait_seconds=0.35,
-            step_seconds=0.45,
-            _spec_extra={"agent_policy": policy, "agent_key": b"k" * 32, "probe_delay": 0.12},
+            wait_seconds=0.50,
+            step_seconds=0.90,
+            topology_seconds=12.0,
+            _spec_extra={"agent_policy": policy, "agent_key": b"k" * 32, "probe_delay": 0.25},
         )
         self.addCleanup(worker.close)
         actor = "a" * 64
@@ -1050,6 +1051,268 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
         self.assertEqual(_wt_head(r3, repo_b), h_b3, "Stale HEAD from raced discovery must not be cached")
         self.assertEqual(d3["fingerprint"], d1["fingerprint"])
         self.assertEqual(r3["fingerprint"], r1["fingerprint"])
+
+    def test_missing_or_regular_file_exclude_carveout_never_stalls_unrelated_reads_and_detects_transitions(self):
+        """P1 R2 regression: absent or regular-file allowlisted child under an excluded parent in
+        proj-b must witness cleanly (zero rediscovery loop) while transitions to/from a directory
+        with a repo or overlap remain detected and fail-closed.
+        """
+        proj_a = self.base / "proj-a"
+        proj_a.mkdir()
+        (proj_a / "note.md").write_text("alpha-ok\n", encoding="utf-8")
+        proj_b = self.base / "proj-b"
+        (proj_b / "private").mkdir(parents=True)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("proj-a", proj_a),
+            _dir_project("proj-b", proj_b, exclude=["private", "!private/allowed"]),
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+
+        # (a) Allowlisted child `private/allowed` is ABSENT -> unrelated read in proj-a completes fast, 0 rediscovery!
+        t0 = time.monotonic()
+        with patch.object(Catalog, "from_policy",
+                          side_effect=AssertionError("absent carveout child must not trigger rediscovery loop")):
+            with local_tool_scope(catalog):
+                self.assertEqual(catalog.read_file("proj-a", "note.md")["text"], "alpha-ok\n")
+        self.assertLess(time.monotonic() - t0, 2.0)
+
+        # (b) Allowlisted child `private/allowed` is a REGULAR FILE -> still commits cleanly without looping!
+        allowed_path = proj_b / "private" / "allowed"
+        allowed_path.write_text("just a file\n", encoding="utf-8")
+        with local_tool_scope(catalog):
+            proof = catalog.repositories.discover_all().topology
+            tok = project_token(catalog, "proj-a")
+        self.assertTrue(proof.current(policy.snapshot(), time.monotonic() + 5.0))
+        with patch.object(Catalog, "from_policy",
+                          side_effect=AssertionError("regular-file carveout child must not trigger rediscovery loop")):
+            with commit_project(catalog, "proj-a", tok, topology=proof):
+                pass
+            with local_tool_scope(catalog):
+                self.assertEqual(catalog.read_file("proj-a", "note.md")["text"], "alpha-ok\n")
+
+        # (c) Transition regular file -> directory containing a primary Git repo -> immediately discovered!
+        allowed_path.unlink()
+        carved_repo = _init_repo(allowed_path / "carved-repo")
+        with local_tool_scope(catalog):
+            roots = {w["root"] for w in catalog.list_worktrees("proj-b")["worktrees"]}
+            self.assertIn(str(carved_repo), roots)
+            self.assertEqual(catalog.read_file("proj-a", "note.md")["text"], "alpha-ok\n")
+
+        # If carved-repo adds an overlapping worktree in proj-a, proj-a fails closed!
+        intruder = proj_a / "carved-overlap"
+        fixture_git(carved_repo, "worktree", "add", "-b", "carved-ov", str(intruder))
+        with local_tool_scope(catalog):
+            with self.assertRaises(AccessError):
+                catalog.read_file("proj-a", "note.md")
+        fixture_git(carved_repo, "worktree", "remove", "--force", str(intruder))
+
+        # (d) Transition back to ABSENT -> proj-b drops carved-repo and proj-a stays fast and readable!
+        shutil.rmtree(allowed_path)
+        with local_tool_scope(catalog):
+            roots_after = {w["root"] for w in catalog.list_worktrees("proj-b")["worktrees"]}
+            self.assertNotIn(str(carved_repo), roots_after)
+            self.assertEqual(catalog.read_file("proj-a", "note.md")["text"], "alpha-ok\n")
+
+    def test_linked_worktree_detached_commit_and_same_oid_branch_switch_never_cache_stale_head(self):
+        """P2 R2 regression: in both directory and repository modes, a linked-worktree detached
+        commit or same-OID branch switch racing during discovery must never be cached with stale
+        HEAD/branch across subsequent warm calls, while preserving authorization fingerprints.
+        """
+        proj_dir = self.base / "dir-linked"
+        repo_d = _init_repo(proj_dir / "repo-d")
+        wt_d = self.base / "wt-d-linked"
+        fixture_git(repo_d, "worktree", "add", "-b", "branch-one", str(wt_d))
+
+        repo_r = _init_repo(self.base / "repo-linked")
+        wt_r = self.base / "wt-r-linked"
+        fixture_git(repo_r, "worktree", "add", "-b", "branch-one", str(wt_r))
+        pin_r = workspaces.repository_pin_v2(repo_r)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("dir-linked", proj_dir),
+            {"id": "repo-linked", "name": "repo-linked", "root": str(repo_r), "repository_id": pin_r},
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+
+        def _wt_entry(snap, wt_path):
+            return next(w for w in snap["worktrees"] if w["root"] == str(wt_path))
+
+        def _rev_head(wt_path):
+            return fixture_git(wt_path, "rev-parse", "HEAD").strip()
+
+        with local_tool_scope(catalog):
+            fp_d0 = catalog.repositories.discover("dir-linked")["fingerprint"]
+            fp_r0 = catalog.repositories.discover("repo-linked")["fingerprint"]
+
+        # 1. Same-OID branch switch racing right after `git worktree list` in BOTH modes.
+        real_git = workspaces._git
+        switched = set()
+
+        def switch_after_list(root, op):
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_d, repo_r) and p not in switched:
+                switched.add(p)
+                wt = wt_d if p == repo_d else wt_r
+                fixture_git(wt, "checkout", "-b", "branch-two")
+            return out
+
+        with patch.object(workspaces, "_git", switch_after_list):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            # Next 3 warm calls MUST all show `branch-two`, never stale `branch-one`!
+            for _ in range(3):
+                with local_tool_scope(catalog):
+                    sd = catalog.repositories.discover("dir-linked")
+                    sr = catalog.repositories.discover("repo-linked")
+                self.assertEqual(_wt_entry(sd, wt_d)["branch"], "branch-two")
+                self.assertEqual(_wt_entry(sr, wt_r)["branch"], "branch-two")
+                self.assertEqual(sd["fingerprint"], fp_d0)
+                self.assertEqual(sr["fingerprint"], fp_r0)
+
+        # 2. Linked-worktree detached HEAD commit racing right after `git worktree list` in BOTH modes.
+        fixture_git(wt_d, "checkout", "--detach")
+        fixture_git(wt_r, "checkout", "--detach")
+        detached_raced = set()
+
+        def detach_commit_after_list(root, op):
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_d, repo_r) and p not in detached_raced:
+                detached_raced.add(p)
+                wt = wt_d if p == repo_d else wt_r
+                (wt / "detached.txt").write_text("detached-commit\n", encoding="utf-8")
+                fixture_git(wt, "add", "detached.txt")
+                fixture_git(wt, "commit", "-m", "detached-commit")
+            return out
+
+        with patch.object(workspaces, "_git", detach_commit_after_list):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            new_d, new_r = _rev_head(wt_d), _rev_head(wt_r)
+            for _ in range(3):
+                with local_tool_scope(catalog):
+                    sd = catalog.repositories.discover("dir-linked")
+                    sr = catalog.repositories.discover("repo-linked")
+                ed = _wt_entry(sd, wt_d)
+                er = _wt_entry(sr, wt_r)
+                self.assertIsNone(ed["branch"])
+                self.assertIsNone(er["branch"])
+                self.assertEqual(ed["head"], new_d)
+                self.assertEqual(er["head"], new_r)
+                self.assertEqual(sd["fingerprint"], fp_d0)
+                self.assertEqual(sr["fingerprint"], fp_r0)
+
+    def test_legacy_git_continuity_index_sees_new_other_project_repo_while_preserving_cursor(self):
+        """P2 R2 regression: ProjectGitIndex cache must refresh when another project gains a new
+        repository so final revalidation observes full cross-project membership, while keeping
+        single-project read_codex_thread cursors valid.
+        """
+        proj_a = self.base / "proj-a"
+        proj_a.mkdir()
+        proj_b = self.base / "proj-b"
+        proj_b.mkdir()
+        tid_a = str(uuid.uuid4())
+        _write_codex_thread(self.codex_home, tid_a, proj_a, "Continuity Cache Key Check", turns=3)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("proj-a", proj_a),
+            _dir_project("proj-b", proj_b),
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+        legacy = HistoryAccess(None, catalog=catalog, unified_policy=policy)
+        self.addCleanup(legacy.close)
+
+        caller = {"actor": "a" * 64, "policy_actor": "local", "policy_digest": policy.snapshot()[1]}
+        with local_tool_scope(catalog):
+            prepared = legacy._drain(legacy._read_codex_thread_iter(
+                tid_a, limit=2, max_chars=800, caller=caller,
+            ))
+        self.assertTrue(prepared["has_more"])
+        cursor1 = prepared["next_cursor"]
+        # Warm _git_index with proj-a's bound config before proj-b changes.
+        cfg_before = prepared._validation_recipe[0]
+        idx_before = legacy._git_index(cfg_before)
+        self.assertEqual(idx_before._projects["proj-b"]["git_repos"], ())
+
+        # Add a new contained repo in proj-b -> cross-project continuity index MUST see it!
+        new_repo_b = _init_repo(proj_b / "added-repo")
+        with local_tool_scope(catalog):
+            fresh_cfg = legacy._drain(legacy._configuration_iter(caller=caller, project_id="proj-a"))
+            self.assertEqual(fresh_cfg["scope"], cfg_before["scope"], "Single-project cursor scope stays stable")
+            idx_after = legacy._git_index(fresh_cfg)
+            self.assertIn(
+                new_repo_b.resolve(),
+                idx_after._projects["proj-b"]["git_repos"],
+                f"Continuity index must include new proj-b repo {new_repo_b}: {idx_after._projects['proj-b']}",
+            )
+            # Revalidating the prepared result AND consuming cursor1 must both succeed!
+            legacy._drain(legacy.revalidate_result_iter("read_codex_thread", {}, prepared))
+            page2 = legacy._drain(legacy._read_codex_thread_iter(
+                tid_a, cursor=cursor1, limit=2, max_chars=800, caller=caller,
+            ))
+        self.assertEqual(page2["status"], "ready")
+        self.assertTrue(page2["entries"])
+
+    def test_receipt_validation_never_enumerates_newly_appearing_protected_directory(self):
+        """P2 R2 regression: when a protected root (such as policy.scratch) appears inside a
+        witnessed directory project after selection, TopologyReceipt.current() must never call
+        os.scandir on its inode and must defer to full discovery cleanly, while an ordinary
+        unprotected mkdir still passes local receipt verification.
+        """
+        proj_a = self.base / "proj-a"
+        proj_a.mkdir()
+        (proj_a / "ok.md").write_text("ok\n", encoding="utf-8")
+        proj_c = self.base / "proj-c"
+        proj_c.mkdir()
+        protected_scratch = proj_c / "agent-history-work"
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("proj-a", proj_a),
+            _dir_project("proj-c", proj_c),
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        policy.scratch = protected_scratch
+        policy.protected_paths = (*policy.protected_paths, protected_scratch)
+        catalog = Catalog.from_policy(policy)
+
+        # Capture proof while protected_scratch does NOT exist yet.
+        with local_tool_scope(catalog):
+            proof = catalog.repositories.discover_all().topology
+            tok = project_token(catalog, "proj-a")
+
+        # Ordinary unprotected mkdir still passes proof.current() cleanly.
+        (proj_c / "benign-dir").mkdir()
+        self.assertTrue(proof.current(policy.snapshot(), time.monotonic() + 5.0))
+        (proj_c / "benign-dir").rmdir()
+
+        # Re-capture clean proof, then materialize protected_scratch AFTER selection.
+        with local_tool_scope(catalog):
+            proof2 = catalog.repositories.discover_all().topology
+            tok2 = project_token(catalog, "proj-a")
+        protected_scratch.mkdir(mode=0o700)
+        scratch_ino = os.lstat(protected_scratch).st_ino
+
+        scanned_inos = []
+        real_scandir = os.scandir
+
+        def spy_scandir(target):
+            if isinstance(target, int):
+                scanned_inos.append(os.fstat(target).st_ino)
+            else:
+                scanned_inos.append(os.lstat(target).st_ino)
+            return real_scandir(target)
+
+        with patch.object(workspaces.os, "scandir", side_effect=spy_scandir):
+            self.assertFalse(proof2.current(policy.snapshot(), time.monotonic() + 5.0))
+            with commit_project(catalog, "proj-a", tok2, topology=proof2):
+                pass
+        self.assertNotIn(scratch_ino, scanned_inos,
+                         "Receipt validation and rediscovery must never call scandir on a protected root")
 
 
 if __name__ == "__main__":

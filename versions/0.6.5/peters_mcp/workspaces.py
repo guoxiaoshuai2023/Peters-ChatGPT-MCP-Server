@@ -118,7 +118,19 @@ def _scan_filtered_child_dirs(fd, rel_parts, exclude, is_excluded, carveouts):
     if len(rel_parts) >= MAX_CONTAINED_REPO_DEPTH:
         return (), True
     if is_excluded:
-        return tuple(carveouts), True
+        out = []
+        complete = True
+        for name in sorted(carveouts):
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                complete = False
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                out.append(name)
+        return tuple(out), complete
     names = []
     complete = True
     try:
@@ -145,14 +157,23 @@ def _scan_filtered_child_dirs(fd, rel_parts, exclude, is_excluded, carveouts):
     return tuple(out), complete
 
 
-def _verify_new_non_git_subtree(root_fd, initial_rels, exclude):
+def _verify_new_non_git_subtree(root_fd, initial_rels, exclude, guard=None):
     """Confirm a bounded set of newly created subdirectories contains no Git repositories.
 
     Used only by immutable TopologyReceipt.current() checks so benign create-only directory
     creation (e.g. `open_parent(create=True)`) does not spuriously invalidate a delivery
     receipt, while any new `.git` directory/pointer, symlink replacement, carveout subtree,
-    or >_MAX_LOCAL_DIR_RECHECKS new directories still invalidates it for out-of-lock rediscovery.
+    protected root / sibling project root, or >_MAX_LOCAL_DIR_RECHECKS new directories
+    still invalidates it for out-of-lock rediscovery without ever enumerating protected roots.
     """
+    if guard is None:
+        return False
+    fast_policy, root_key, prot_under_root, nested_other_keys, pinned_ids, persistent_pairs = guard
+    if not fast_policy:
+        return False
+    from .agent_history_policy import _identity
+    persistent_by_ino = dict(persistent_pairs)
+    nested_other_set = set(nested_other_keys)
     queue = deque(initial_rels)
     checked = 0
     while queue:
@@ -162,6 +183,9 @@ def _verify_new_non_git_subtree(root_fd, initial_rels, exclude):
         _time_left(5)
         sub_rel = queue.popleft()
         if len(sub_rel) >= MAX_CONTAINED_REPO_DEPTH:
+            return False
+        sub_key = (*root_key, *(unicodedata.normalize("NFC", part.casefold()) for part in sub_rel))
+        if any(sub_key[:len(pk)] == pk for pk in prot_under_root) or sub_key in nested_other_set:
             return False
         sub_is_exc = path_excluded(sub_rel, exclude)
         sub_carveouts = exclude_carveout_children(sub_rel, exclude) if sub_is_exc else ()
@@ -174,6 +198,21 @@ def _verify_new_non_git_subtree(root_fd, initial_rels, exclude):
             return False
         try:
             sub_before = os.fstat(sub_fd)
+            if _identity(sub_before) in pinned_ids:
+                return False
+            if sub_before.st_ino in persistent_by_ino:
+                try:
+                    if persistent_identity_fd(sub_fd) in persistent_by_ino[sub_before.st_ino]:
+                        return False
+                except AccessError as error:
+                    if error.code == "identity_cleanup_pending":
+                        raise AccessError(
+                            "Repository identity descriptor cleanup is unconfirmed.",
+                            code="source_cleanup_pending",
+                        ) from None
+                    if error.code in {"source_cleanup_pending", "restart_required"}:
+                        raise
+                    return False
             if _dotgit_kind(sub_fd) is not None:
                 return False
             sub_kids, sub_complete = _scan_filtered_child_dirs(sub_fd, sub_rel, exclude, False, ())
@@ -187,14 +226,15 @@ def _verify_new_non_git_subtree(root_fd, initial_rels, exclude):
     return True
 
 
-def _verify_changed_dir_witnesses(root, exclude, witnesses, changed, *, allow_new_non_git_dirs=False):
+def _verify_changed_dir_witnesses(root, exclude, witnesses, changed, *, allow_new_non_git_dirs=False, guard=None):
     """Recheck only modified witnessed directories via no-follow relative dir_fd.
 
     Returns refreshed witness list if every changed directory kept its exact inode,
     mode, owner, `.git` kind, and filtered child-directory set without concurrent
     mutation; otherwise returns None (requiring a full rescan or rediscovery).
     When `allow_new_non_git_dirs=True` (for immutable TopologyReceipt checks only),
-    a bounded set of newly added non-Git subdirectories is also verified no-follow.
+    a bounded set of newly added non-Git subdirectories is also verified no-follow
+    with full protected-root pruning before enumeration.
     """
     try:
         root_fd, _ = _open_path(root, directory=True)
@@ -240,7 +280,7 @@ def _verify_changed_dir_witnesses(root, exclude, witnesses, changed, *, allow_ne
             finally:
                 if rel_parts:
                     _close_source_fd(c_fd)
-        if pending_new_rels and not _verify_new_non_git_subtree(root_fd, pending_new_rels, exclude):
+        if pending_new_rels and not _verify_new_non_git_subtree(root_fd, pending_new_rels, exclude, guard=guard):
             return None
     finally:
         _close_source_fd(root_fd)
@@ -252,46 +292,81 @@ def _ref_stores_stamp(common):
             _control_stamp(common / "reftable" / "tables.list"))
 
 
-def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map):
-    """Verify HEAD values parsed from `git worktree list` match the sampled ref stamps.
+def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
+                                 controls_map, worktree_gitdirs, valid_roots):
+    """Verify HEAD selectors and OIDs parsed from `git worktree list` match live stamps.
 
-    Prevents caching an old HEAD alongside a newer ref stamp when a normal commit lands
-    between `git worktree list` and `_control_stamp(ref)`, with zero extra Git subprocesses.
+    Checks both each valid checkout's `<gitdir>/HEAD` selector/OID against its sampled
+    control stamp (catching linked-worktree detached commits and same-OID branch switches)
+    and each attached branch's ref-file / ref-store stamp (catching loose and packed commits),
+    with zero extra Git subprocesses.
     """
     if _ref_stores_stamp(common) != pre_stores:
         return False
     for record in records:
         if record.get("bare"):
             continue
-        branch = record.get("branch")
-        head = record.get("HEAD")
-        if not (isinstance(branch, str) and branch.startswith("refs/heads/")
-                and ".." not in Path(branch).parts and not any(ord(c) < 32 for c in branch)):
-            continue
-        if not isinstance(head, str) or not head:
-            continue
-        ref_path = common / branch
-        recorded_stamp = head_refs_map.get(ref_path)
-        if recorded_stamp is None:
-            return False
-        if recorded_stamp == ("absent",):
-            if _control_stamp(ref_path) != ("absent",):
-                return False
-            continue
         try:
-            fd, _ = _open_path(ref_path, directory=False)
+            wt_path = _clean_path(record["worktree"])
+        except (AccessError, TypeError):
+            continue
+        if wt_path not in valid_roots:
+            continue
+        gitdir = worktree_gitdirs.get(wt_path)
+        if gitdir is None:
+            return False
+        head_file = gitdir / "HEAD"
+        recorded_head_stamp = controls_map.get(head_file)
+        if recorded_head_stamp is None:
+            return False
+        try:
+            hfd, _ = _open_path(head_file, directory=False)
             try:
-                raw = os.read(fd, 128)
+                head_raw = os.read(hfd, 256)
             finally:
-                _close_source_fd(fd)
+                _close_source_fd(hfd)
         except (OSError, AccessError) as error:
             if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                 raise
             return False
-        if raw.strip() != head.encode("ascii", errors="ignore"):
+        if _control_stamp(head_file) != recorded_head_stamp:
             return False
-        if _control_stamp(ref_path) != recorded_stamp:
-            return False
+        head_text = head_raw.decode("ascii", errors="ignore").strip()
+        branch = record.get("branch")
+        head = record.get("HEAD")
+        if isinstance(branch, str) and branch:
+            if head_text != f"ref: {branch}":
+                return False
+            if not (branch.startswith("refs/heads/")
+                    and ".." not in Path(branch).parts and not any(ord(c) < 32 for c in branch)):
+                return False
+            if not isinstance(head, str) or not head:
+                return False
+            ref_path = common / branch
+            recorded_stamp = head_refs_map.get(ref_path)
+            if recorded_stamp is None:
+                return False
+            if recorded_stamp == ("absent",):
+                if _control_stamp(ref_path) != ("absent",):
+                    return False
+                continue
+            try:
+                fd, _ = _open_path(ref_path, directory=False)
+                try:
+                    raw = os.read(fd, 128)
+                finally:
+                    _close_source_fd(fd)
+            except (OSError, AccessError) as error:
+                if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                    raise
+                return False
+            if raw.strip() != head.encode("ascii", errors="ignore"):
+                return False
+            if _control_stamp(ref_path) != recorded_stamp:
+                return False
+        else:
+            if not isinstance(head, str) or not head or head_text != head:
+                return False
     return True
 
 
@@ -813,7 +888,7 @@ class TopologyReceipt:
                 _time_left(5)
                 if registration_stamp(common) != before:
                     return False
-            for root, exclude, witnesses, complete in self.directories:
+            for root, exclude, witnesses, complete, guard in self.directories:
                 if not complete:
                     return False
                 if not witnesses:
@@ -833,7 +908,7 @@ class TopologyReceipt:
                             return False
                 if changed:
                     if _verify_changed_dir_witnesses(
-                        root, exclude, witnesses, changed, allow_new_non_git_dirs=True,
+                        root, exclude, witnesses, changed, allow_new_non_git_dirs=True, guard=guard,
                     ) is None:
                         return False
         return True
@@ -956,7 +1031,8 @@ class RepositoryRegistry:
         return self.projects[project_id]
 
     @staticmethod
-    def _entry(root, default, pin, record=None, forced_state=None, reason=None, *, facts=None, preprobed=None):
+    def _entry(root, default, pin, record=None, forced_state=None, reason=None, *,
+               facts=None, preprobed=None, gitdirs_out=None):
         record = record or {}
         root = _clean_path(root)
         branch = record.get("branch")
@@ -983,6 +1059,8 @@ class RepositoryRegistry:
                         except (OSError, AccessError):
                             facts.complete = False
                             raise
+                    if gitdirs_out is not None:
+                        gitdirs_out[root] = probe["gitdir"]
                     entry["root_identity"] = probe["root_runtime_identity"]
         except (OSError, RuntimeError, AccessError) as error:
             if isinstance(error, AccessError) and error.code in {'source_cleanup_pending', 'restart_required'}:
@@ -1016,6 +1094,56 @@ class RepositoryRegistry:
         return {"project_id": project.id, "repository_id": pin, "mode": mode,
                 "fingerprint": _digest([project.id, pin, mode, sorted(scope)]), "worktrees": entries}
 
+    def _dir_guard_rules(self, project_id, root):
+        """Build immutable protected-root and sibling-project pruning rules for a directory root."""
+        from .agent_history_policy import AgentPolicy, _key
+
+        root_key = _key(root)
+        other_keys = tuple(
+            _key(other.root) for other_id, other in self.projects.items() if other_id != project_id
+        )
+        nested_other_keys = tuple(sorted(
+            ok for ok in other_keys if len(ok) > len(root_key) and ok[:len(root_key)] == root_key
+        ))
+        fast_policy = (
+            self.scope_policy is None
+            or (
+                isinstance(self.scope_policy, AgentPolicy)
+                and type(self.scope_policy).excludes is AgentPolicy.excludes
+            )
+        )
+        prot_under_root = ()
+        pinned_ids = set()
+        persistent_by_ino = {}
+        if fast_policy and self.scope_policy is not None:
+            raw_protected = []
+            for p in self.scope_policy.protected_paths or ():
+                raw_protected.append(p)
+                try:
+                    raw_protected.append(Path(p).resolve())
+                except (OSError, RuntimeError):
+                    pass
+            if getattr(self.scope_policy, "scratch", None) is not None:
+                raw_protected.append(self.scope_policy.scratch)
+                try:
+                    raw_protected.append(Path(self.scope_policy.scratch).resolve())
+                except (OSError, RuntimeError):
+                    pass
+            prot_under_root = tuple(dict.fromkeys(
+                pk for pk in map(_key, raw_protected)
+                if len(pk) > len(root_key) and pk[:len(root_key)] == root_key
+            ))
+            for ident in self.scope_policy.identities.values():
+                if ident is not None:
+                    pinned_ids.add(ident)
+            if self.scope_policy.scratch_identity is not None:
+                pinned_ids.add(self.scope_policy.scratch_identity)
+            for ident in self.scope_policy.persistent_roots:
+                persistent_by_ino.setdefault(ident["file_id"], []).append(ident)
+        persistent_pairs = tuple((ino, tuple(idents)) for ino, idents in persistent_by_ino.items())
+        return (fast_policy, root_key, prot_under_root, nested_other_keys,
+                frozenset(pinned_ids), persistent_pairs)
+
     def _contained_primary_repos_iter(self, project, root):
         """Bounded, no-symlink cooperative discovery of primary '.git' directories inside a directory project.
 
@@ -1029,41 +1157,19 @@ class RepositoryRegistry:
         rules once per root, yields cooperatively every bounded chunk of directories, and
         returns `(repos, witnesses, witnesses_complete)` for zero-TTL live verification.
         """
-        from .agent_history_policy import AgentPolicy, _identity, _key
+        from .agent_history_policy import _identity, _key
 
         if self.scope_policy is not None and self.scope_policy.excludes(root):
             return [], (), True
 
-        root_key = _key(root)
+        (fast_policy, root_key, prot_under_root, nested_other_tuple,
+         pinned_ids, persistent_pairs) = self._dir_guard_rules(project.id, root)
         other_keys = tuple(
             _key(other.root) for other_id, other in self.projects.items() if other_id != project.id
         )
         root_inside_other = any(root_key[:len(ok)] == ok for ok in other_keys)
-        nested_other_keys = frozenset(
-            ok for ok in other_keys if len(ok) > len(root_key) and ok[:len(root_key)] == root_key
-        )
-        fast_policy = (
-            self.scope_policy is None
-            or (
-                isinstance(self.scope_policy, AgentPolicy)
-                and type(self.scope_policy).excludes is AgentPolicy.excludes
-            )
-        )
-        prot_under_root = ()
-        pinned_ids = set()
-        persistent_by_ino = {}
-        if fast_policy and self.scope_policy is not None and self.scope_policy.protected_paths:
-            prot_under_root = tuple(
-                pk for pk in map(_key, self.scope_policy.protected_paths)
-                if len(pk) > len(root_key) and pk[:len(root_key)] == root_key
-            )
-            for ident in self.scope_policy.identities.values():
-                if ident is not None:
-                    pinned_ids.add(ident)
-            if self.scope_policy.scratch_identity is not None:
-                pinned_ids.add(self.scope_policy.scratch_identity)
-            for ident in self.scope_policy.persistent_roots:
-                persistent_by_ino.setdefault(ident["file_id"], []).append(ident)
+        nested_other_keys = frozenset(nested_other_tuple)
+        persistent_by_ino = dict(persistent_pairs)
         need_path_key = bool(prot_under_root or nested_other_keys)
         exclude = getattr(project, "exclude", ())
 
@@ -1393,6 +1499,7 @@ class RepositoryRegistry:
                 rfacts = _TopologyFacts() if facts is not None else None
                 r_head_refs = set() if (use_repo_cache or head_refs_out is not None or scan_meta_out is not None) else None
                 r_entries = []
+                r_gitdirs = {}
                 r_main_meta = None
                 had_collision = False
                 try:
@@ -1428,6 +1535,7 @@ class RepositoryRegistry:
                             branch = record.get("branch")
                             r_main_meta = (branch.removeprefix("refs/heads/") if branch else None, record.get("HEAD"))
                             main_entry["branch"], main_entry["head"] = r_main_meta
+                            r_gitdirs[root] = origin["gitdir"]
                             continue
                         if wt_path in seen_roots:
                             had_collision = True
@@ -1448,6 +1556,7 @@ class RepositoryRegistry:
                         entry = self._entry(
                             wt_path, False, repo_pin, record, facts=rfacts,
                             preprobed=origin if wt_path == repo_root else None,
+                            gitdirs_out=r_gitdirs,
                         )
                         r_entries.append(entry)
                         entries.append(entry)
@@ -1463,8 +1572,12 @@ class RepositoryRegistry:
                                 and all(row["state"] != "unavailable" for row in r_entries)):
                             try:
                                 head_refs = tuple((path, _control_stamp(path)) for path in sorted(r_head_refs or ()))
+                                r_valid_roots = {Path(row["root"]) for row in r_entries if row["state"] == "valid"}
+                                if r_main_meta is not None:
+                                    r_valid_roots.add(root)
                                 refs_consistent = _verify_head_refs_consistent(
                                     repo_common, records, pre_stores, dict(head_refs),
+                                    dict(ctrls), r_gitdirs, r_valid_roots,
                                 )
                                 if not refs_consistent and scan_meta_out is not None:
                                     scan_meta_out["head_refs_consistent"] = False
@@ -1544,6 +1657,7 @@ class RepositoryRegistry:
             entry = self._entry(root, True, pin, forced_state="unavailable", reason="repository_discovery_unavailable")
             return self._snapshot(project, pin, "repository", [entry])
         entries, roots = [], set()
+        repo_gitdirs = {}
         linked_idx = 0
         for record in records:
             try:
@@ -1564,6 +1678,7 @@ class RepositoryRegistry:
             entries.append(self._entry(
                 path, path == root, pin, record, facts=facts,
                 preprobed=origin if path == root else None,
+                gitdirs_out=repo_gitdirs,
             ))
         if root not in roots:
             entries.append(self._entry(root, True, pin, forced_state="identity_mismatch",
@@ -1574,11 +1689,13 @@ class RepositoryRegistry:
         if facts is not None:
             facts.observe_registration(common)
         if scan_meta_out is not None:
-            if head_refs_out is not None:
+            if head_refs_out is not None and facts is not None:
                 try:
                     sampled = {path: _control_stamp(path) for path in sorted(head_refs_out)}
+                    valid_roots = {Path(row["root"]) for row in entries if row["state"] == "valid"}
                     scan_meta_out["head_refs_consistent"] = _verify_head_refs_consistent(
                         common, records, pre_stores, sampled,
+                        facts.controls, repo_gitdirs, valid_roots,
                     )
                     scan_meta_out["sampled_head_refs"] = tuple(sorted(sampled.items()))
                 except (OSError, AccessError) as error:
@@ -1672,9 +1789,11 @@ class RepositoryRegistry:
                 snap = cached["snapshot"]
                 if (snap["mode"] == "directory"
                         and any(row["is_default"] and row["state"] == "valid" for row in snap["worktrees"])):
+                    clean_root = _clean_path(project.root)
                     facts.directories[project_id] = (
-                        _clean_path(project.root), tuple(getattr(project, "exclude", ())),
+                        clean_root, tuple(getattr(project, "exclude", ())),
                         active_witnesses, active_complete,
+                        self._dir_guard_rules(project_id, clean_root),
                     )
                 return {**snap, "worktrees": [dict(row) for row in snap["worktrees"]]}
         pfacts = _TopologyFacts()
@@ -1691,9 +1810,11 @@ class RepositoryRegistry:
         self._merge_facts(facts, locs, ctrls, regs, pfacts.complete)
         if (snap["mode"] == "directory"
                 and any(row["is_default"] and row["state"] == "valid" for row in snap["worktrees"])):
+            clean_root = _clean_path(project.root)
             facts.directories[project_id] = (
-                _clean_path(project.root), tuple(getattr(project, "exclude", ())),
+                clean_root, tuple(getattr(project, "exclude", ())),
                 scan_meta.get("scan_witnesses", ()), bool(scan_meta.get("scan_witnesses_complete", False)),
+                self._dir_guard_rules(project_id, clean_root),
             )
         if (pfacts.complete and scan_meta.get("head_refs_consistent", False)
                 and all(row["state"] != "unavailable" for row in snap["worktrees"])):

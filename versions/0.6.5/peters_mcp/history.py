@@ -201,18 +201,26 @@ class HistoryAccess:
                        for tid, grant in threads.items() if tid not in denied}
             if snapshots is None:
                 snapshots = (yield from self.catalog.repositories.discover_all_iter()) if inherit and self.catalog else {}
+            all_fingerprints = {pid: snap["fingerprint"] for pid, snap in snapshots.items()}
             if epoch is not None and project_id and project_id in snapshots:
                 # Unified discovery already resolved cross-project overlaps into this
                 # project's own fingerprint; unrelated worktree changes in other projects
                 # must not invalidate single-project Codex cursors.
                 fingerprints = {project_id: snapshots[project_id]["fingerprint"]}
             else:
-                fingerprints = {pid: snap["fingerprint"] for pid, snap in snapshots.items()}
+                fingerprints = all_fingerprints
             gate = (epoch[1], caller, project_id) if epoch is not None else None
             scope_material = raw + json.dumps(fingerprints, sort_keys=True).encode()
             if gate is not None:
                 scope_material += json.dumps(gate, sort_keys=True).encode()
             scope = hashlib.sha256(scope_material).hexdigest()
+            # ProjectGitIndex consumes every project's snapshots to decide cross-project
+            # uniqueness; key its cache by the full multi-project topology rather than the
+            # single-project cursor scope.
+            index_material = raw + json.dumps(all_fingerprints, sort_keys=True).encode()
+            if epoch is not None:
+                index_material += json.dumps((epoch[1], caller), sort_keys=True).encode()
+            git_index_scope = hashlib.sha256(index_material).hexdigest()
             if epoch is not None and guard_codex and project_id and not any(
                     item["is_default"] and item["state"] == "valid"
                     for item in snapshots.get(project_id, {}).get("worktrees", ())):
@@ -225,6 +233,7 @@ class HistoryAccess:
                     "database": home.resolve() / data["state_db"], "unified": epoch is not None,
                     "caller": caller, "project_id": project_id, "tool_evidence": evidence,
                     "anchored_root": anchored_root,
+                    "_git_index_scope": git_index_scope,
                     "_scope_base": (raw, epoch[1], caller) if epoch is not None else None}
         except AccessError:
             raise
@@ -287,7 +296,7 @@ class HistoryAccess:
     def _git_index(self, config):
         idx = config.get("_git_index")
         if idx is None and self.catalog is not None:
-            cache_key = config.get("scope")
+            cache_key = config.get("_git_index_scope") or config.get("scope")
             cached = getattr(self, "_git_index_cache", None)
             if cached is not None and cached[0] == cache_key:
                 idx = cached[1]

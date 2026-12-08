@@ -6,7 +6,9 @@
 > **唯一机器可读版本指针**：[`RELEASES.json`](RELEASES.json)
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
 > **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（已完成正式 `v0.6.4` 27 工具主机上的 Gemini Web 与 Gemini for Mac 核心读写、受控候选交付、`2026-07-28` 二进制门控及 ChatGPT 完整 27 工具共用入口验收；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略，按方案 A 锁定 Gemini 正式范围并保留二进制文件能力为未来可重评需求）
-> **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（不修改 `versions/` 冻结快照与现网运行包，不新增后台服务或公网端口）
+> **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（对运行包、LaunchAgent 与现网策略**严格只读**，不修改 `versions/` 冻结快照，不新增后台服务或公网端口）
+> **零 Agent 通用生命周期 CLI**：[`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py)（面向任意 macOS 机器的一键首次安装 `install`、原子升级 `upgrade`、诊断 `doctor`、不可变布局迁移 `migrate-layout` 与自动/手动安全回滚 `rollback`，无需 AI Agent 编排）
+> **消费端 >=100× 部署优化方案**：[`docs/DEPLOYMENT_OPTIMIZATION_PLAN.md`](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md)
 
 ---
 
@@ -40,10 +42,11 @@
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" init-profile \
   --output "$BASE/private/host-profile.local.json" \
   --host-id <mac-mini|macbook-pro> \
+  --host-role <producer|consumer> \
   --display-name "<Mac mini|MacBook Pro>" \
   --chatgpt-plugin-name "<本机 ChatGPT 插件名>" \
   --repo-dir "$REPO" \
-  --runtime-dir "$BASE/runtime" \
+  --runtime-dir "$BASE/runtime/current" \
   --python-bin "$PY" \
   --origin-plist "$HOME/Library/LaunchAgents/<origin-label>.plist" \
   --origin-label "<origin-label>" \
@@ -53,6 +56,8 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" init-profile \
   --output-dir "$BASE/private/ops-view" \
   --rollback-dir "$BASE/private/<rollback-candidate-dir>"
 ```
+
+> 说明：`--host-role` 缺省时按 fail-closed 默认为 `producer`；消费主机显式设置为 `consumer` 以启用 `ACCEPTANCE_SPEC v2` 分层金丝雀与 `consumer_verified` 状态。`--runtime-dir` 保留规范路径与软链本身（不会提前解引用 `$BASE/runtime/current`）。新机器首次安装可直接运行下方 `tools/mcp_lifecycle.py install` 一键完成全部初始化。
 
 接入后执行一次只读同步探针与首次看板刷新：
 
@@ -67,9 +72,60 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/ops/mcp_ops.py" refresh --profile "$BA
 
 ---
 
-## 3. 多机标准维护与版本同步 SOP（一句指令自主执行）
+## 3. 一键安装、标准升级与安全回滚（零 AI Agent 通用主路径）
 
-当 Owner 对任意一台机器的本地 Agent 发出类似 **“按仓库标准流程核对/同步最新正式版并刷新看板”** 的指令时，本机 Agent 按以下步骤自主完成，无需人工转发指纹或交接长文：
+任意用户或维护者在任意一台 macOS 机器上均可直接使用 **`tools/mcp_lifecycle.py`** 完成首次安装、日常升级、健康诊断与安全回滚，**无需依赖 AI Agent 执行多步手工命令**，且全程严格遵守只读 `ops/` 隔离边界、origin-only 重启（绝不触动 Cloudflare 隧道）与本地私有策略零改动红线。
+
+### 3.1 新机器首次安装（`install`）
+
+```sh
+git clone https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server.git
+cd Peters-ChatGPT-MCP-Server
+
+# 交互引导安装，或非交互式一键初始化（支持 --no-launchd / --offline / --json）
+PYTHONDONTWRITEBYTECODE=1 python3.12 -B tools/mcp_lifecycle.py install \
+  --base-dir "/Users/<operator>/Peters-MCP" \
+  --project "/Users/<operator>/path/to/my-project" \
+  --host-role consumer
+```
+
+`install` 会自动完成：Python `>= 3.12` 检查、基于 `requirements.lock` 创建隔离 `.venv`、在所有授权项目根目录之外初始化 `0700` 私有策略目录、部署不可变 `releases/<ver>-<fp12>/` 与 `runtime/current` 软链及独立 `runtime/work/`（`PETERS_MCP_WORK_DIR`）、生成 `0600` `host-profile.local.json` 与 `ProcessType=Background` `-B` LaunchAgent plist、执行无锁竞争 Split Layer B 自检（Probe B1 + Probe B2），并输出本地机械耗时与外部等待耗时的分项统计及 Cloudflare Tunnel / ChatGPT / Gemini 接入指引。
+
+### 3.2 单命令幂等原子升级（`upgrade`，自动分层与失败自动回滚）
+
+```sh
+# 先只读预演升级级别（Tier 0/1/2）与影响域
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" upgrade \
+  --profile "$BASE/private/host-profile.local.json" --dry-run
+
+# 单命令执行预检、拉包验签、原子切流、origin-only 重启、Layer B 自检与只读 ops 刷新
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" upgrade \
+  --profile "$BASE/private/host-profile.local.json" --yes
+```
+
+- **双通道零新增设施拉包**：优先从 GitHub Release 下载预构建的确定性 `~383 KiB` `candidate.tar.gz` 并逐字节核验 `RELEASES.json` `candidate_fingerprint`；网络/代理不可达或传入 `--offline` 时自动无缝回退至本机源码构建并核对同一指纹。
+- **自动分层与最小验收**：
+  - **Tier 0（隔离内部修补）**：依赖/Schema/核心发现均未变，Layer B + 公网 HTTPS `401`/OAuth 探针通过后消费主机自动进入 `consumer_verified`（`0` 条阻塞 Web 验收）；
+  - **Tier 1（核心逻辑变更）**：Layer B 自动核验全项目/全工具后仅输出 **1 条 `release_canary`** 代表性待验目标；
+  - **Tier 2（`requirements.lock` / `tool_schema_digests` / 认证 / 导出协议 / plist 变更）**：自动预建隔离 `.venv-<req_sha12>`（复用同一 Python 3.12 framework 以保持 macOS TCC 权限），以 origin-only `bootout`+`bootstrap` 重载，并提示针对变更面执行定向 Web 复验。
+- **自动回滚保护**：切流后若旧 PID 排空、HTTP `401`、活进程 `lsof` 绑定、隧道 PID 不变性、`host_security_boundary_digest` 不变性、公网 HTTPS `401` 或 Split Layer B 任一项失败，CLI 立即自动切回 `previous`（在 `ThrottleInterval` 窗口内自动使用 origin-only `bootout`+`bootstrap` 规避 10 秒限流）、恢复 HTTP `401`、记录 `0600` 回滚回执、刷新降级看板并返回非零退出码。
+- **既有主机过渡布局迁移（`v0.6.5 → v0.6.6 → v0.6.7+`）**：
+  - 既有主机从 `v0.6.5` 升至 `v0.6.6` 时保持原可写 `runtime/` 布局（100% 兼容冻结 `v0.6.5` 回滚）；
+  - `v0.6.6` 稳定运行后，一次性执行 `tools/mcp_lifecycle.py migrate-layout --profile ...` 启用 `releases/<ver>-<fp12>/`（`0500`/`0400`）+ `runtime/current` & `runtime/previous` 原子软链与 `PETERS_MCP_WORK_DIR=$BASE/runtime/work`，此后所有 `v0.6.7+` 升级与回滚均享受 `<1 ms` 原子软链切换（如需紧急跨界回退至 `<= v0.6.5`，可使用 `tools/mcp_lifecycle.py rollback-legacy`）。
+
+### 3.3 状态查看、全面体检与手动安全回滚
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" status --profile "$BASE/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" doctor --profile "$BASE/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" rollback --profile "$BASE/private/host-profile.local.json" --yes
+```
+
+---
+
+## 3B. 传统手工多步 SOP（`<= v0.6.5` 兼容与离线排障参考）
+
+> 日常请优先使用上方第 3 节单命令 `tools/mcp_lifecycle.py`。以下传统手工分步流程保留供 `<= v0.6.5` 主机或底层排障对照：
 
 ### Step 1：同步公开仓库并核对目标版本
 ```sh
@@ -166,8 +222,9 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 
 1. **全量本地验证**：
    ```sh
-   # 1) 独立运维层单元测试与 RELEASES.json 一致性校验
+   # 1) 独立运维层与通用生命周期 CLI 单元测试 + RELEASES.json 一致性校验
    PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s ops/tests -v
+   PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tools/tests -v
    PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
 
    # 2) 当前稳定运行包全量合成回归测试
@@ -186,6 +243,8 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
 
 - 历史版本演进与指纹总表：[versions/README.md](versions/README.md)
 - 权威版本注册表：[RELEASES.json](RELEASES.json)
-- 统一验收规范：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
+- 统一验收规范（`ACCEPTANCE_SPEC v2`）：[ACCEPTANCE_SPEC.md](ACCEPTANCE_SPEC.md)
+- 消费端部署与 >=100× 生命周期优化方案：[docs/DEPLOYMENT_OPTIMIZATION_PLAN.md](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md)
+- 零 Agent 通用安装与升级 CLI：[tools/mcp_lifecycle.py](tools/mcp_lifecycle.py)
 - Gemini 接入与能力矩阵指南（正式 `v0.6.4` 27 工具共用入口验收与方案 A 边界）：[GEMINI_CLIENT.md](GEMINI_CLIENT.md)（配合 [`deployment/register_gemini_oauth_client.py`](deployment/register_gemini_oauth_client.py)）
 - 正式发布 Tag：`v0.6.5`（当前稳定基线，`86c7e366108f801905992bddffd657eb59d556d3`）、`v0.6.4`（推荐安全回滚基线，`797edf4a0f6ae878c6791cc20b8339603286c80f`）、`v0.6.3`（历史稳定基线，`27d5e95afd3131a2f58c1079068f80f89d9d6fc6`）、`v0.6.2`（历史稳定基线，`92f78c90f703170f8ad34e746b4823e6f965282b`）、`v0.6.1`（历史稳定基线，`60a3972dd882e81b75b5cdf64da6ad40e0c7ab5c`）、`v0.6.0`（历史稳定基线，`43086ca2f27a369e274b9b0be38d893310a02a61`）、`v0.5.9`（历史稳定基线，`3edb236e4908ac5a5488d916f6b2e600dd4b163d`）、`v0.5.8`（历史稳定基线，`5b79fc93e47df8694773b078b51c7df7ffffb257`）、`v0.5.5`（初始稳定基线，`b20a5891e3b5047cd6fc261f28223004de84fee0`）

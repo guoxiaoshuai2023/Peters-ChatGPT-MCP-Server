@@ -1,0 +1,225 @@
+name: Deterministic Release Asset Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & verify (e.g. v0.6.6)"
+        required: true
+        type: string
+      publish_release:
+        description: "Create/upload assets to GitHub Release (false = dry-run verify only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-release-asset:
+    name: build-and-publish-release-asset
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & validate RELEASES.json
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          event = os.environ["EVENT_NAME"]
+          tag = os.environ["INPUT_TAG"].strip() if event == "workflow_dispatch" else os.environ["REF_NAME"].strip()
+          if not tag.startswith("v") or len(tag) < 2:
+              raise SystemExit(f"Invalid release tag: {tag!r}")
+          version = tag[1:]
+          releases_doc = json.loads(Path("RELEASES.json").read_text(encoding="utf-8"))
+          entry = (releases_doc.get("releases") or {}).get(version)
+          if not isinstance(entry, dict):
+              raise SystemExit(f"Version {version!r} not found in RELEASES.json")
+          if entry.get("tag") and entry["tag"] != tag:
+              raise SystemExit(f"RELEASES.json tag={entry['tag']!r} does not match {tag!r}")
+          version_dir = entry["version_dir"]
+          if not (Path(version_dir) / "BUILD_SPEC.json").is_file():
+              raise SystemExit(f"Missing BUILD_SPEC.json in {version_dir}")
+          print(f"Resolved tag={tag} version={version} version_dir={version_dir}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"version_dir={version_dir}\n")
+          PY
+
+      - name: Set up Python 3.12 (with pip wheel cache)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "versions/*/requirements.lock"
+
+      - name: Install locked dependencies for manifest schema verification
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r "${{ steps.resolve.outputs.version_dir }}/requirements.lock"
+
+      - name: Build deterministic candidate tarball, manifest, and SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
+          VERSION_DIR: ${{ steps.resolve.outputs.version_dir }}
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
+          import gzip
+          import hashlib
+          import io
+          import json
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          src = Path(os.environ["VERSION_DIR"]).resolve()
+          spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+          releases = json.loads(Path("RELEASES.json").read_text(encoding="utf-8"))
+          rel_entry = releases["releases"][version]
+
+          # Verify RELEASES.json matches BUILD_SPEC.json before building
+          for field in ("snapshot_id", "source_content_fingerprint", "candidate_fingerprint", "rollback_fingerprint"):
+              if rel_entry.get(field) != spec.get(field):
+                  raise SystemExit(f"RELEASES.json {field} mismatch vs BUILD_SPEC.json")
+
+          dist_dir = Path("dist-release").resolve()
+          if dist_dir.exists():
+              shutil.rmtree(dist_dir)
+          dist_dir.mkdir(parents=True, mode=0o700)
+
+          tarball_name = f"peters-mcp-{tag}-candidate.tar.gz"
+          manifest_name = f"peters-mcp-{tag}-manifest.json"
+          tarball_path = dist_dir / tarball_name
+          manifest_out = dist_dir / manifest_name
+          sums_path = dist_dir / "SHA256SUMS"
+
+          builder = src / "tools" / "build_file_release.py"
+          help_text = subprocess.check_output([sys.executable, "-B", str(builder), "--help"], text=True)
+          supports_tarball = "--tarball" in help_text
+
+          with tempfile.TemporaryDirectory(prefix=f"release-build-{version}-") as tmp:
+              out = Path(tmp).resolve() / "release"
+              cmd = [
+                  sys.executable, "-B", str(builder),
+                  "--source", str(src),
+                  "--output", str(out),
+                  "--snapshot-id", spec["snapshot_id"],
+              ]
+              for item in spec["include"]:
+                  cmd.extend(["--include", item])
+              if supports_tarball:
+                  cmd.extend(["--tarball", str(tarball_path)])
+              built = json.loads(subprocess.check_output(cmd, text=True))
+              assert built["candidate"] == rel_entry["candidate_fingerprint"], built
+              assert built["rollback"] == rel_entry["rollback_fingerprint"], built
+
+              cand_dir = out / "candidate"
+              verified = json.loads(subprocess.check_output(
+                  [sys.executable, "-B", str(builder), "--verify", str(cand_dir)],
+                  text=True,
+              ))
+              assert verified["bundle_mode"] == "candidate"
+              assert verified["content_fingerprint"] == rel_entry["candidate_fingerprint"]
+
+              manifest_bytes = (cand_dir / "manifest.json").read_bytes()
+              manifest_doc = json.loads(manifest_bytes)
+              assert manifest_doc["source_content_fingerprint"] == rel_entry["source_content_fingerprint"]
+              manifest_out.write_bytes(manifest_bytes)
+
+              # Deterministic fallback packer for frozen versions (<= v0.6.5) lacking --tarball
+              if not supports_tarball:
+                  buf = io.BytesIO()
+                  with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+                      with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+                          for p in sorted(cand_dir.rglob("*")):
+                              if p.is_symlink() or p.is_dir():
+                                  continue
+                              rel = p.relative_to(cand_dir).as_posix()
+                              raw = p.read_bytes()
+                              ti = tarfile.TarInfo(name=rel)
+                              ti.size = len(raw)
+                              ti.mtime = 0
+                              ti.uid = 0
+                              ti.gid = 0
+                              ti.uname = ""
+                              ti.gname = ""
+                              ti.mode = 0o755 if os.access(p, os.X_OK) else 0o644
+                              tf.addfile(ti, io.BytesIO(raw))
+                  tarball_path.write_bytes(buf.getvalue())
+
+              # Round-trip extraction & byte-for-byte candidate_fingerprint verification!
+              extract_dir = Path(tmp).resolve() / "extracted"
+              extract_dir.mkdir(mode=0o700)
+              with tarfile.open(tarball_path, mode="r:gz") as tf:
+                  tf.extractall(extract_dir, filter="data")
+              rt_verified = json.loads(subprocess.check_output(
+                  [sys.executable, "-B", str(builder), "--verify", str(extract_dir)],
+                  text=True,
+              ))
+              assert rt_verified["content_fingerprint"] == rel_entry["candidate_fingerprint"], rt_verified
+
+          def sha256_file(path: Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          tar_sha = sha256_file(tarball_path)
+          man_sha = sha256_file(manifest_out)
+          sums_path.write_text(
+              f"{tar_sha}  {tarball_name}\n{man_sha}  {manifest_name}\n",
+              encoding="utf-8",
+          )
+          print(json.dumps({
+              "ok": True,
+              "tag": tag,
+              "version": version,
+              "candidate_fingerprint": rel_entry["candidate_fingerprint"],
+              "tarball_name": tarball_name,
+              "tarball_bytes": tarball_path.stat().st_size,
+              "tarball_sha256": tar_sha,
+              "manifest_sha256": man_sha,
+          }, indent=2))
+          PY
+
+      - name: Attach verified assets to GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "dist-release/peters-mcp-${RELEASE_TAG}-candidate.tar.gz" \
+              "dist-release/peters-mcp-${RELEASE_TAG}-manifest.json" \
+              "dist-release/SHA256SUMS" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "dist-release/peters-mcp-${RELEASE_TAG}-candidate.tar.gz" \
+              "dist-release/peters-mcp-${RELEASE_TAG}-manifest.json" \
+              "dist-release/SHA256SUMS" \
+              --title "Peters ChatGPT MCP Server ${RELEASE_TAG}" \
+              --notes "Deterministic verified release candidate bundle for ${RELEASE_TAG} (verified against RELEASES.json candidate_fingerprint)."
+          fi

@@ -31,9 +31,10 @@ import re
 import secrets
 from typing import Any
 
-from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
+from . import ACCEPTANCE_CONTRACT_VERSION, COMPATIBLE_ACCEPTANCE_CONTRACTS, SCHEMA_VERSION
 from .common import (
     HOST_ID_RE,
+    HOST_ROLES,
     ICLOUD_CONFLICT_RE,
     SAFE_ID_RE,
     SHA256_RE,
@@ -42,6 +43,7 @@ from .common import (
     is_icloud_placeholder,
     parse_utc,
     read_json_strict,
+    sha256_canonical,
     try_materialize_icloud,
     utc_iso,
     utc_now,
@@ -49,7 +51,17 @@ from .common import (
     verify_self_sha256,
     with_self_sha256,
 )
-from .releases import check_host_release
+from .inspect_host import validate_host_probe_attestation
+from .releases import (
+    CANONICAL_MANIFEST_DOMAINS_SET,
+    TIER1_DOMAINS,
+    TIER2_DOMAINS,
+    check_host_release,
+    classify_upgrade_tier,
+    has_complete_v2_digests,
+    match_release_by_fingerprint,
+    max_upgrade_tier,
+)
 
 CANONICAL_SOURCES = ("codex", "antigravity", "codeg", "deepseek")
 CANONICAL_CAPABILITIES = (
@@ -67,7 +79,7 @@ NEGATIVE_SECURITY_CHECKS = (
     ("non_public_content_redaction", "非公开信息与隐藏推理/高敏感内容隔离脱敏"),
 )
 
-VALID_TARGET_TYPES = frozenset({"repo_agent", "capability", "negative_security"})
+VALID_TARGET_TYPES = frozenset({"repo_agent", "capability", "negative_security", "release_canary"})
 VALID_VERDICTS = frozenset({
     "passed_real",
     "passed_controlled",
@@ -75,12 +87,15 @@ VALID_VERDICTS = frozenset({
     "coverage_unconfirmed",
     "failed",
 })
+POSITIVE_INDEPENDENT_VERDICTS = frozenset({"passed_real", "passed_controlled", "verified_no_sample"})
 VALID_EVIDENCE_TIERS = frozenset({
     "real_chatgpt_business",
     "real_chatgpt_controlled",
     "native_audit",
     "l4_isolated",
+    "host_automated_contract_probe",
 })
+VALID_UPGRADE_TIERS = frozenset({"tier0_patch", "tier1_core", "tier2_major"})
 VALID_VERIFIER_ROLES = frozenset({"independent", "developer_self_check"})
 VALID_FAILURE_REASONS = frozenset({
     "mcp_missing_native_session",
@@ -100,6 +115,39 @@ _CONSERVATIVE_VERDICT_RANK = {
     "coverage_unconfirmed": 3,
     "failed": 4,
 }
+
+
+def target_domain_key(
+    target_type: str,
+    *,
+    capability_id: str | None = None,
+    check_id: str | None = None,
+) -> str | None:
+    """Map an acceptance target to its canonical manifest v2 domain_code_digests key."""
+    if target_type == "repo_agent":
+        return "agent_history"
+    if target_type == "capability":
+        return capability_id if capability_id in CANONICAL_MANIFEST_DOMAINS_SET else None
+    if target_type == "negative_security":
+        return check_id if check_id in CANONICAL_MANIFEST_DOMAINS_SET else None
+    return None
+
+
+def live_tool_schema_digest(runtime: dict[str, Any] | None) -> str | None:
+    """Extract the active tool schema digest for the host's runtime tool tier (14 / 18 / 27)."""
+    if not isinstance(runtime, dict):
+        return None
+    direct = runtime.get("active_tool_schema_digest")
+    if isinstance(direct, str) and SHA256_RE.fullmatch(direct):
+        return direct
+    schemas = runtime.get("tool_schema_digests")
+    if isinstance(schemas, dict) and schemas:
+        tier = runtime.get("active_tool_tier")
+        if isinstance(tier, str) and isinstance(schemas.get(tier), str) and SHA256_RE.fullmatch(schemas[tier]):
+            return schemas[tier]
+        if all(isinstance(k, str) and isinstance(v, str) and SHA256_RE.fullmatch(v) for k, v in schemas.items()):
+            return sha256_canonical(schemas)
+    return None
 
 
 def effective_security_digest(snapshot: dict[str, Any]) -> str | None:
@@ -145,12 +193,16 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"capability requires capability_id in {CANONICAL_CAPABILITIES}")
         if verdict == "verified_no_sample":
             raise ValueError("enabled capability targets are directly testable and cannot use verdict='verified_no_sample'")
-    else:
+    elif target_type == "negative_security":
         valid_checks = {cid for cid, _ in NEGATIVE_SECURITY_CHECKS}
         if check_id not in valid_checks:
             raise ValueError(f"negative_security requires check_id in {sorted(valid_checks)}")
         if verdict == "verified_no_sample":
             raise ValueError("negative_security checks are mandatory and cannot use verdict='verified_no_sample'")
+    else:
+        # release_canary: host-level representative canary for Tier 1 / Tier 2 consumer upgrades
+        if verdict == "verified_no_sample":
+            raise ValueError("release_canary requires live client verification and cannot use verdict='verified_no_sample'")
 
     # Cryptographic bindings
     rt_fp = record.get("verified_runtime_fingerprint")
@@ -160,9 +212,37 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("verified_runtime_fingerprint must be a 64-hex SHA-256")
     if not isinstance(pol_fp, str) or not SHA256_RE.fullmatch(pol_fp):
         raise ValueError("verified_policy_digest must be a 64-hex SHA-256")
-    if target_type != "negative_security":
+    if target_type not in {"negative_security", "release_canary"}:
         if not isinstance(scope_fp, str) or not SHA256_RE.fullmatch(scope_fp):
             raise ValueError("verified_item_scope_digest must be a 64-hex SHA-256")
+
+    # Optional ACCEPTANCE_SPEC v2 cryptographic bindings
+    optional_v2_digests: dict[str, str] = {}
+    for v2_key in (
+        "verified_domain_code_digest",
+        "verified_requirements_sha256",
+        "verified_tool_schema_digest",
+        "verified_server_wiring_digest",
+        "verified_core_auth_digest",
+        "verified_export_protocol_digest",
+    ):
+        v2_val = record.get(v2_key)
+        if v2_val is not None:
+            if not isinstance(v2_val, str) or not SHA256_RE.fullmatch(v2_val):
+                raise ValueError(f"{v2_key} must be a 64-hex SHA-256 when provided")
+            optional_v2_digests[v2_key] = v2_val
+
+    canary_tier = record.get("canary_tier")
+    if canary_tier is not None and canary_tier not in VALID_UPGRADE_TIERS:
+        raise ValueError(f"Invalid canary_tier: {canary_tier!r}")
+    canary_domains = record.get("canary_domains")
+    clean_canary_domains: list[str] | None = None
+    if canary_domains is not None:
+        if not isinstance(canary_domains, list) or any(
+            not isinstance(d, str) or d not in CANONICAL_MANIFEST_DOMAINS_SET for d in canary_domains
+        ):
+            raise ValueError("canary_domains must be a list of canonical manifest domain keys")
+        clean_canary_domains = sorted(set(canary_domains))
 
     # Anti-fake-green semantic constraints
     if verdict == "passed_real":
@@ -255,7 +335,7 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "acceptance_contract_version": contract_ver,
         "verified_runtime_fingerprint": rt_fp,
         "verified_policy_digest": pol_fp,
-        "verified_item_scope_digest": scope_fp if target_type != "negative_security" else pol_fp,
+        "verified_item_scope_digest": scope_fp if target_type not in {"negative_security", "release_canary"} else pol_fp,
         "bound_snapshot_seq": bound_seq,
         "bound_snapshot_sha256": bound_sha,
         "tested_projects": tested_projects,
@@ -264,6 +344,12 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "evidence_ref": (record.get("evidence_ref") or "").strip(),
         "notes": (record.get("notes") or "").strip(),
     }
+    for v2_key, v2_val in optional_v2_digests.items():
+        normalized[v2_key] = v2_val
+    if canary_tier is not None:
+        normalized["canary_tier"] = canary_tier
+    if clean_canary_domains is not None:
+        normalized["canary_domains"] = clean_canary_domains
     if bound_cap_dt is not None:
         normalized["bound_snapshot_captured_at_utc"] = utc_iso(bound_cap_dt, subsecond=True)
     if started_dt is not None:
@@ -893,20 +979,75 @@ def _binding_mismatch_reasons(
     live_security_fp: str | None,
     is_negative_security: bool,
     capability_authorized_projects: list[str] | None,
+    live_domain_digest: str | None = None,
+    live_requirements_sha256: str | None = None,
+    live_tool_schema_digest: str | None = None,
+    live_server_wiring_digest: str | None = None,
+    live_core_auth_digest: str | None = None,
 ) -> list[str]:
-    """Return binding mismatch reasons for a single independent record against the live target."""
+    """Return binding mismatch reasons for a single independent record against the live target.
+
+    ACCEPTANCE_SPEC v2 domain-scoped inheritance:
+    - When BOTH record and live snapshot carry v2 digests (domain_code_digest, requirements_sha256,
+      tool_schema_digest, server_wiring_digest), unchanged domains inherit across runtime bumps.
+    - When EITHER side lacks v2 digests (e.g. <= v0.6.5 or legacy v1 events), falls back fail-closed
+      to monolithic verified_runtime_fingerprint == live_rt_fp.
+    """
     reasons: list[str] = []
-    if not live_rt_fp or rec["verified_runtime_fingerprint"] != live_rt_fp:
-        reasons.append(
-            f"runtime_version_changed:verified={rec['verified_runtime_fingerprint'][:12]},live={(live_rt_fp or 'missing')[:12]}"
+    rec_dom = rec.get("verified_domain_code_digest")
+    rec_req = rec.get("verified_requirements_sha256")
+    rec_schema = rec.get("verified_tool_schema_digest")
+    rec_wiring = rec.get("verified_server_wiring_digest")
+    rec_auth = rec.get("verified_core_auth_digest")
+
+    if live_rt_fp and rec["verified_runtime_fingerprint"] == live_rt_fp:
+        # Same exact bundle fingerprint; still fail-closed if record's v2 sub-digests contradict live.
+        if rec_dom and live_domain_digest and rec_dom != live_domain_digest:
+            reasons.append(f"domain_code_changed:verified={rec_dom[:12]},live={live_domain_digest[:12]}")
+        if rec_req and live_requirements_sha256 and rec_req != live_requirements_sha256:
+            reasons.append("requirements_lock_changed")
+        if rec_schema and live_tool_schema_digest and rec_schema != live_tool_schema_digest:
+            reasons.append("tool_schema_digest_changed")
+        if rec_wiring and live_server_wiring_digest and rec_wiring != live_server_wiring_digest:
+            reasons.append("server_wiring_changed")
+        if rec_auth and live_core_auth_digest and rec_auth != live_core_auth_digest:
+            reasons.append("core_auth_code_changed")
+    else:
+        has_v2_rec = all(
+            isinstance(x, str) and bool(SHA256_RE.fullmatch(x))
+            for x in (rec_dom, rec_req, rec_schema, rec_wiring)
+        ) and (
+            not live_core_auth_digest
+            or (isinstance(rec_auth, str) and bool(SHA256_RE.fullmatch(rec_auth)))
         )
+        has_v2_live = all(
+            isinstance(x, str) and bool(SHA256_RE.fullmatch(x))
+            for x in (live_rt_fp, live_domain_digest, live_requirements_sha256, live_tool_schema_digest, live_server_wiring_digest)
+        )
+        if has_v2_rec and has_v2_live:
+            assert isinstance(rec_dom, str) and isinstance(live_domain_digest, str)
+            if rec_dom != live_domain_digest:
+                reasons.append(f"domain_code_changed:verified={rec_dom[:12]},live={live_domain_digest[:12]}")
+            if rec_req != live_requirements_sha256:
+                reasons.append("requirements_lock_changed")
+            if rec_schema != live_tool_schema_digest:
+                reasons.append("tool_schema_digest_changed")
+            if rec_wiring != live_server_wiring_digest:
+                reasons.append("server_wiring_changed")
+            if live_core_auth_digest and rec_auth != live_core_auth_digest:
+                reasons.append("core_auth_code_changed")
+        else:
+            reasons.append(
+                f"runtime_version_changed:verified={rec['verified_runtime_fingerprint'][:12]},live={(live_rt_fp or 'missing')[:12]}"
+            )
+
     if is_negative_security:
         if not live_security_fp or rec["verified_policy_digest"] != live_security_fp:
             reasons.append("host_security_boundary_changed")
     else:
         if not live_scope_fp or rec["verified_item_scope_digest"] != live_scope_fp:
             reasons.append("item_permission_or_scope_changed")
-    if rec.get("acceptance_contract_version") != ACCEPTANCE_CONTRACT_VERSION:
+    if rec.get("acceptance_contract_version") not in COMPATIBLE_ACCEPTANCE_CONTRACTS:
         reasons.append(
             f"acceptance_contract_changed:{rec.get('acceptance_contract_version')}->{ACCEPTANCE_CONTRACT_VERSION}"
         )
@@ -920,6 +1061,53 @@ def _binding_mismatch_reasons(
             if revoked_tested:
                 reasons.append(f"tested_project_no_longer_authorized:{','.join(revoked_tested)}")
     return reasons
+
+
+def _resolve_consumer_upgrade_tier(
+    latest: dict[str, Any],
+    consumer_ctx: dict[str, Any],
+) -> str:
+    """Conservatively resolve the upgrade tier between a prior verified record and live runtime."""
+    att = consumer_ctx["attestation"]
+    tier = att["upgrade_tier"]
+    releases_doc = consumer_ctx.get("releases_doc")
+    live_rt = consumer_ctx.get("live_rt") or {}
+
+    prev_entry = match_release_by_fingerprint(releases_doc, latest.get("verified_runtime_fingerprint")) if releases_doc else None
+    if prev_entry is not None and has_complete_v2_digests(prev_entry) and has_complete_v2_digests(live_rt):
+        tier = max_upgrade_tier(tier, classify_upgrade_tier(prev_entry, live_rt)["tier"])
+
+    live_req = consumer_ctx.get("live_requirements_sha256")
+    live_schema = consumer_ctx.get("live_tool_schema_digest")
+    live_wiring = consumer_ctx.get("live_server_wiring_digest")
+    live_auth = consumer_ctx.get("live_core_auth_digest")
+    live_exp_proto = consumer_ctx.get("live_export_protocol_digest")
+    live_dom = consumer_ctx.get("live_domain_digest")
+    domain_key = consumer_ctx.get("live_domain_key")
+
+    if latest.get("verified_requirements_sha256") and live_req and latest["verified_requirements_sha256"] != live_req:
+        tier = "tier2_major"
+    if latest.get("verified_tool_schema_digest") and live_schema and latest["verified_tool_schema_digest"] != live_schema:
+        tier = "tier2_major"
+    if latest.get("verified_core_auth_digest") and live_auth and latest["verified_core_auth_digest"] != live_auth:
+        tier = "tier2_major"
+    if latest.get("verified_export_protocol_digest") and live_exp_proto and latest["verified_export_protocol_digest"] != live_exp_proto:
+        tier = "tier2_major"
+    if latest.get("verified_server_wiring_digest") and live_wiring and latest["verified_server_wiring_digest"] != live_wiring:
+        tier = max_upgrade_tier(tier, "tier1_core")
+    if latest.get("verified_domain_code_digest") and live_dom and latest["verified_domain_code_digest"] != live_dom:
+        if domain_key in TIER2_DOMAINS:
+            tier = "tier2_major"
+        elif domain_key in {"original_file_export", "chunked_file_export"}:
+            # Escalate to tier2_major if export_protocol_digest is absent (fail-closed) or changed;
+            # stay tier1_core when export_protocol_digest proves wire protocol was untouched.
+            if prev_entry is None and not (latest.get("verified_export_protocol_digest") and live_exp_proto):
+                tier = "tier2_major"
+            else:
+                tier = max_upgrade_tier(tier, "tier1_core")
+        elif domain_key in TIER1_DOMAINS:
+            tier = max_upgrade_tier(tier, "tier1_core")
+    return tier
 
 
 def _evaluate_target_status(
@@ -940,16 +1128,23 @@ def _evaluate_target_status(
     capability_authorized_projects: list[str] | None = None,
     extra_stale_reasons: list[str] | None = None,
     scope_unverified_reason: str | None = None,
+    live_domain_digest: str | None = None,
+    live_requirements_sha256: str | None = None,
+    live_tool_schema_digest: str | None = None,
+    live_server_wiring_digest: str | None = None,
+    live_core_auth_digest: str | None = None,
+    consumer_ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pure-function 8-state evaluator with current-scope-first precedence and anti-fake-green rules.
+    """Pure-function ACCEPTANCE_SPEC v2 evaluator with current-scope-first precedence and anti-fake-green rules.
 
-    Records bound to the CURRENT live runtime/scope/contract ALWAYS govern the current state
-    so an older-scope test finishing later can never mask a current-scope failure (or pass);
-    all historical-scope records remain preserved in `historical_evidence` for auditability.
-    When `scope_unverified_reason` is set (e.g. startup-frozen config pending restart or same-second
-    ambiguous), the capability is explicitly surfaced as `coverage_unconfirmed` (no prior history)
-    or `stale` (with prior history) rather than falsely open OR silently `not_authorized`.
+    - `snapshot_expired` (24h telemetry freshness) is decoupled into host-level `telemetry_freshness`
+      and NEVER wipes valid cells to `stale`.
+    - `developer_self_check` and `host_automated_contract_probe` NEVER mint `passed_real`,
+      `passed_controlled`, or `verified_no_sample`.
+    - `consumer_verified` (strictly distinct from `passed_real`) is granted ONLY when all 5 consumer
+      conditions hold on an eligible consumer host with unchanged scope & security boundary.
     """
+    _ = snapshot_expired, snapshot_age_hours  # Tracked at host-level telemetry_freshness (ACCEPTANCE_SPEC v2)
     indep = sorted((r for r in records if r["verifier_role"] == "independent"), key=_record_sort_key)
     dev_notes = sorted((r for r in records if r["verifier_role"] == "developer_self_check"), key=_record_sort_key)
 
@@ -1000,6 +1195,9 @@ def _evaluate_target_status(
     current_records: list[dict[str, Any]] = []
     historical_records: list[tuple[dict[str, Any], list[str]]] = []
     for rec in indep:
+        # Defense-in-depth anti-fake-green: host_automated_contract_probe can never act as a positive independent verdict.
+        if rec.get("evidence_tier") == "host_automated_contract_probe" and rec.get("verdict") in POSITIVE_INDEPENDENT_VERDICTS:
+            continue
         mismatches = _binding_mismatch_reasons(
             rec,
             live_rt_fp=live_rt_fp,
@@ -1007,11 +1205,26 @@ def _evaluate_target_status(
             live_security_fp=live_security_fp,
             is_negative_security=is_negative_security,
             capability_authorized_projects=capability_authorized_projects,
+            live_domain_digest=live_domain_digest,
+            live_requirements_sha256=live_requirements_sha256,
+            live_tool_schema_digest=live_tool_schema_digest,
+            live_server_wiring_digest=live_server_wiring_digest,
+            live_core_auth_digest=live_core_auth_digest,
         )
         if not mismatches:
             current_records.append(rec)
         else:
             historical_records.append((rec, mismatches))
+
+    if not current_records and not historical_records:
+        return {
+            "status": "unverified",
+            "stale_reasons": [],
+            "latest_evidence": None,
+            "historical_evidence": [],
+            "developer_notes": dev_notes[-3:],
+            "mcp_probe": mcp_probe,
+        }
 
     if current_records:
         latest = current_records[-1]
@@ -1065,8 +1278,6 @@ def _evaluate_target_status(
 
     if not host_health_ok:
         mismatch_reasons.append(f"host_health_degraded:{','.join(host_health_issues[:4])}")
-    if snapshot_expired:
-        mismatch_reasons.append(f"host_snapshot_stale:{snapshot_age_hours:.1f}h")
     if host_sync_degraded:
         mismatch_reasons.append(f"icloud_sync_degraded:{','.join(sorted(set(host_sync_codes))[:4])}")
     for reason in extra_stale_reasons or ():
@@ -1074,6 +1285,57 @@ def _evaluate_target_status(
             mismatch_reasons.append(reason)
 
     if mismatch_reasons:
+        # Evaluate honest consumer_verified (strictly distinct from passed_real) when ONLY code/version changed.
+        if (
+            consumer_ctx
+            and consumer_ctx.get("eligible_host") is True
+            and not scope_unverified_reason
+            and not extra_stale_reasons
+            and verdict in POSITIVE_INDEPENDENT_VERDICTS
+            and latest.get("evidence_tier") != "host_automated_contract_probe"
+            and latest.get("acceptance_contract_version") in COMPATIBLE_ACCEPTANCE_CONTRACTS
+            and live_security_fp is not None
+            and latest.get("verified_policy_digest") == live_security_fp
+            and (is_negative_security or (live_scope_fp is not None and latest.get("verified_item_scope_digest") == live_scope_fp))
+        ):
+            cap_tested_ok = True
+            if capability_authorized_projects is not None and verdict in {"passed_real", "passed_controlled"}:
+                tested = list(latest.get("tested_projects") or [])
+                cap_tested_ok = bool(tested and set(tested).issubset(set(capability_authorized_projects)))
+            if cap_tested_ok:
+                eff_tier = _resolve_consumer_upgrade_tier(latest, consumer_ctx)
+                att = consumer_ctx["attestation"]
+                if eff_tier == "tier0_patch" or consumer_ctx.get("canary_passed") is True:
+                    latest_canary = consumer_ctx.get("latest_canary")
+                    return {
+                        "status": "consumer_verified",
+                        "stale_reasons": [],
+                        "latest_evidence": latest,
+                        "historical_evidence": hist_trail,
+                        "developer_notes": dev_notes[-3:],
+                        "mcp_probe": mcp_probe,
+                        "consumer_verification": {
+                            "tier": eff_tier,
+                            "attestation_captured_at_utc": att["captured_at_utc"],
+                            "canary_record_id": (
+                                latest_canary.get("record_id")
+                                if (latest_canary and consumer_ctx.get("canary_passed"))
+                                else None
+                            ),
+                        },
+                    }
+                # Conditions (1)-(4) hold on Tier 1/2 before release_canary sign-off:
+                # mark awaiting_release_canary so acceptance-targets.json collapses 33 cells into 1 canary target.
+                return {
+                    "status": "stale",
+                    "stale_reasons": [*mismatch_reasons, f"awaiting_release_canary:{eff_tier}"],
+                    "latest_evidence": latest,
+                    "historical_evidence": hist_trail,
+                    "developer_notes": dev_notes[-3:],
+                    "mcp_probe": mcp_probe,
+                    "awaiting_release_canary": True,
+                    "awaiting_canary_tier": eff_tier,
+                }
         return {
             "status": "stale",
             "stale_reasons": mismatch_reasons,
@@ -1147,8 +1409,10 @@ def compute_dashboard_model(
                 })
             hosts_out.append({
                 "host_id": hid,
+                "host_role": "producer",
                 "display_name": hid,
                 "snapshot_missing": True,
+                "telemetry_freshness": {"stale": True, "age_hours": None, "threshold_hours": snapshot_stale_hours},
                 "sync_warnings": h_warns,
                 "sync_degraded": True,
                 "local_inspect_status": local_status,
@@ -1163,10 +1427,18 @@ def compute_dashboard_model(
         captured_dt = parse_utc(snap["captured_at_utc"])
         age_hours = max(0.0, (now - captured_dt).total_seconds() / 3600.0)
         snapshot_expired = age_hours > snapshot_stale_hours
+        telemetry_freshness = {
+            "stale": snapshot_expired,
+            "age_hours": round(age_hours, 2),
+            "threshold_hours": snapshot_stale_hours,
+        }
+        raw_role = snap.get("host_role")
+        host_role = raw_role if raw_role in HOST_ROLES else "producer"
         rt = snap.get("runtime") or {}
         pol = snap.get("policy") or {}
         health = snap.get("health") or {"ok": False, "issues": ["missing_health"]}
-        live_rt_fp = rt.get("content_fingerprint") if (rt.get("runtime_binding_verified") is True and rt.get("verified_clean") is True) else None
+        binding_ok = rt.get("runtime_binding_verified") is True and rt.get("verified_clean") is True
+        live_rt_fp = rt.get("content_fingerprint") if binding_ok else None
         live_security_fp = effective_security_digest(snap)
         snap_seq = snap.get("snapshot_seq")
         snap_sha = snap.get("self_sha256")
@@ -1184,9 +1456,18 @@ def compute_dashboard_model(
             recent_local_inspect_error_codes=(local_status.get("last_error_codes") if isinstance(local_status, dict) else None),
         )
 
+        # Extract live v2 manifest digests (None when running <= v0.6.5 -> fail-closed v1 behavior)
+        live_domain_digests = rt.get("domain_code_digests") if (binding_ok and isinstance(rt.get("domain_code_digests"), dict)) else {}
+        live_reqs_sha = rt.get("requirements_sha256") if binding_ok else None
+        live_tool_schema_sha = live_tool_schema_digest(rt) if binding_ok else None
+        live_wiring_sha = rt.get("server_wiring_digest") if binding_ok else None
+        live_core_auth_sha = live_domain_digests.get("core_auth") if live_domain_digests else None
+        live_export_proto_sha = rt.get("export_protocol_digest") if binding_ok else None
+
         repo_agent_recs: dict[tuple[str, str], list[dict[str, Any]]] = {}
         cap_recs: dict[str, list[dict[str, Any]]] = {}
         sec_recs: dict[str, list[dict[str, Any]]] = {}
+        canary_recs: list[dict[str, Any]] = []
         for r in h_records:
             tt = r["target_type"]
             if tt == "repo_agent":
@@ -1195,11 +1476,104 @@ def compute_dashboard_model(
                 cap_recs.setdefault(r["capability_id"], []).append(r)
             elif tt == "negative_security":
                 sec_recs.setdefault(r["check_id"], []).append(r)
+            elif tt == "release_canary":
+                canary_recs.append(r)
+
+        # Validate Layer B attestation & host-level release_canary state for consumer hosts
+        valid_attestation = None
+        if binding_ok and snap.get("host_probe_attestation") is not None:
+            valid_attestation = validate_host_probe_attestation(
+                snap.get("host_probe_attestation"),
+                host_id=hid,
+                live_rt_fp=live_rt_fp,
+                live_pid=rt.get("pid"),
+                live_security_fp=live_security_fp,
+                live_tool_schema_digests=rt.get("tool_schema_digests") if isinstance(rt.get("tool_schema_digests"), dict) else None,
+                live_active_tool_tier=rt.get("active_tool_tier"),
+                require_self_sha256=False,
+            )
+
+        live_release_entry = match_release_by_fingerprint(releases_doc, live_rt_fp)
+        live_approved_production = bool(
+            live_release_entry is not None
+            and live_release_entry.get("status") == "approved_production"
+            and rt.get("bundle_mode") == "candidate"
+        )
+
+        # Evaluate current-binding independent release_canary records
+        indep_canaries = sorted(
+            (
+                r for r in canary_recs
+                if r["verifier_role"] == "independent"
+                and r.get("acceptance_contract_version") in COMPATIBLE_ACCEPTANCE_CONTRACTS
+                and live_rt_fp is not None
+                and live_security_fp is not None
+                and r.get("verified_runtime_fingerprint") == live_rt_fp
+                and r.get("verified_policy_digest") == live_security_fp
+                and not (r.get("evidence_tier") == "host_automated_contract_probe" and r.get("verdict") in POSITIVE_INDEPENDENT_VERDICTS)
+            ),
+            key=_record_sort_key,
+        )
+        latest_canary = indep_canaries[-1] if indep_canaries else None
+        canary_passed = bool(latest_canary and latest_canary["verdict"] in {"passed_real", "passed_controlled"})
+        canary_failed = bool(latest_canary and latest_canary["verdict"] == "failed")
+
+        consumer_host_eligible = bool(
+            host_role == "consumer"
+            and live_approved_production
+            and bool(health.get("ok"))
+            and binding_ok
+            and not sync_degraded
+            and valid_attestation is not None
+            and valid_attestation.get("all_passed") is True
+            and not canary_failed
+        )
+
+        def _make_consumer_ctx(domain_key: str | None) -> dict[str, Any] | None:
+            if not consumer_host_eligible:
+                return None
+            return {
+                "eligible_host": True,
+                "attestation": valid_attestation,
+                "canary_passed": canary_passed,
+                "canary_failed": canary_failed,
+                "latest_canary": latest_canary,
+                "releases_doc": releases_doc,
+                "live_rt": rt,
+                "live_domain_key": domain_key,
+                "live_domain_digest": live_domain_digests.get(domain_key) if domain_key else None,
+                "live_requirements_sha256": live_reqs_sha,
+                "live_tool_schema_digest": live_tool_schema_sha,
+                "live_server_wiring_digest": live_wiring_sha,
+                "live_core_auth_digest": live_core_auth_sha,
+                "live_export_protocol_digest": live_export_proto_sha,
+            }
+
+        def _attach_v2_target_expectations(entry: dict[str, Any], domain_key: str | None) -> dict[str, Any]:
+            dom_digest = live_domain_digests.get(domain_key) if domain_key else None
+            if dom_digest:
+                entry["expected_domain_code_digest"] = dom_digest
+            if live_reqs_sha:
+                entry["expected_requirements_sha256"] = live_reqs_sha
+            if live_tool_schema_sha:
+                entry["expected_tool_schema_digest"] = live_tool_schema_sha
+            if live_wiring_sha:
+                entry["expected_server_wiring_digest"] = live_wiring_sha
+            if live_core_auth_sha:
+                entry["expected_core_auth_digest"] = live_core_auth_sha
+            if live_export_proto_sha:
+                entry["expected_export_protocol_digest"] = live_export_proto_sha
+            return entry
+
+        canary_covered_count = 0
+        canary_required_tier: str | None = None
+        canary_affected_domains: set[str] = set()
 
         # 1. Evaluate Project x Agent matrix
         matrix_out: dict[str, dict[str, Any]] = {}
         counts = {
             "passed_real": 0,
+            "consumer_verified": 0,
             "passed_controlled": 0,
             "verified_no_sample": 0,
             "coverage_unconfirmed": 0,
@@ -1210,6 +1584,7 @@ def compute_dashboard_model(
         }
         ps_map = snap.get("project_sources") or {}
         projects = snap.get("projects") or []
+        hist_domain_key = target_domain_key("repo_agent")
         for proj in projects:
             pid = proj["id"]
             matrix_out[pid] = {}
@@ -1228,6 +1603,12 @@ def compute_dashboard_model(
                     host_sync_codes=sync_codes,
                     records=repo_agent_recs.get((pid, sid), []),
                     mcp_probe=cell_live.get("mcp_probe"),
+                    live_domain_digest=live_domain_digests.get(hist_domain_key) if hist_domain_key else None,
+                    live_requirements_sha256=live_reqs_sha,
+                    live_tool_schema_digest=live_tool_schema_sha,
+                    live_server_wiring_digest=live_wiring_sha,
+                    live_core_auth_digest=live_core_auth_sha,
+                    consumer_ctx=_make_consumer_ctx(hist_domain_key),
                 )
                 ev["grant_mode"] = cell_live.get("grant_mode")
                 ev["grant_detail"] = cell_live.get("grant_detail") or ""
@@ -1238,8 +1619,14 @@ def compute_dashboard_model(
                 ev["item_scope_digest"] = cell_live.get("item_scope_digest")
                 matrix_out[pid][sid] = ev
                 counts[ev["status"]] = counts.get(ev["status"], 0) + 1
-                if ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
-                    targets_out.append({
+                if ev.get("awaiting_release_canary"):
+                    canary_covered_count += 1
+                    t_tier = ev["awaiting_canary_tier"]
+                    canary_required_tier = t_tier if canary_required_tier is None else max_upgrade_tier(canary_required_tier, t_tier)
+                    if hist_domain_key:
+                        canary_affected_domains.add(hist_domain_key)
+                elif ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
+                    targets_out.append(_attach_v2_target_expectations({
                         "host_id": hid,
                         "display_name": snap.get("display_name") or hid,
                         "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
@@ -1257,7 +1644,7 @@ def compute_dashboard_model(
                         "expected_policy_digest": live_security_fp,
                         "expected_item_scope_digest": cell_live.get("item_scope_digest"),
                         "grant_mode": cell_live.get("grant_mode"),
-                    })
+                    }, hist_domain_key))
 
         # 2. Evaluate Host-level Capabilities (explicit authorized scope + explicit tested scope)
         caps_out: dict[str, Any] = {}
@@ -1279,6 +1666,7 @@ def compute_dashboard_model(
             scope_unverified_reason = f"startup_frozen_config:{live_act}" if is_startup_unverified else None
             if cap_unverified_excl_pids:
                 cap_extra_stale.append(f"exclude_rules_unverified:{','.join(cap_unverified_excl_pids)}")
+            cap_dom_key = target_domain_key("capability", capability_id=cid)
             ev = _evaluate_target_status(
                 authorized=bool(cap_live.get("enabled")),
                 live_rt_fp=live_rt_fp,
@@ -1294,10 +1682,16 @@ def compute_dashboard_model(
                 capability_authorized_projects=cap_auth_pids,
                 extra_stale_reasons=cap_extra_stale,
                 scope_unverified_reason=scope_unverified_reason,
+                live_domain_digest=live_domain_digests.get(cap_dom_key) if cap_dom_key else None,
+                live_requirements_sha256=live_reqs_sha,
+                live_tool_schema_digest=live_tool_schema_sha,
+                live_server_wiring_digest=live_wiring_sha,
+                live_core_auth_digest=live_core_auth_sha,
+                consumer_ctx=_make_consumer_ctx(cap_dom_key),
             )
             latest_ev = ev.get("latest_evidence")
             tested_projects = list(latest_ev.get("tested_projects") or []) if latest_ev else []
-            caps_out[cid] = {
+            cap_entry: dict[str, Any] = {
                 "enabled": bool(cap_live.get("enabled")),
                 "disk_configured_enabled": bool(cap_live.get("disk_configured_enabled", cap_live.get("enabled"))),
                 "mode": cap_live.get("mode"),
@@ -1320,6 +1714,12 @@ def compute_dashboard_model(
                 "historical_evidence": ev.get("historical_evidence") or [],
                 "developer_notes": ev["developer_notes"],
             }
+            if ev.get("consumer_verification"):
+                cap_entry["consumer_verification"] = ev["consumer_verification"]
+            if ev.get("awaiting_release_canary"):
+                cap_entry["awaiting_release_canary"] = True
+                cap_entry["awaiting_canary_tier"] = ev["awaiting_canary_tier"]
+            caps_out[cid] = cap_entry
             if is_startup_unverified:
                 unverified_entry = {
                     "host_id": hid,
@@ -1341,28 +1741,36 @@ def compute_dashboard_model(
                 }
                 host_unverified_caps.append(unverified_entry)
                 unverified_caps_out.append(unverified_entry)
-            elif cid != "agent_history" and cap_live.get("enabled") and ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
-                targets_out.append({
-                    "host_id": hid,
-                    "display_name": snap.get("display_name") or hid,
-                    "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
-                    "target_type": "capability",
-                    "capability_id": cid,
-                    "authorized_project_ids": cap_auth_pids,
-                    "current_status": ev["status"],
-                    "stale_reasons": ev["stale_reasons"],
-                    "snapshot_seq": snap_seq,
-                    "snapshot_self_sha256": snap_sha,
-                    "snapshot_captured_at_utc": snap["captured_at_utc"],
-                    "acceptance_contract_version": snap_contract,
-                    "expected_runtime_fingerprint": live_rt_fp,
-                    "expected_policy_digest": live_security_fp,
-                    "expected_item_scope_digest": cap_live.get("capability_scope_digest"),
-                })
+            elif cid != "agent_history" and cap_live.get("enabled"):
+                if ev.get("awaiting_release_canary"):
+                    canary_covered_count += 1
+                    t_tier = ev["awaiting_canary_tier"]
+                    canary_required_tier = t_tier if canary_required_tier is None else max_upgrade_tier(canary_required_tier, t_tier)
+                    if cap_dom_key:
+                        canary_affected_domains.add(cap_dom_key)
+                elif ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
+                    targets_out.append(_attach_v2_target_expectations({
+                        "host_id": hid,
+                        "display_name": snap.get("display_name") or hid,
+                        "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
+                        "target_type": "capability",
+                        "capability_id": cid,
+                        "authorized_project_ids": cap_auth_pids,
+                        "current_status": ev["status"],
+                        "stale_reasons": ev["stale_reasons"],
+                        "snapshot_seq": snap_seq,
+                        "snapshot_self_sha256": snap_sha,
+                        "snapshot_captured_at_utc": snap["captured_at_utc"],
+                        "acceptance_contract_version": snap_contract,
+                        "expected_runtime_fingerprint": live_rt_fp,
+                        "expected_policy_digest": live_security_fp,
+                        "expected_item_scope_digest": cap_live.get("capability_scope_digest"),
+                    }, cap_dom_key))
 
-        # 3. Evaluate Negative Security Baseline (bound to runtime_fp + host_security_boundary_digest)
+        # 3. Evaluate Negative Security Baseline (bound to domain/runtime_fp + host_security_boundary_digest)
         sec_out: list[dict[str, Any]] = []
         for check_id, label in NEGATIVE_SECURITY_CHECKS:
+            sec_dom_key = target_domain_key("negative_security", check_id=check_id)
             ev = _evaluate_target_status(
                 authorized=True,
                 live_rt_fp=live_rt_fp,
@@ -1376,17 +1784,35 @@ def compute_dashboard_model(
                 host_sync_codes=sync_codes,
                 records=sec_recs.get(check_id, []),
                 is_negative_security=True,
+                live_domain_digest=live_domain_digests.get(sec_dom_key) if sec_dom_key else None,
+                live_requirements_sha256=live_reqs_sha,
+                live_tool_schema_digest=live_tool_schema_sha,
+                live_server_wiring_digest=live_wiring_sha,
+                live_core_auth_digest=live_core_auth_sha,
+                consumer_ctx=_make_consumer_ctx(sec_dom_key),
             )
-            sec_out.append({
+            sec_entry: dict[str, Any] = {
                 "check_id": check_id,
                 "label": label,
                 "status": ev["status"],
                 "stale_reasons": ev["stale_reasons"],
                 "latest_evidence": ev["latest_evidence"],
                 "historical_evidence": ev.get("historical_evidence") or [],
-            })
-            if ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
-                targets_out.append({
+            }
+            if ev.get("consumer_verification"):
+                sec_entry["consumer_verification"] = ev["consumer_verification"]
+            if ev.get("awaiting_release_canary"):
+                sec_entry["awaiting_release_canary"] = True
+                sec_entry["awaiting_canary_tier"] = ev["awaiting_canary_tier"]
+            sec_out.append(sec_entry)
+            if ev.get("awaiting_release_canary"):
+                canary_covered_count += 1
+                t_tier = ev["awaiting_canary_tier"]
+                canary_required_tier = t_tier if canary_required_tier is None else max_upgrade_tier(canary_required_tier, t_tier)
+                if sec_dom_key:
+                    canary_affected_domains.add(sec_dom_key)
+            elif ev["status"] in {"failed", "unverified", "stale", "coverage_unconfirmed"}:
+                targets_out.append(_attach_v2_target_expectations({
                     "host_id": hid,
                     "display_name": snap.get("display_name") or hid,
                     "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
@@ -1402,7 +1828,62 @@ def compute_dashboard_model(
                     "expected_runtime_fingerprint": live_rt_fp,
                     "expected_policy_digest": live_security_fp,
                     "expected_item_scope_digest": live_security_fp,
-                })
+                }, sec_dom_key))
+
+        # 4. Emit at most ONE consolidated release_canary target for consumer Tier 1/2 (or surface failed canary)
+        release_canary_summary: dict[str, Any] = {
+            "required": False,
+            "tier": valid_attestation["upgrade_tier"] if valid_attestation else None,
+            "status": "not_required",
+            "covered_target_count": canary_covered_count,
+            "canary_domains": sorted(canary_affected_domains),
+            "latest_evidence": latest_canary,
+        }
+        if canary_failed:
+            release_canary_summary["required"] = True
+            release_canary_summary["status"] = "failed"
+            targets_out.append(_attach_v2_target_expectations({
+                "host_id": hid,
+                "display_name": snap.get("display_name") or hid,
+                "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
+                "target_type": "release_canary",
+                "canary_tier": (latest_canary.get("canary_tier") if latest_canary else None) or (valid_attestation["upgrade_tier"] if valid_attestation else "tier1_core"),
+                "canary_domains": sorted(canary_affected_domains),
+                "covered_target_count": canary_covered_count,
+                "current_status": "failed",
+                "stale_reasons": [f"release_canary_failed:{(latest_canary or {}).get('failure_reason') or 'failed'}"],
+                "snapshot_seq": snap_seq,
+                "snapshot_self_sha256": snap_sha,
+                "snapshot_captured_at_utc": snap["captured_at_utc"],
+                "acceptance_contract_version": snap_contract,
+                "expected_runtime_fingerprint": live_rt_fp,
+                "expected_policy_digest": live_security_fp,
+                "expected_item_scope_digest": live_security_fp,
+            }, None))
+        elif canary_covered_count > 0 and canary_required_tier is not None:
+            release_canary_summary["required"] = True
+            release_canary_summary["tier"] = canary_required_tier
+            release_canary_summary["status"] = "pending"
+            targets_out.append(_attach_v2_target_expectations({
+                "host_id": hid,
+                "display_name": snap.get("display_name") or hid,
+                "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
+                "target_type": "release_canary",
+                "canary_tier": canary_required_tier,
+                "canary_domains": sorted(canary_affected_domains),
+                "covered_target_count": canary_covered_count,
+                "current_status": "stale",
+                "stale_reasons": [f"awaiting_release_canary:{canary_required_tier}"],
+                "snapshot_seq": snap_seq,
+                "snapshot_self_sha256": snap_sha,
+                "snapshot_captured_at_utc": snap["captured_at_utc"],
+                "acceptance_contract_version": snap_contract,
+                "expected_runtime_fingerprint": live_rt_fp,
+                "expected_policy_digest": live_security_fp,
+                "expected_item_scope_digest": live_security_fp,
+            }, None))
+        elif canary_passed:
+            release_canary_summary["status"] = "passed"
 
         host_level_unscoped_grants = [
             {
@@ -1416,6 +1897,7 @@ def compute_dashboard_model(
 
         hosts_out.append({
             "host_id": hid,
+            "host_role": host_role,
             "display_name": snap.get("display_name") or hid,
             "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
             "ops_tool": snap.get("ops_tool"),
@@ -1426,6 +1908,9 @@ def compute_dashboard_model(
             "snapshot_age_hours": round(age_hours, 2),
             "snapshot_expired": snapshot_expired,
             "snapshot_stale_threshold_hours": snapshot_stale_hours,
+            "telemetry_freshness": telemetry_freshness,
+            "host_probe_attestation": valid_attestation,
+            "release_canary": release_canary_summary,
             "local_inspect_status": local_status,
             "host_level_unscoped_grants": host_level_unscoped_grants,
             "runtime": rt,
@@ -1457,6 +1942,7 @@ def compute_dashboard_model(
         key=lambda t: (
             prio.get(t["current_status"], 9),
             t["host_id"],
+            0 if t["target_type"] == "release_canary" else 1,
             t["target_type"],
             t.get("project_id") or t.get("capability_id") or t.get("check_id") or "",
         )

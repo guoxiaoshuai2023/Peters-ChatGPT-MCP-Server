@@ -1,4 +1,4 @@
-"""Authoritative RELEASES.json validator and lightweight host-vs-release comparator."""
+"""Authoritative RELEASES.json validator, upgrade tier classifier, and lightweight host comparator."""
 
 from __future__ import annotations
 
@@ -7,7 +7,248 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .common import SHA256_RE, parse_utc, read_json_strict, utc_now
+from .common import COMMIT_SHA_RE, SHA256_RE, parse_utc, read_json_strict, utc_now
+
+CANONICAL_MANIFEST_DOMAINS = (
+    "core_auth",
+    "project_files_read",
+    "candidate_markdown",
+    "native_file_save",
+    "original_file_export",
+    "chunked_file_export",
+    "agent_history",
+    "unauthorized_project_isolation",
+    "private_exclude_isolation",
+    "revocation_and_denied_threads",
+    "non_public_content_redaction",
+)
+CANONICAL_MANIFEST_DOMAINS_SET = frozenset(CANONICAL_MANIFEST_DOMAINS)
+
+TIER2_DOMAINS = frozenset({
+    "core_auth",
+})
+TIER1_DOMAINS = frozenset({
+    "project_files_read",
+    "candidate_markdown",
+    "native_file_save",
+    "original_file_export",
+    "chunked_file_export",
+    "unauthorized_project_isolation",
+    "private_exclude_isolation",
+    "revocation_and_denied_threads",
+})
+EXPORT_PROTOCOL_PATHS = frozenset({
+    "peters_mcp/file_export.py",
+    "peters_mcp/file_export_tools.py",
+    "peters_mcp/chunked_export_config.py",
+    "peters_mcp/native_chunk_receiver.py",
+    "peters_mcp/transport_asset.py",
+    "tools/native_receiver_loader.py",
+})
+TIER2_UNMAPPED_ENTRYPOINTS = frozenset({
+    "peters_mcp/cloudflare.py",
+    "peters_mcp/_file_release_mode.py",
+    "run_release.py",
+})
+UPGRADE_TIER_RANK = {
+    "tier0_patch": 0,
+    "tier1_core": 1,
+    "tier2_major": 2,
+}
+OPTIONAL_V2_SHA_FIELDS = (
+    "code_fingerprint",
+    "requirements_sha256",
+    "server_wiring_digest",
+    "history_core_digest",
+    "export_protocol_digest",
+)
+
+
+def max_upgrade_tier(a: str, b: str) -> str:
+    """Return the more conservative (higher-risk) upgrade tier."""
+    ra = UPGRADE_TIER_RANK.get(a, 2)
+    rb = UPGRADE_TIER_RANK.get(b, 2)
+    return a if ra >= rb else b
+
+
+def _validate_optional_v2_manifest_fields(entry: dict[str, Any], label: str) -> None:
+    msv = entry.get("manifest_schema_version")
+    if msv is not None and (type(msv) is not int or msv < 1):
+        raise ValueError(f"Invalid manifest_schema_version in {label}: {msv!r}")
+    for key in OPTIONAL_V2_SHA_FIELDS:
+        val = entry.get(key)
+        if val is not None and (not isinstance(val, str) or not SHA256_RE.fullmatch(val)):
+            raise ValueError(f"Invalid {key} in {label}")
+    for map_key in ("tool_schema_digests", "domain_code_digests"):
+        val = entry.get(map_key)
+        if val is not None:
+            if not isinstance(val, dict) or not val or any(
+                not isinstance(k, str) or not k or not isinstance(v, str) or not SHA256_RE.fullmatch(v)
+                for k, v in val.items()
+            ):
+                raise ValueError(f"Invalid {map_key} in {label}")
+            if map_key == "domain_code_digests" and set(val.keys()) != CANONICAL_MANIFEST_DOMAINS_SET:
+                raise ValueError(
+                    f"domain_code_digests in {label} must contain exact 11 canonical domains, got {sorted(val.keys())}"
+                )
+    dom_mods = entry.get("domain_code_modules")
+    if dom_mods is not None:
+        if not isinstance(dom_mods, dict) or any(
+            not isinstance(k, str) or not isinstance(v, list) or any(not isinstance(p, str) for p in v)
+            for k, v in dom_mods.items()
+        ):
+            raise ValueError(f"Invalid domain_code_modules in {label}")
+
+
+def has_complete_v2_digests(manifest: dict[str, Any] | None) -> bool:
+    """Return True iff manifest/runtime dict carries all required v2 cryptographic digests."""
+    if not isinstance(manifest, dict):
+        return False
+    for key in ("requirements_sha256", "server_wiring_digest", "history_core_digest"):
+        val = manifest.get(key)
+        if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+            return False
+    schemas = manifest.get("tool_schema_digests")
+    if not isinstance(schemas, dict) or not schemas or any(
+        not isinstance(k, str) or not isinstance(v, str) or not SHA256_RE.fullmatch(v)
+        for k, v in schemas.items()
+    ):
+        return False
+    domains = manifest.get("domain_code_digests")
+    if not isinstance(domains, dict) or not CANONICAL_MANIFEST_DOMAINS_SET.issubset(domains.keys()):
+        return False
+    return all(isinstance(domains[d], str) and bool(SHA256_RE.fullmatch(domains[d])) for d in CANONICAL_MANIFEST_DOMAINS)
+
+
+def classify_upgrade_tier(
+    prev_manifest: dict[str, Any] | None,
+    next_manifest: dict[str, Any] | None,
+    *,
+    plist_changed: bool = False,
+) -> dict[str, Any]:
+    """Pure cryptographic classifier returning tier0_patch / tier1_core / tier2_major, changed domains, and reasons.
+
+    Fail-closed rules (ACCEPTANCE_SPEC v2):
+    - tier2_major: plist_changed OR missing v2 digests OR requirements_sha256 changed OR
+      tool_schema_digests changed OR core_auth changed OR original_file_export/chunked_file_export changed
+      OR unmapped core transport/launcher .py changed.
+    - tier1_core: not Tier 2, AND (server_wiring_digest changed OR project_files_read changed OR
+      candidate_markdown changed OR native_file_save changed OR history_core_digest changed OR
+      unauthorized_project_isolation/private_exclude_isolation/revocation_and_denied_threads changed
+      OR unmapped non-isolated .py changed).
+    - tier0_patch: only isolated internal module(s) such as non_public_content_redaction (or docs/version) changed.
+    """
+    tier2_reasons: list[str] = []
+    tier1_reasons: list[str] = []
+    tier0_reasons: list[str] = []
+    changed_domains: list[str] = []
+
+    if plist_changed:
+        tier2_reasons.append("plist_changed")
+
+    if not has_complete_v2_digests(prev_manifest) or not has_complete_v2_digests(next_manifest):
+        tier2_reasons.append("missing_v2_manifest_digests")
+        return {
+            "tier": "tier2_major",
+            "changed_domains": changed_domains,
+            "reasons": tier2_reasons,
+        }
+
+    assert isinstance(prev_manifest, dict) and isinstance(next_manifest, dict)
+    prev_dom = prev_manifest["domain_code_digests"]
+    next_dom = next_manifest["domain_code_digests"]
+
+    for dom in CANONICAL_MANIFEST_DOMAINS:
+        if prev_dom[dom] != next_dom[dom]:
+            changed_domains.append(dom)
+
+    if prev_manifest["requirements_sha256"] != next_manifest["requirements_sha256"]:
+        tier2_reasons.append("requirements_sha256_changed")
+    if prev_manifest["tool_schema_digests"] != next_manifest["tool_schema_digests"]:
+        tier2_reasons.append("tool_schema_digests_changed")
+    for dom in sorted(TIER2_DOMAINS):
+        if dom in changed_domains:
+            tier2_reasons.append(f"domain_changed:{dom}")
+
+    # Export wire protocol Tier 2 check: escalate on export_protocol_digest change (NOT merely
+    # because shared catalog.py/workspaces.py/file_config.py changed in export AST closure).
+    prev_exp = prev_manifest.get("export_protocol_digest")
+    next_exp = next_manifest.get("export_protocol_digest")
+    has_exp_digests = (
+        isinstance(prev_exp, str)
+        and bool(SHA256_RE.fullmatch(prev_exp))
+        and isinstance(next_exp, str)
+        and bool(SHA256_RE.fullmatch(next_exp))
+    )
+    prev_files = prev_manifest.get("files")
+    next_files = next_manifest.get("files")
+    if has_exp_digests:
+        if prev_exp != next_exp:
+            tier2_reasons.append("export_protocol_digest_changed")
+    elif "original_file_export" in changed_domains or "chunked_file_export" in changed_domains:
+        # Fallback when export_protocol_digest is absent: inspect exact export wire files if present,
+        # else fail closed to tier2_major.
+        if isinstance(prev_files, list) and isinstance(next_files, list):
+            p_map_exp = {r["path"]: r.get("sha256") for r in prev_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
+            n_map_exp = {r["path"]: r.get("sha256") for r in next_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
+            if any(p_map_exp.get(p) != n_map_exp.get(p) for p in EXPORT_PROTOCOL_PATHS):
+                tier2_reasons.append("export_protocol_file_changed")
+        else:
+            tier2_reasons.append("export_domain_changed_without_protocol_digest")
+
+    if prev_manifest["server_wiring_digest"] != next_manifest["server_wiring_digest"]:
+        tier1_reasons.append("server_wiring_digest_changed")
+    if prev_manifest["history_core_digest"] != next_manifest["history_core_digest"]:
+        tier1_reasons.append("history_core_digest_changed")
+    for dom in sorted(TIER1_DOMAINS):
+        if dom in changed_domains:
+            tier1_reasons.append(f"domain_changed:{dom}")
+
+    # Fail-closed guard against unmapped .py modifications when file inventories + domain_code_modules are present.
+    prev_mods = prev_manifest.get("domain_code_modules")
+    next_mods = next_manifest.get("domain_code_modules")
+    if isinstance(prev_files, list) and isinstance(next_files, list) and isinstance(prev_mods, dict) and isinstance(next_mods, dict):
+        p_map = {r["path"]: r.get("sha256") for r in prev_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
+        n_map = {r["path"]: r.get("sha256") for r in next_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
+        mapped_paths: set[str] = {"peters_mcp/_version.py"}
+        for mod_map in (prev_mods, next_mods):
+            for plist in mod_map.values():
+                if isinstance(plist, list):
+                    mapped_paths.update(p for p in plist if isinstance(p, str))
+        for rel in sorted(set(p_map) | set(n_map)):
+            if not rel.endswith(".py") or rel in mapped_paths:
+                continue
+            if p_map.get(rel) != n_map.get(rel):
+                if rel in TIER2_UNMAPPED_ENTRYPOINTS:
+                    tier2_reasons.append(f"unmapped_entrypoint_changed:{rel}")
+                else:
+                    tier1_reasons.append(f"unmapped_code_changed:{rel}")
+
+    if tier2_reasons:
+        return {
+            "tier": "tier2_major",
+            "changed_domains": sorted(changed_domains),
+            "reasons": [*tier2_reasons, *tier1_reasons],
+        }
+    if tier1_reasons:
+        return {
+            "tier": "tier1_core",
+            "changed_domains": sorted(changed_domains),
+            "reasons": tier1_reasons,
+        }
+
+    for dom in sorted(changed_domains):
+        tier0_reasons.append(f"domain_changed:{dom}")
+    if not tier0_reasons:
+        if prev_manifest.get("content_fingerprint") == next_manifest.get("content_fingerprint"):
+            tier0_reasons.append("no_change")
+        else:
+            tier0_reasons.append("docs_or_version_only")
+    return {
+        "tier": "tier0_patch",
+        "changed_domains": sorted(changed_domains),
+        "reasons": tier0_reasons,
+    }
 
 
 def load_releases(path: Path) -> dict[str, Any]:
@@ -27,6 +268,14 @@ def load_releases(path: Path) -> dict[str, Any]:
                 raise ValueError(f"Invalid {key} in RELEASES.json for {ver!r}")
         if not isinstance(entry.get("version_dir"), str) or not entry["version_dir"].startswith("versions/"):
             raise ValueError(f"Invalid version_dir in RELEASES.json for {ver!r}")
+        # Single-PR promotion: git_main_commit is OPTIONAL (validated if provided, never blocks single-PR merge).
+        commit = entry.get("git_main_commit")
+        if commit is not None and (not isinstance(commit, str) or not COMMIT_SHA_RE.fullmatch(commit)):
+            raise ValueError(f"Invalid git_main_commit in RELEASES.json for {ver!r}")
+        tag = entry.get("tag")
+        if tag is not None and (not isinstance(tag, str) or not tag.strip()):
+            raise ValueError(f"Invalid tag in RELEASES.json for {ver!r}")
+        _validate_optional_v2_manifest_fields(entry, f"RELEASES.json[{ver}]")
     return doc
 
 
@@ -46,6 +295,19 @@ def validate_releases_against_repo(repo_root: Path) -> list[str]:
                 errors.append(f"{ver}: {field} mismatch between RELEASES.json and {spec_path}")
         if entry.get("payload_file_count") != len(spec.get("include", [])) + 2:
             errors.append(f"{ver}: payload_file_count mismatch")
+        # Cross-check optional manifest v2 fields whenever declared in RELEASES.json and BUILD_SPEC.json.
+        for v2_field in (
+            "manifest_schema_version",
+            "code_fingerprint",
+            "requirements_sha256",
+            "server_wiring_digest",
+            "history_core_digest",
+            "export_protocol_digest",
+            "tool_schema_digests",
+            "domain_code_digests",
+        ):
+            if v2_field in entry and v2_field in spec and entry[v2_field] != spec[v2_field]:
+                errors.append(f"{ver}: {v2_field} mismatch between RELEASES.json and {spec_path}")
     return errors
 
 
@@ -114,6 +376,10 @@ def check_host_release(
     rollback_ver = target.get("recommended_rollback_version")
     rollback_entry = releases_doc["releases"].get(rollback_ver) if rollback_ver else None
 
+    upgrade_classification = None
+    if binding_ok and verified_clean and not fp_matches_stable:
+        upgrade_classification = classify_upgrade_tier(runtime, target)
+
     if not binding_ok or not verified_clean:
         action = "investigate_runtime_binding"
     elif recent_local_inspect_failed:
@@ -127,16 +393,23 @@ def check_host_release(
     else:
         action = "upgrade_to_current_stable"
 
+    age_rounded = round(age_hours, 2) if age_hours is not None else None
     return {
         "host_id": snapshot.get("host_id"),
         "display_name": snapshot.get("display_name"),
+        "host_role": snapshot.get("host_role") or "producer",
         "policy_mode": (snapshot.get("policy") or {}).get("mode"),
         "source": "live_inspect" if is_live_check else "cached_snapshot",
         "snapshot_seq": snapshot.get("snapshot_seq"),
         "snapshot_captured_at_utc": captured_at,
-        "snapshot_age_hours": round(age_hours, 2) if age_hours is not None else None,
+        "snapshot_age_hours": age_rounded,
         "snapshot_expired": snapshot_expired,
         "snapshot_stale_threshold_hours": snapshot_stale_hours,
+        "telemetry_freshness": {
+            "stale": snapshot_expired,
+            "age_hours": age_rounded,
+            "threshold_hours": snapshot_stale_hours,
+        },
         "recent_local_inspect_failed": recent_local_inspect_failed,
         "recent_local_inspect_error_codes": list(recent_local_inspect_error_codes or []),
         "runtime_binding_verified": binding_ok,
@@ -151,6 +424,8 @@ def check_host_release(
         "target_version_dir": target["version_dir"],
         "target_source_content_fingerprint": target["source_content_fingerprint"],
         "target_candidate_fingerprint": target["candidate_fingerprint"],
+        "target_manifest_schema_version": target.get("manifest_schema_version"),
+        "upgrade_classification": upgrade_classification,
         "recommended_rollback_version": rollback_ver,
         "recommended_rollback_fingerprint": rollback_entry["candidate_fingerprint"] if rollback_entry else None,
         "up_to_date": up_to_date,

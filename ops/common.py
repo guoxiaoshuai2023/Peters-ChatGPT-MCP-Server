@@ -27,8 +27,17 @@ DEFAULT_OUTPUT_FILENAMES = (
     "acceptance-targets.json",
     ".observed-watermarks.json",
     ".local-inspect-status.json",
+    ".local-host-probe.json",
     "last-inspect-error.local.txt",
 )
+
+HOST_ROLES = frozenset({"producer", "consumer"})
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def normalize_path_preserving_symlink(raw: str | Path) -> Path:
+    """Normalize ~ and relative segments without dereferencing a final symlink (e.g. runtime/current, .venv/bin/python)."""
+    return Path(os.path.abspath(os.path.expanduser(str(raw))))
 
 
 def compute_ops_tool_provenance(ops_dir: Path | None = None) -> dict[str, Any]:
@@ -335,4 +344,35 @@ def verify_runtime_payload(root: Path, *, ignore_top: tuple[str, ...] = ("work",
     )
     if recomputed != manifest.get("content_fingerprint"):
         raise RuntimeError(f"Manifest content_fingerprint mismatch in {root}")
+
+    # Validate optional manifest v2 cryptographic metadata when present (fail-closed on tampering).
+    if manifest.get("manifest_schema_version") is not None:
+        msv = manifest.get("manifest_schema_version")
+        if type(msv) is not int or msv < 1:
+            raise RuntimeError(f"Invalid manifest_schema_version in {root}: {msv!r}")
+        if msv >= 2:
+            req_sha = manifest.get("requirements_sha256")
+            if not isinstance(req_sha, str) or not SHA256_RE.fullmatch(req_sha):
+                raise RuntimeError(f"Invalid manifest requirements_sha256 in {root}")
+            if "requirements.lock" in expected_map and expected_map["requirements.lock"]["sha256"] != req_sha:
+                raise RuntimeError(f"Manifest requirements_sha256 mismatch in {root}")
+            wiring_sha = manifest.get("server_wiring_digest")
+            if not isinstance(wiring_sha, str) or not SHA256_RE.fullmatch(wiring_sha):
+                raise RuntimeError(f"Invalid manifest server_wiring_digest in {root}")
+            if "peters_mcp/server.py" in expected_map and expected_map["peters_mcp/server.py"]["sha256"] != wiring_sha:
+                raise RuntimeError(f"Manifest server_wiring_digest mismatch in {root}")
+            for field in ("code_fingerprint", "history_core_digest"):
+                val = manifest.get(field)
+                if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+                    raise RuntimeError(f"Invalid manifest {field} in {root}")
+            exp_proto = manifest.get("export_protocol_digest")
+            if exp_proto is not None and (not isinstance(exp_proto, str) or not SHA256_RE.fullmatch(exp_proto)):
+                raise RuntimeError(f"Invalid manifest export_protocol_digest in {root}")
+            for map_field in ("tool_schema_digests", "domain_code_digests"):
+                mapping = manifest.get(map_field)
+                if not isinstance(mapping, dict) or not mapping or any(
+                    not isinstance(k, str) or not isinstance(v, str) or not SHA256_RE.fullmatch(v)
+                    for k, v in mapping.items()
+                ):
+                    raise RuntimeError(f"Invalid manifest {map_field} in {root}")
     return manifest

@@ -1,14 +1,18 @@
-# Peters ChatGPT MCP Server — 统一真实验收规范（`ACCEPTANCE_SPEC` v1）
+# Peters ChatGPT MCP Server — 统一真实验收规范（`ACCEPTANCE_SPEC` v2，完全兼容 v1 历史账本）
 
-本文定义跨主机、跨版本、跨角色（开发方 / 独立验收方 / Owner）共同遵循的验收口径、状态推导规则、证据要求与职责分离边界，对应的机器可读契约版本为 `acceptance_contract_version = "v1"`。
+本文定义跨主机、跨版本、跨角色（核心研发发布中心 `producer` / 消费主机 `consumer` / 独立验收方 / Owner）共同遵循的验收口径、分级状态机、证据要求与职责分离边界，对应的机器可读契约版本为 `acceptance_contract_version = "v2"`（兼容并原样保留所有既有 `v1` 不可变历史事件文件）。
+
+> **架构与优化方案总览**：[`docs/DEPLOYMENT_OPTIMIZATION_PLAN.md`](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md)
+> **零 Agent 通用安装与升级 CLI**：[`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py)（写操作与 `ops/mcp_ops.py` 只读运维层严格解耦）
 
 ---
 
-## 1. 职责分离红线
+## 1. 职责分离与防假绿灯红线
 
-- **开发方（如主维护 Agent）**：可运行合成回归测试、隔离预检与自验，但**严禁**签发真实 ChatGPT L5 绿灯（任何 `verifier_role = "developer_self_check"` 的记录均会被状态机排除，仅作参考备注，绝不会点亮 `passed_real`、`passed_controlled` 或 `verified_no_sample`）。
-- **独立验收方（如 Codex 或 Owner）**：使用 `verifier_role = "independent"` 记录真实 ChatGPT 验收结论、原生无样本核实或失败结论。
-- **公网隔离**：所有验收清单与看板均为离线/私有状态，绝不向公开仓库提交真实项目名、本机绝对路径、会话正文或 ChatGPT 链接，也绝不扩大正式公网 MCP 入口（`127.0.0.1:8766` / Cloudflare 隧道）的暴露面。
+- **开发方 / 本地自动探针（`developer_self_check` / `host_automated_contract_probe`）**：可运行合成回归测试、隔离预检与自动契约/安全自检，但**严禁**签发真实 ChatGPT/Gemini 端到端绿灯（任何 `verifier_role = "developer_self_check"` 或 `evidence_tier = "host_automated_contract_probe"` 的记录均绝不会点亮 `passed_real`、`passed_controlled` 或 `verified_no_sample`）。
+- **独立验收方（如 Codex 或 Owner）**：使用 `verifier_role = "independent"` 记录真实端到端验收结论（含单次代表性版本金丝雀 `release_canary`）、原生无样本核实或失败结论。
+- **主机角色边界（`host_role`）**：`host-profile.local.json` 支持显式声明 `host_role = "producer" | "consumer"`；缺省时按 **fail-closed 原则默认为 `"producer"`**（绝不对未声明角色的主机静默降级验收门槛）。
+- **公网隔离**：所有验收清单与看板均为离线/私有状态，绝不向公开仓库提交真实项目名、本机绝对路径、会话正文或客户端链接，也绝不扩大正式公网 MCP 入口（`127.0.0.1:8766` / Cloudflare 隧道）的暴露面。
 
 ---
 
@@ -43,17 +47,36 @@
 3. `revocation_and_denied_threads`：撤权项目或 `denied_threads` 立即 fail-closed（含翻页中途撤权）；
 4. `non_public_content_redaction`：隐藏推理、系统注入块、高敏感内容与本机私有路径脱敏不泄露。
 
+### 2.4 消费端版本升级分层金丝雀与 `consumer_verified`（`💠 消费端已自动核验`）
+
+针对 `v0.6.6+`（携带 `manifest.json` v2 域级摘要）的常规版本升级，为消除“1 个文件小修导致全机 30+ 单元全部转黄”的组合爆炸，同时坚持**零假绿灯**：
+
+1. **升级分级（由 `ops/releases.py:classify_upgrade_tier` 纯函数根据清单密码学差异自动判定）**：
+   - **Tier 0（`tier0_patch` — 隔离内部修补）**：仅隔离叶模块（如 `history_redaction.py`）或文档/版本号变动；`requirements_sha256`、`tool_schema_digests`、`server_wiring_digest`、`core_auth`（3 模块纯叶闭包）、`export_protocol_digest`、`history_core_digest` 与全部 5 项文件能力域均无变化。
+   - **Tier 1（`tier1_core` — 核心逻辑变更）**：非 Tier 2，但 `server_wiring_digest`、`project_files_read`（`catalog`/`workspaces`）、`candidate_markdown`、`native_file_save`、`history_core_digest` 或 3 项非脱敏安全域之一发生变化（含 `catalog`/`workspaces`/`file_config` 修复）。
+   - **Tier 2（`tier2_major` — 依赖/Schema/认证/导出协议/Plist 重大变更）**：`requirements_sha256`、`tool_schema_digests`、`core_auth`、`export_protocol_digest`（6 个导出传输协议文件摘要）或 LaunchAgent plist 发生变化，或缺少 v2 域摘要（`<= v0.6.5`）。
+2. **消费端自动核验状态 `consumer_verified`（`💠`）**：严格独立于 `passed_real`（`🟢`），绝不冒充本机人工/独立端到端验收。消费主机（`host_role = "consumer"`）单元仅在**以下全部条件同时满足**时进入 `consumer_verified`：
+   - 现网运行包匹配 `RELEASES.json` 中已获研发中心独立验收通过的 `approved_production` 版本；
+   - `health.ok == true`、`runtime_binding_verified == true` 且无 iCloud 同步降级；
+   - 本机 `tools/mcp_lifecycle.py` 产出的签名 Layer B 证明（`output_dir/.local-host-probe.json`，`0600`，由 `ops/inspect_host.py` 独立校验证书摘要并绑定至当前 `runtime_fingerprint`、活进程 `pid` 与 `host_security_boundary_digest`）全部通过（无锁竞争 Probe B1 实时只读策略/项目/历史/负向安全校验 + 隔离同卷沙箱 Probe B2 14/18/27 工具与 Schema 校验 + 公网 HTTPS `401`/OAuth 探针 + 隧道 PID 未中断）；
+   - 该单元本机权限与作用域（`item_scope_digest` / `host_security_boundary_digest`）未发生漂移（凡本机增删项目/权限/排除规则，仍强制转黄走权限增量验收流程）；
+   - 升级级别为 **Tier 0**，或针对 **Tier 1 / Tier 2** 已由独立验收方（`verifier_role = "independent"`）为当前版本与安全边界签发了 **1 条主机级 `target_type = "release_canary"`** 代表性真实验证记录。
+   - 在 Tier 1 / Tier 2 尚未签发 `release_canary` 之前，`acceptance-targets.json` 为消费主机仅输出 **1 条 `release_canary` 目标**（明确列出变更域），不再膨胀出数十条重复的 `Project × Agent` 矩阵待验项。
+
 ---
 
 ## 3. 自动失效与防假绿灯规则（由 `ops/acceptance.py` 纯函数计算）
 
 看板不存储人工勾选的绿灯状态。任一条件触发时，原有正面结论**自动降级为 🟡 `stale`（需重验）**并写明原因：
 
-1. **版本变更**：`verified_runtime_fingerprint != live.runtime.content_fingerprint`；
+1. **域级代码子图变更（v2）或整包版本变更（v1 回退）**：
+   - 当记录与现网快照均携带 `manifest.json` v2 域级摘要时，按目标所属域精确核对 `verified_domain_code_digest == live_domain_code_digest`、`verified_core_auth_digest == live_core_auth_digest`（fail-closed 必检）、`verified_requirements_sha256`、`verified_tool_schema_digest` 与 `verified_server_wiring_digest`（共 11 个 AST 传递闭包域：`core_auth`、`project_files_read`、`candidate_markdown`、`native_file_save`、`original_file_export`、`chunked_file_export`、`agent_history` 以及 4 项 `negative_security`）；未变更域的既有 `passed_real` 绿灯自动延续，变更域按 fail-closed 立即失效；
+   - 当任一方缺少 v2 域摘要（如 `<= v0.6.5` 或历史 v1 事件）时，严格回退至整包 `verified_runtime_fingerprint != live.runtime.content_fingerprint` 校验。
 2. **权限/作用域变更**：`verified_item_scope_digest != live.item_scope_digest`（覆盖项目根目录、有效工作树增删/注销、身份钉住、排除规则、来源启用/别名/撤权、v1 授权列表与共享安全边界；正常新增对话或普通 Git 提交不会触发误失效）；
-3. **契约升级**：`acceptance_contract_version` 变更（旧契约历史输入原样保留其旧契约号，绝不静默改写为当前契约）；
-4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir` 任一项漂移或无法核实、`runtime/` 载荷校验失败、启动冻结型配置文件（`--file-config` / `--file-export-config` / `--chunked-export-config` / `--access-config`）修改时间晚于活进程启动时间或与 macOS 秒级启动时间处于同一秒（顺序不可判定）、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）。`ps` 固定使用 `LC_ALL=C` 避免本地化日期解析失败；待重启、同秒先后不可判定或启动时刻仍无法核实的启动冻结能力（无论磁盘启用还是停用方向）均不计入当前已开放 `acceptance_targets`，而是单列于 `unverified_capabilities`（无历史记录时呈 `coverage_unconfirmed`，有历史记录时恒降级为 `stale`，区分工具注册状态与运行期按磁盘策略即时拒绝 `write_not_enabled` / `export_disabled`）；
-5. **快照过期或 iCloud 同步退化**：主机快照超过时效阈值（默认 24 小时未刷新），或检测到已知对端主机缺失、对端回执领先于本地快照（含查看端已记住的较新对端水位）、本机已观测到的未决同序不同摘要冲突（持久化于 `.observed-watermarks.json` 的 `unresolved_conflicts`，在探针暂缺或回退旧探针时仍保持降级，直至发送方产出严格更高序号的权威快照消歧）、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
+3. **契约升级**：`acceptance_contract_version` 变更时仅接受白名单契约版本（`v1` / `v2`），所有历史事件原样保留其原始契约号，绝不静默改写；
+4. **运行健康与活进程绑定异常**：服务宕机、HTTP 非 `401`、LaunchAgent plist / 活进程 `ps` 参数 / 活进程 `cwd` 与 `runtime_dir.resolve()` 任一项漂移或无法核实（含不可变软链 `runtime/current` 切换后未重启导致的旧 PID `live_cwd_runtime_mismatch`）、`runtime/` 载荷校验失败、启动冻结型配置文件（`--file-config` / `--file-export-config` / `--chunked-export-config` / `--access-config`）修改时间晚于活进程启动时间或与 macOS 秒级启动时间处于同一秒（顺序不可判定）、策略 `lint` 非空，或本机存在晚于共享快照的失败巡检记录（`.local-inspect-status.json`）。`ps` 固定使用 `LC_ALL=C` 避免本地化日期解析失败；待重启、同秒先后不可判定或启动时刻仍无法核实的启动冻结能力（无论磁盘启用还是停用方向）均不计入当前已开放 `acceptance_targets`，而是单列于 `unverified_capabilities`（无历史记录时呈 `coverage_unconfirmed`，有历史记录时恒降级为 `stale`，区分工具注册状态与运行期按磁盘策略即时拒绝 `write_not_enabled` / `export_disabled`）；
+5. **iCloud 同步退化（与遥测时效解耦）**：检测到已知对端主机缺失、对端回执领先于本地快照（含查看端已记住的较新对端水位）、本机已观测到的未决同序不同摘要冲突（持久化于 `.observed-watermarks.json` 的 `unresolved_conflicts`，在探针暂缺或回退旧探针时仍保持降级，直至发送方产出严格更高序号的权威快照消歧）、本机水位文件损坏/回退、未下载 `.icloud` 占位符、冲突副本或损坏事件文件。
+   - **遥测时效解耦（`telemetry_freshness`）**：主机快照超过刷新阈值（默认 24 小时，例如笔记本合盖休眠）会在主机层显示 **`telemetry_freshness.stale = true`** 提醒执行 `refresh`，但**不再仅因空闲超时而将代码与权限均未变化的已验收单元格误降级为 🟡 `stale`**。
 
 **当前作用域优先原则**：若当前版本与作用域下已存在新的有效独立记录（特别是当前作用域的 `failed` 🔴），较晚结束并按旧作用域副本回填的历史记录仅保留于 `historical_evidence` 供审计追溯，**绝不遮盖或将当前作用域的 `failed` 降级为 `stale`**。同一作用域下较晚的 `failed` 恒覆盖更早的通过记录。
 
@@ -75,19 +98,24 @@
 - **旧契约/异常事件隔离说明**：正式账本文件一经写入保持不可变；若未来跨契约迁移时存在旧格式不合规文件触发 `corrupt_acceptance_file` 降级，应先经 Owner 批准将其完整移至本机私有归档目录保留审计证据，再以新契约重新独立复验，绝不静默丢弃或改写既有历史事件。
 
 ```sh
+# 1) 单条回写（支持 repo_agent / capability / negative_security / release_canary）
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B ops/mcp_ops.py record \
   --profile private/host-profile.local.json \
   --host-id <target-host-id> \
   --target-file <start-of-run-acceptance-targets.json> \
-  --target-type repo_agent \
-  --project-id <project-id> \
-  --source-id <codex|antigravity|codeg|deepseek> \
+  --target-type release_canary \
   --verdict passed_real \
   --evidence-tier real_chatgpt_business \
   --verifier-role independent \
-  --verified-by codex \
-  --sample-summary "6 页 / 183 条公开消息，末轮与原生一致" \
-  --report-path "private/l5-independent-v058/REPORT.md" \
+  --verified-by owner \
+  --sample-summary "Tier 1 变更域代表性真实验证通过，审计日志一对一吻合" \
+  --report-path "private/l5-independent-canary/REPORT.md" \
   --evidence-ref "EVIDENCE-SHA256SUMS" \
+  --render
+
+# 2) 批量回写（单次边界核验 + 原子全量校验 + 单次重绘，避免 N 次重复 git 发现）
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B ops/mcp_ops.py record-batch \
+  --profile private/host-profile.local.json \
+  --input <records-batch.json> \
   --render
 ```

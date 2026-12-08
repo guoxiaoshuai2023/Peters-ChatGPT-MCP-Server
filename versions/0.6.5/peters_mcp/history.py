@@ -73,7 +73,7 @@ class _PreparedResult(dict):
     both, without a separate eviction budget invalidating a live response.
     """
 
-    __slots__ = ('_validation_recipe', '_validation_owner')
+    __slots__ = ('_validation_recipe', '_validation_owner', '_requires_all_projects_topology')
 
 
 class HistoryAccess:
@@ -665,10 +665,15 @@ class HistoryAccess:
             proof["origin_ns"] = origin
             proof["last_ns"] = recorded["last_event_ns"]
         evidence = config.get("tool_evidence", {}).get(tid, {})
+        uses_continuity = bool(
+            association.get("worktree_id") == "migrated-worktree"
+            or any(p.get("worktree_id") == "migrated-worktree" for p in proofs)
+        )
         return {"id": tid, "project_id": pid, "allow_tool_results": evidence.get("allow_tool_results", False),
                 "mcp_tools": evidence.get("mcp_tools", []), **({"label": evidence["label"]} if "label" in evidence else {}),
                 "_proof": hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest(),
                 "_proof_context": proof,
+                "_uses_cross_project_continuity": uses_continuity,
                 "_association": {"source": mode + "_inheritance", "state": "matched",
                     "project_id": pid, "worktree_id": association["worktree_id"],
                     "repository_id": association["repository_id"],
@@ -874,6 +879,8 @@ class HistoryAccess:
             raise AccessError('Prepared response expired; restart the read.', code='restart_required')
         config, rows, snapshots = result._validation_recipe
         fresh = yield from self._revalidate_iter(config, rows, snapshots)
+        if any((fresh['threads'].get(tid) or {}).get('_uses_cross_project_continuity') for tid in rows):
+            result._requires_all_projects_topology = True
         if result.get('snapshot'):
             row = rows[result['thread']['thread_id']] if 'thread' in result else rows[result['thread_id']]
             current = self._verified[row['id']]
@@ -885,6 +892,9 @@ class HistoryAccess:
         result = _PreparedResult(result)
         result._validation_owner = self._delivery_owner
         result._validation_recipe = (config, rows, snapshots or {})
+        result._requires_all_projects_topology = any(
+            (config['threads'].get(tid) or {}).get('_uses_cross_project_continuity') for tid in rows
+        )
         result['status'] = 'ready'
         result['projection_version'] = PROJECTION_VERSION
         result['validated_at'] = utc(time.time())
@@ -1681,6 +1691,7 @@ class HistoryAccess:
         fresh = yield from self._configuration_iter(**options)
         if fresh['scope'] != config['scope']:
             raise AccessError('History authorization or project topology changed; start a fresh read.',code='authorization_changed')
+        uses_continuity = False
         for tid,row in rows.items():
             current = self._metadata(fresh, tid).get(tid)
             if current is None:
@@ -1695,11 +1706,39 @@ class HistoryAccess:
             old = config['threads'].get(tid)
             if not grant or not old or not self._compatible_grant(old,grant):
                 raise AccessError('Thread association changed or was revoked; start a fresh read.',code='authorization_changed')
+            if grant.get('_uses_cross_project_continuity'):
+                uses_continuity = True
             fresh['threads'][tid]=grant
             yield {'phase':'authorization_check'}
         # Check config again after any suspended source verification.
-        if (yield from self._configuration_iter(**options))['scope'] != config['scope']:
+        final_cfg = yield from self._configuration_iter(**options)
+        if final_cfg['scope'] != config['scope']:
             raise AccessError('History authorization changed before return.',code='authorization_changed')
+        if uses_continuity and final_cfg.get('_git_index_scope') != fresh.get('_git_index_scope'):
+            # Cross-project Git membership changed while revalidating a continuity-attributed
+            # thread; re-verify continuity attribution against the latest all-project topology.
+            for tid, row in rows.items():
+                current = self._metadata(final_cfg, tid).get(tid)
+                if current is None:
+                    raise AccessError('Thread metadata is unavailable.', code='unverifiable_source')
+                try:
+                    yield from self._ensure_iter(final_cfg, current, expected=(snapshots or {}).get(tid))
+                    rechecked, _ = self._derive(final_cfg, current)
+                except AccessError as exc:
+                    if exc.code in {'unauthorized', 'unverifiable_source'}:
+                        raise AccessError('Thread association changed or was revoked; start a fresh read.', code='authorization_changed') from None
+                    raise
+                old = config['threads'].get(tid)
+                if not rechecked or not old or not self._compatible_grant(old, rechecked):
+                    raise AccessError('Thread association changed or was revoked; start a fresh read.', code='authorization_changed')
+                final_cfg['threads'][tid] = rechecked
+                yield {'phase': 'authorization_check'}
+            confirm_cfg = yield from self._configuration_iter(**options)
+            if (confirm_cfg['scope'] != config['scope']
+                    or confirm_cfg.get('_git_index_scope') != final_cfg.get('_git_index_scope')):
+                raise AccessError('History authorization changed before return.', code='authorization_changed')
+            confirm_cfg['threads'] = final_cfg['threads']
+            fresh = confirm_cfg
         for tid, row in rows.items():
             latest = self._metadata(fresh,tid).get(tid)
             if not latest or any(latest[k] != row[k] for k in ('cwd','rollout_path')):

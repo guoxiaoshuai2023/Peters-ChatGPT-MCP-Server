@@ -287,22 +287,70 @@ def _verify_changed_dir_witnesses(root, exclude, witnesses, changed, *, allow_ne
     return refreshed
 
 
+def _read_small_file(path, limit=4096):
+    """Read a small regular file no-follow up to `limit` bytes and decode losslessly via fsdecode."""
+    fd, _ = _open_path(path, directory=False)
+    chunks = []
+    total = 0
+    try:
+        while total <= limit:
+            part = os.read(fd, min(4096, limit - total + 1))
+            if not part:
+                break
+            chunks.append(part)
+            total += len(part)
+    finally:
+        _close_source_fd(fd)
+    if total > limit:
+        return None
+    return os.fsdecode(b"".join(chunks))
+
+
+def _worktree_reftables_stamp(common):
+    wt_root = common / "worktrees"
+    try:
+        fd, _ = _open_path(wt_root, directory=True)
+    except FileNotFoundError:
+        return ()
+    try:
+        names = sorted(os.listdir(fd))
+    finally:
+        _close_source_fd(fd)
+    if len(names) > MAX_WORKTREE_REGISTRATIONS:
+        return None
+    items = []
+    for name in names:
+        _time_left(5)
+        tpath = wt_root / name / "reftable" / "tables.list"
+        items.append((tpath, _control_stamp(tpath)))
+    return tuple(items)
+
+
 def _ref_stores_stamp(common):
-    return (_control_stamp(common / "packed-refs"),
-            _control_stamp(common / "reftable" / "tables.list"))
+    packed = _control_stamp(common / "packed-refs")
+    reftable = _control_stamp(common / "reftable" / "tables.list")
+    wt_tables = () if reftable == ("absent",) else _worktree_reftables_stamp(common)
+    return (packed, reftable, wt_tables)
 
 
 def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
                                  controls_map, worktree_gitdirs, valid_roots):
     """Verify HEAD selectors and OIDs parsed from `git worktree list` match live stamps.
 
-    Checks both each valid checkout's `<gitdir>/HEAD` selector/OID against its sampled
-    control stamp (catching linked-worktree detached commits and same-OID branch switches)
-    and each attached branch's ref-file / ref-store stamp (catching loose and packed commits),
-    with zero extra Git subprocesses.
+    Losslessly checks each valid checkout's complete `<gitdir>/HEAD` selector/OID (supporting
+    Unicode and long branch names as well as Git's reftable backend) against sampled control
+    and ref-store stamps, with zero extra Git subprocesses.
     """
-    if _ref_stores_stamp(common) != pre_stores:
+    if pre_stores is None:
         return False
+    pre_packed, pre_reftable, pre_wt_tables = pre_stores
+    if pre_wt_tables is None:
+        return False
+    if _control_stamp(common / "packed-refs") != pre_packed:
+        return False
+    if _control_stamp(common / "reftable" / "tables.list") != pre_reftable:
+        return False
+    pre_reftable_map = {common / "reftable" / "tables.list": pre_reftable, **dict(pre_wt_tables)}
     for record in records:
         if record.get("bare"):
             continue
@@ -320,18 +368,28 @@ def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
         if recorded_head_stamp is None:
             return False
         try:
-            hfd, _ = _open_path(head_file, directory=False)
-            try:
-                head_raw = os.read(hfd, 256)
-            finally:
-                _close_source_fd(hfd)
+            head_raw_text = _read_small_file(head_file, limit=4096)
         except (OSError, AccessError) as error:
             if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                 raise
             return False
+        if head_raw_text is None:
+            return False
         if _control_stamp(head_file) != recorded_head_stamp:
             return False
-        head_text = head_raw.decode("ascii", errors="ignore").strip()
+        head_text = head_raw_text.strip()
+        if head_text == "ref: refs/heads/.invalid":
+            # Git reftable backend stores per-worktree HEAD and shared refs in tables.list.
+            if pre_reftable == ("absent",):
+                return False
+            wt_tables_path = gitdir / "reftable" / "tables.list"
+            pre_wt = pre_reftable_map.get(wt_tables_path)
+            rec_wt = head_refs_map.get(wt_tables_path)
+            if pre_wt is None or rec_wt is None or pre_wt == ("absent",) or rec_wt != pre_wt:
+                return False
+            if _control_stamp(wt_tables_path) != rec_wt:
+                return False
+            continue
         branch = record.get("branch")
         head = record.get("HEAD")
         if isinstance(branch, str) and branch:
@@ -351,16 +409,12 @@ def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map,
                     return False
                 continue
             try:
-                fd, _ = _open_path(ref_path, directory=False)
-                try:
-                    raw = os.read(fd, 128)
-                finally:
-                    _close_source_fd(fd)
+                ref_text = _read_small_file(ref_path, limit=256)
             except (OSError, AccessError) as error:
                 if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                     raise
                 return False
-            if raw.strip() != head.encode("ascii", errors="ignore"):
+            if ref_text is None or ref_text.strip() != head:
                 return False
             if _control_stamp(ref_path) != recorded_stamp:
                 return False
@@ -1566,6 +1620,9 @@ class RepositoryRegistry:
                         ctrls = tuple(rfacts.controls.items())
                         regs = tuple(rfacts.registrations.items())
                         self._merge_facts(facts, locs, ctrls, regs, rfacts.complete)
+                        if r_head_refs is not None:
+                            for gd in r_gitdirs.values():
+                                r_head_refs.add(gd / "reftable" / "tables.list")
                         if head_refs_out is not None and r_head_refs:
                             head_refs_out.update(r_head_refs)
                         if ((use_repo_cache or scan_meta_out is not None) and rfacts.complete
@@ -1691,6 +1748,8 @@ class RepositoryRegistry:
         if scan_meta_out is not None:
             if head_refs_out is not None and facts is not None:
                 try:
+                    for gd in repo_gitdirs.values():
+                        head_refs_out.add(gd / "reftable" / "tables.list")
                     sampled = {path: _control_stamp(path) for path in sorted(head_refs_out)}
                     valid_roots = {Path(row["root"]) for row in entries if row["state"] == "valid"}
                     scan_meta_out["head_refs_consistent"] = _verify_head_refs_consistent(

@@ -1314,6 +1314,290 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
         self.assertNotIn(scratch_ino, scanned_inos,
                          "Receipt validation and rediscovery must never call scandir on a protected root")
 
+    def test_unicode_long_branch_and_reftable_warm_reuse_and_switch_freshness(self):
+        """P2 R3 regression: Unicode branch names (`alpha` -> `alpha修改`), >256-byte shared-prefix
+        branch selectors, and Git `reftable` repos (main + linked worktrees) must both refresh
+        immediately after same-OID switches/detached commits AND hit warm cache (0 Git calls)
+        when unchanged in both directory and repository modes.
+        """
+        proj_dir = self.base / "dir-sel"
+        repo_d = _init_repo(proj_dir / "repo-d")
+        wt_d = self.base / "wt-d-sel"
+        fixture_git(repo_d, "worktree", "add", "-b", "alpha", str(wt_d))
+
+        repo_r = _init_repo(self.base / "repo-sel")
+        wt_r = self.base / "wt-r-sel"
+        fixture_git(repo_r, "worktree", "add", "-b", "alpha", str(wt_r))
+        pin_r = workspaces.repository_pin_v2(repo_r)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("dir-sel", proj_dir),
+            {"id": "repo-sel", "name": "repo-sel", "root": str(repo_r), "repository_id": pin_r},
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+
+        def _wt_entry(snap, wt_path):
+            return next(w for w in snap["worktrees"] if w["root"] == str(wt_path))
+
+        real_git = workspaces._git
+
+        # 1. Unicode same-OID switch (`alpha` -> `alpha修改`) racing during discovery + warm reuse.
+        uni_raced = set()
+        git_calls = []
+
+        def uni_git(root, op):
+            git_calls.append((Path(root), op))
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_d, repo_r) and p not in uni_raced:
+                uni_raced.add(p)
+                wt = wt_d if p == repo_d else wt_r
+                fixture_git(wt, "checkout", "-b", "alpha修改")
+            return out
+
+        with patch.object(workspaces, "_git", uni_git):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            # First post-race call discovers fresh `alpha修改` and caches it; next 2 calls MUST hit warm cache (0 git)!
+            with local_tool_scope(catalog):
+                sd1 = catalog.repositories.discover("dir-sel")
+                sr1 = catalog.repositories.discover("repo-sel")
+            self.assertEqual(_wt_entry(sd1, wt_d)["branch"], "alpha修改")
+            self.assertEqual(_wt_entry(sr1, wt_r)["branch"], "alpha修改")
+            git_calls.clear()
+            for _ in range(2):
+                with local_tool_scope(catalog):
+                    sd = catalog.repositories.discover("dir-sel")
+                    sr = catalog.repositories.discover("repo-sel")
+                self.assertEqual(_wt_entry(sd, wt_d)["branch"], "alpha修改")
+                self.assertEqual(_wt_entry(sr, wt_r)["branch"], "alpha修改")
+            self.assertEqual(git_calls, [], "Unchanged Unicode branch must reuse warm cache with 0 Git calls")
+
+        # 2. >256-byte selector switch sharing the first 256 bytes (`ref: refs/heads/...`) + warm reuse.
+        # Construct multi-segment names so every path segment is <= 120 bytes (APFS-safe) while
+        # `len("ref: refs/heads/" + b256) == 256` and `b288 = b256 + "/tail-extension-xyz"`.
+        seg = "s" * 115
+        b256 = f"{seg}/{seg}/" + ("x" * (256 - len("ref: refs/heads/") - 232))
+        self.assertEqual(len(f"ref: refs/heads/{b256}"), 256)
+        b288 = f"{b256}-extended-selector-suffix-012345"
+        self.assertGreater(len(f"ref: refs/heads/{b288}"), 280)
+
+        fixture_git(wt_d, "checkout", "-b", b256)
+        fixture_git(wt_r, "checkout", "-b", b256)
+        long_raced = set()
+        git_calls.clear()
+
+        def long_git(root, op):
+            git_calls.append((Path(root), op))
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_d, repo_r) and p not in long_raced:
+                long_raced.add(p)
+                wt = wt_d if p == repo_d else wt_r
+                fixture_git(wt, "checkout", "-b", b288)
+            return out
+
+        with patch.object(workspaces, "_git", long_git):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            with local_tool_scope(catalog):
+                sd1 = catalog.repositories.discover("dir-sel")
+                sr1 = catalog.repositories.discover("repo-sel")
+            self.assertEqual(_wt_entry(sd1, wt_d)["branch"], b288)
+            self.assertEqual(_wt_entry(sr1, wt_r)["branch"], b288)
+            git_calls.clear()
+            for _ in range(2):
+                with local_tool_scope(catalog):
+                    sd = catalog.repositories.discover("dir-sel")
+                    sr = catalog.repositories.discover("repo-sel")
+                self.assertEqual(_wt_entry(sd, wt_d)["branch"], b288)
+                self.assertEqual(_wt_entry(sr, wt_r)["branch"], b288)
+            self.assertEqual(git_calls, [], "Unchanged >256-byte branch must reuse warm cache with 0 Git calls")
+
+        # 3. Git reftable backend (when supported by local git): warm reuse (0 Git calls) + switch freshness.
+        rt_probe_dir = self.base / "reftable-probe"
+        rt_probe_dir.mkdir()
+        rt_check = subprocess.run(
+            [workspaces.GIT, "init", "--ref-format=reftable", "-b", "main", str(rt_probe_dir)],
+            capture_output=True, text=True, check=False,
+        )
+        if rt_check.returncode == 0:
+            rt_dir_proj = self.base / "rt-dir-proj"
+            rt_repo_d = rt_dir_proj / "rt-d"
+            rt_repo_d.mkdir(parents=True)
+            fixture_git(rt_repo_d, "init", "--ref-format=reftable", "-b", "main")
+            (rt_repo_d / "README.md").write_text("rt\n", encoding="utf-8")
+            fixture_git(rt_repo_d, "add", "README.md")
+            fixture_git(rt_repo_d, "commit", "-m", "init")
+            rt_wt_d = self.base / "rt-wt-d"
+            fixture_git(rt_repo_d, "worktree", "add", "-b", "rt-one", str(rt_wt_d))
+
+            rt_repo_r = self.base / "rt-repo-proj"
+            rt_repo_r.mkdir()
+            fixture_git(rt_repo_r, "init", "--ref-format=reftable", "-b", "main")
+            (rt_repo_r / "README.md").write_text("rt\n", encoding="utf-8")
+            fixture_git(rt_repo_r, "add", "README.md")
+            fixture_git(rt_repo_r, "commit", "-m", "init")
+            rt_wt_r = self.base / "rt-wt-r"
+            fixture_git(rt_repo_r, "worktree", "add", "-b", "rt-one", str(rt_wt_r))
+            rt_pin = workspaces.repository_pin_v2(rt_repo_r)
+
+            rt_ctrl = self.base / "rt-control"
+            rt_ctrl.mkdir(mode=0o700)
+            rt_store = initialize_store(rt_ctrl / "generations")
+            rt_pv, rt_dg = preview_activation(self._base_doc([
+                _dir_project("rt-dir", rt_dir_proj),
+                {"id": "rt-repo", "name": "rt-repo", "root": str(rt_repo_r), "repository_id": rt_pin},
+            ]))
+            activate_preview(rt_store, rt_pv, rt_dg, initial=True)
+            rt_desc = rt_ctrl / "policy.json"
+            write_descriptor(rt_desc, rt_store)
+            rt_policy = AgentPolicy(rt_desc, mode="v2")
+            rt_catalog = Catalog.from_policy(rt_policy)
+
+            rt_raced = set()
+            rt_calls = []
+
+            def rt_git(root, op):
+                rt_calls.append((Path(root), op))
+                out = real_git(root, op)
+                p = Path(root)
+                if op == "worktrees" and p in (rt_repo_d, rt_repo_r) and p not in rt_raced:
+                    rt_raced.add(p)
+                    wt = rt_wt_d if p == rt_repo_d else rt_wt_r
+                    fixture_git(wt, "checkout", "-b", "rt-two")
+                return out
+
+            with patch.object(workspaces, "_git", rt_git):
+                with local_tool_scope(rt_catalog):
+                    rt_catalog.repositories.discover_all()
+                with local_tool_scope(rt_catalog):
+                    rsd1 = rt_catalog.repositories.discover("rt-dir")
+                    rsr1 = rt_catalog.repositories.discover("rt-repo")
+                self.assertEqual(_wt_entry(rsd1, rt_wt_d)["branch"], "rt-two")
+                self.assertEqual(_wt_entry(rsr1, rt_wt_r)["branch"], "rt-two")
+                rt_calls.clear()
+                for _ in range(3):
+                    with local_tool_scope(rt_catalog):
+                        rsd = rt_catalog.repositories.discover("rt-dir")
+                        rsr = rt_catalog.repositories.discover("rt-repo")
+                    self.assertEqual(_wt_entry(rsd, rt_wt_d)["branch"], "rt-two")
+                    self.assertEqual(_wt_entry(rsr, rt_wt_r)["branch"], "rt-two")
+                self.assertEqual(rt_calls, [], "Unchanged reftable repo must reuse warm cache with 0 Git calls")
+
+    def test_git_continuity_final_revalidation_rechecks_when_other_project_changes_mid_validation(self):
+        """P2 R3 regression: when a thread's attribution relies on cross-project git_commit_continuity
+        and another project's Git membership changes AFTER the initial continuity check during
+        revalidation, final revalidation MUST re-evaluate continuity against the new all-project
+        topology (denying if uniqueness broke) and IsolatedHistory must enforce all-project
+        topology stability while preserving single-project pre-change cursors across stable states.
+        """
+        proj_a = _init_repo(self.base / "cont-a")
+        commit_a = fixture_git(proj_a, "rev-parse", "HEAD").strip()
+        proj_b = self.base / "cont-b"
+        proj_b.mkdir()
+
+        # Thread recorded from a moved/deleted worktree whose attribution depends on git_commit_continuity!
+        moved_cwd = self.base / "deleted-old-wt-path"
+        tid = str(uuid.uuid4())
+        _write_codex_thread(self.codex_home, tid, moved_cwd, "Continuity Mid-Validation Check", turns=3)
+        with sqlite3.connect(self.codex_home / "state_5.sqlite") as db:
+            db.execute("UPDATE threads SET git_sha = ? WHERE id = ?", (commit_a, tid))
+            db.commit()
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("cont-a", proj_a),
+            _dir_project("cont-b", proj_b),
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+        legacy = HistoryAccess(None, catalog=catalog, unified_policy=policy)
+        self.addCleanup(legacy.close)
+        caller = {"actor": "a" * 64, "policy_actor": "local", "policy_digest": policy.snapshot()[1]}
+
+        with local_tool_scope(catalog):
+            prepared = legacy._drain(legacy._read_codex_thread_iter(
+                tid, limit=2, max_chars=800, caller=caller,
+            ))
+        self.assertTrue(prepared._requires_all_projects_topology)
+        self.assertTrue(prepared["has_more"])
+        pre_cursor = prepared["next_cursor"]
+
+        # Case 1: Inject an UNRELATED repo into cont-b right before final _configuration_iter in _revalidate_iter
+        # -> _derive MUST be re-run against the updated all-project topology (and succeed!).
+        orig_cfg_iter = legacy._configuration_iter
+        orig_derive = legacy._derive
+        cfg_calls = {"n": 0}
+        derive_git_scopes = []
+
+        def tracked_derive(cfg, row):
+            derive_git_scopes.append(cfg.get("_git_index_scope"))
+            return orig_derive(cfg, row)
+
+        def mutate_unrelated_before_final(*args, **kwargs):
+            cfg_calls["n"] += 1
+            if cfg_calls["n"] == 2:
+                _init_repo(proj_b / "unrelated-mid-repo", filename="unrelated-mid.md")
+            return (yield from orig_cfg_iter(*args, **kwargs))
+
+        with patch.object(legacy, "_configuration_iter", side_effect=mutate_unrelated_before_final), \
+                patch.object(legacy, "_derive", side_effect=tracked_derive):
+            legacy._drain(legacy.revalidate_result_iter("read_codex_thread", {}, prepared))
+        self.assertEqual(len(set(derive_git_scopes)), 2,
+                         "Continuity attribution must be re-derived when another project's Git membership changes")
+
+        # Pre-change single-project cursor MUST still work cleanly now that cont-b's unrelated repo is stable!
+        with local_tool_scope(catalog):
+            page2 = legacy._drain(legacy._read_codex_thread_iter(
+                tid, cursor=pre_cursor, limit=2, max_chars=800, caller=caller,
+            ))
+        self.assertEqual(page2["status"], "ready")
+        self.assertTrue(page2["entries"])
+
+        # Case 2: Inject a CLONE of cont-a (sharing commit_a!) into cont-b right before final _configuration_iter
+        # -> breaks cross-project uniqueness -> MUST fail closed with `authorization_changed`!
+        cfg_calls["n"] = 0
+        conflict_clone = proj_b / "shared-commit-clone"
+
+        def mutate_conflicting_before_final(*args, **kwargs):
+            cfg_calls["n"] += 1
+            if cfg_calls["n"] == 2:
+                subprocess.run([workspaces.GIT, "clone", str(proj_a), str(conflict_clone)],
+                               check=True, capture_output=True)
+            return (yield from orig_cfg_iter(*args, **kwargs))
+
+        with patch.object(legacy, "_configuration_iter", side_effect=mutate_conflicting_before_final):
+            with self.assertRaises(AccessError) as ctx:
+                legacy._drain(legacy.revalidate_result_iter("read_codex_thread", {}, prepared))
+        self.assertEqual(ctx.exception.code, "authorization_changed")
+        shutil.rmtree(conflict_clone)
+
+        # Case 3: Verify _topology_project requires all-projects topology for continuity threads,
+        # and through IsolatedHistory pre-change cursor works cleanly across stable unrelated changes!
+        from peters_mcp.history_process import _topology_project
+        self.assertIsNone(_topology_project("read_codex_thread", {}, prepared))
+        worker = IsolatedHistory(legacy, wait_seconds=4.0, step_seconds=3.0)
+        self.addCleanup(worker.close)
+        with local_tool_scope(catalog):
+            epoch = policy.snapshot()
+            w_p1 = worker._call("read_codex_thread", {
+                "thread_id": tid, "cursor": "", "limit": 2, "max_chars": 800,
+                "include_tool_refs": False, "view": "all", "turn_id": "",
+                "actor": "a" * 64, "policy_actor": "local", "policy_digest": epoch[1],
+            })
+        self.assertEqual(w_p1["status"], "ready")
+        self.assertTrue(w_p1["has_more"])
+        _init_repo(proj_b / "unrelated-post-p1-repo", filename="unrelated-post.md")
+        with local_tool_scope(catalog):
+            w_p2 = worker._call("read_codex_thread", {
+                "thread_id": tid, "cursor": w_p1["next_cursor"], "limit": 2, "max_chars": 800,
+                "include_tool_refs": False, "view": "all", "turn_id": "",
+                "actor": "a" * 64, "policy_actor": "local", "policy_digest": epoch[1],
+            })
+        self.assertEqual(w_p2["status"], "ready")
+        self.assertTrue(w_p2["entries"])
+
 
 if __name__ == "__main__":
     unittest.main()

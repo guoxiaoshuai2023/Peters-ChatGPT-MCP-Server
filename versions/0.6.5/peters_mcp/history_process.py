@@ -110,6 +110,12 @@ def _delivery_project(operation, arguments, result):
     return arguments.get("project_id") or None
 
 
+def _topology_project(operation, arguments, result):
+    if getattr(result, "_requires_all_projects_topology", False):
+        return None
+    return _delivery_project(operation, arguments, result)
+
+
 class _ValidatedTopology:
     def __init__(self, project_id):
         self.project_id = project_id
@@ -246,7 +252,7 @@ def _worker(connection, spec, factory, task_ttl):
                     task["phase"] = "validation"
                     if unified:
                         task["topology"] = _ValidatedTopology(
-                            _delivery_project(task["operation"], task["arguments"], task["result"]))
+                            _topology_project(task["operation"], task["arguments"], task["result"]))
                 try:
                     observation = task.get("topology") if task["phase"] == "validation" else None
                     with observe_validation_topology(observation.observe) if observation else nullcontext():
@@ -264,10 +270,11 @@ def _worker(connection, spec, factory, task_ttl):
                         extra = {}
                         if unified:
                             proof = task["topology"]
-                            project_id = _delivery_project(task["operation"], task["arguments"], task["result"])
-                            if proof.digest is None or project_id != proof.project_id:
+                            topo_project_id = _topology_project(task["operation"], task["arguments"], task["result"])
+                            if proof.digest is None or topo_project_id != proof.project_id:
                                 raise AccessError("Physical project scope was not verified.", code="restart_required")
                             extra["topology_digest"] = proof.digest
+                            extra["topology_all_projects"] = (proof.project_id is None)
                             extra["delivery_aliases"] = getattr(task["result"], "delivery_aliases", [])
                         send({"type": "delivery_start"})
                         # A late result is retained only in the child. A later demand
@@ -739,7 +746,8 @@ class IsolatedHistory:
         if self._spec.get("unified_policy") is not None:
             from .project_guard import verify_worker_aliases
             project_id = _delivery_project(operation, arguments, result)
-            self._verify_delivery_topology(reply.get("topology_digest"), project_id)
+            topology_project_id = None if reply.get("topology_all_projects") else project_id
+            self._verify_delivery_topology(reply.get("topology_digest"), topology_project_id)
             verify_worker_aliases(self._catalog, project_id, reply.get("delivery_aliases"))
         return result
 

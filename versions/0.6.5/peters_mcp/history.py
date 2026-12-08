@@ -224,11 +224,29 @@ class HistoryAccess:
                     "snapshots": snapshots, "home": home.resolve(), "home_alias": home,
                     "database": home.resolve() / data["state_db"], "unified": epoch is not None,
                     "caller": caller, "project_id": project_id, "tool_evidence": evidence,
-                    "anchored_root": anchored_root}
+                    "anchored_root": anchored_root,
+                    "_scope_base": (raw, epoch[1], caller) if epoch is not None else None}
         except AccessError:
             raise
         except (OSError, ValueError, TypeError, KeyError):
             raise AccessError("History access configuration is unavailable or invalid; access is closed.") from None
+
+    @staticmethod
+    def _bind_project_scope(config, project_id):
+        """Bind a unified thread-read config's scope to the thread's verified project fingerprint."""
+        if (not config.get("unified") or config.get("project_id") or not project_id
+                or project_id not in config.get("snapshots", {})):
+            return
+        base = config.get("_scope_base")
+        if base is None:
+            return
+        raw, epoch_digest, caller = base
+        fingerprints = {project_id: config["snapshots"][project_id]["fingerprint"]}
+        gate = (epoch_digest, caller, project_id)
+        scope_material = raw + json.dumps(fingerprints, sort_keys=True).encode()
+        scope_material += json.dumps(gate, sort_keys=True).encode()
+        config["project_id"] = project_id
+        config["scope"] = hashlib.sha256(scope_material).hexdigest()
 
 
     def _authorized(self, config, thread_id):
@@ -1710,6 +1728,7 @@ class HistoryAccess:
         grant,reason=self._derive(config,row)
         if not grant:raise AccessError('Thread is not authorized.',code='unverifiable_source')
         config['threads'][thread_id]=grant
+        self._bind_project_scope(config, grant.get('project_id'))
         if include_tool_refs and not grant.get('allow_tool_results',False):
             raise AccessError('Tool evidence is separately disabled for this thread.')
         parameters={'limit':limit,'max_chars':max_chars,'include_tool_refs':include_tool_refs,'view':view,'turn_id':turn_id}
@@ -1788,6 +1807,7 @@ class HistoryAccess:
         grant,_=self._derive(config,row)
         if not grant or not grant.get('allow_tool_results',False):raise AccessError('Tool evidence is separately disabled for this thread.')
         config['threads'][thread_id]=grant
+        self._bind_project_scope(config, grant.get('project_id'))
         reference=self._verify(item_id,config,'item',thread_id)
         token=self._verify(cursor,config,'item_page',thread_id) if cursor else None
         item_hash=hashlib.sha256(item_id.encode()).hexdigest()

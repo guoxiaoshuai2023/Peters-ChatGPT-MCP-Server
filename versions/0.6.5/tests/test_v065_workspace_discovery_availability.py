@@ -6,6 +6,7 @@ Synthetic fixtures only — zero real user paths, host configs, or business data
 """
 
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from peters_mcp.agent_history_admin import activate_preview, preview_activation,
 from peters_mcp.agent_history_generation import initialize_store
 from peters_mcp.agent_history_policy import AgentPolicy
 from peters_mcp.agent_history_service import AgentHistoryService
+from peters_mcp.agent_history_source import SourceRoot
 from peters_mcp.catalog import AccessError, Catalog
 from peters_mcp.fs_identity import persistent_identity
 from peters_mcp.history import HistoryAccess
@@ -55,7 +57,8 @@ def _dir_project(pid: str, root: Path, *, exclude=None):
     return row
 
 
-def _write_codex_thread(codex_home: Path, tid: str, cwd: Path, title: str, turns: int = 3):
+def _write_codex_thread(codex_home: Path, tid: str, cwd: Path, title: str, turns: int = 3, *,
+                        include_tool_item: bool = False):
     now = int(time.time())
     iso = datetime.now(timezone.utc).isoformat()
     sdir = codex_home / "sessions" / "2026" / "12" / "08"
@@ -70,6 +73,17 @@ def _write_codex_thread(codex_home: Path, tid: str, cwd: Path, title: str, turns
         lines.append(codex_record("turn_context", {"turn_id": turn_id, "cwd": str(cwd)}))
         lines.append(codex_message(f"Synthetic question {idx + 1} for {title} " + ("q" * 80),
                                    role="user", native_id=f"u-{idx + 1}"))
+        if include_tool_item and idx == 0:
+            lines.append(codex_record("event_msg", {
+                "type": "item_completed",
+                "turn_id": turn_id,
+                "item": {
+                    "type": "CommandExecution",
+                    "id": "cmd-1",
+                    "command": "run-synthetic-check",
+                    "stdout": "SYNTHETIC_OUTPUT_" + ("Z" * 360),
+                },
+            }))
         lines.append(codex_message(f"Synthetic answer {idx + 1} for {title} " + ("a" * 120),
                                    role="assistant", phase="final_answer", native_id=f"a-{idx + 1}"))
     rollout.write_bytes(codex_encode(lines))
@@ -159,7 +173,7 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
             )
             db.commit()
 
-    def _base_doc(self, projects):
+    def _base_doc(self, projects, *, tool_evidence=None):
         return {
             "version": 2,
             "projects": projects,
@@ -190,7 +204,7 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
             "legacy_history": {
                 "codex_home": str(self.codex_home),
                 "state_db": "state_5.sqlite",
-                "tool_evidence": [],
+                "tool_evidence": list(tool_evidence or []),
             },
         }
 
@@ -611,6 +625,431 @@ class V065WorkspaceDiscoveryAvailabilityTests(unittest.TestCase):
         for pid in ("alpha-main", "beta-studio", "gamma-notes", "delta-mcp"):
             self.assertEqual(summary[pid]["entries"], 8, summary)
         self.assertLess(summary["warm_discover_ms"], 500.0, summary)
+
+    def test_delivery_topology_receipt_verifies_directory_members_and_fails_closed_on_overlap(self):
+        """P1 regression: TopologyReceipt.current() validates directory-member witnesses at commit time.
+
+        - Ordinary file write in another directory project passes local recheck with 0 rediscovery.
+        - New non-overlapping contained repo invalidates receipt, triggers out-of-lock rediscovery,
+          and still allows delivery when the selected project's effective members did not change.
+        - New contained repo creating an overlap into the selected project between discovery and
+          commit_project invalidates receipt, rediscovers out of lock, and fails closed (`scope_revoked`).
+        - Nested protected source root inside a directory project does not stall commit_project.
+        """
+        proj_a = self.base / "proj-a"
+        proj_a.mkdir()
+        (proj_a / "note.md").write_text("alpha\n", encoding="utf-8")
+        proj_c = self.base / "proj-c"
+        (proj_c / "sub" / "nested").mkdir(parents=True)
+        nested_scratch = proj_c / "sub" / "protected-scratch"
+        nested_scratch.mkdir(mode=0o700)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("proj-a", proj_a),
+            _dir_project("proj-c", proj_c),
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        policy.scratch = nested_scratch
+        policy.scratch_identity = SourceRoot(nested_scratch).identity
+        catalog = Catalog.from_policy(policy)
+
+        # (a) Ordinary file write and benign nested empty mkdir in proj-c: proof.current() stays True,
+        # 0 out-of-lock rediscovery; adding `.git` inside that new subdir immediately invalidates proof!
+        with local_tool_scope(catalog):
+            all_snaps = catalog.repositories.discover_all()
+            proof = all_snaps.topology
+            tok = project_token(catalog, "proj-a")
+        self.assertTrue(proof.directories)
+        (proj_c / "sub" / "nested" / "ordinary.txt").write_text("harmless\n", encoding="utf-8")
+        benign_dir = proj_c / "sub" / "nested" / "empty-dir" / "leaf"
+        benign_dir.mkdir(parents=True)
+        self.assertTrue(proof.current(policy.snapshot(), time.monotonic() + 5.0))
+        with patch.object(Catalog, "from_policy",
+                          side_effect=AssertionError("ordinary file/empty-dir write must not trigger rediscovery")):
+            with commit_project(catalog, "proj-a", tok, topology=proof):
+                pass
+        (benign_dir / ".git").mkdir()
+        self.assertFalse(proof.current(policy.snapshot(), time.monotonic() + 5.0))
+        (benign_dir / ".git").rmdir()
+        shutil.rmtree(proj_c / "sub" / "nested" / "empty-dir")
+
+        # (b) Brand-new non-overlapping contained repo in proj-c: proof.current() returns False,
+        # triggers out-of-lock rediscovery, and commit_project for proj-a still succeeds.
+        with local_tool_scope(catalog):
+            proof2 = catalog.repositories.discover_all().topology
+            tok2 = project_token(catalog, "proj-a")
+        _init_repo(proj_c / "sub" / "nested" / "harmless-repo")
+        self.assertFalse(proof2.current(policy.snapshot(), time.monotonic() + 5.0))
+        rediscover_calls = []
+        orig_from_policy = Catalog.from_policy
+
+        def track_from_policy(*args, **kwargs):
+            rediscover_calls.append(True)
+            return orig_from_policy(*args, **kwargs)
+
+        with patch.object(Catalog, "from_policy", side_effect=track_from_policy):
+            with commit_project(catalog, "proj-a", tok2, topology=proof2):
+                pass
+        self.assertEqual(len(rediscover_calls), 1)
+
+        # (c) Brand-new contained repo in proj-c adding an external linked worktree inside proj-a
+        # BETWEEN discovery and commit_project -> MUST fail closed with `scope_revoked`!
+        with local_tool_scope(catalog):
+            proof3 = catalog.repositories.discover_all().topology
+            tok3 = project_token(catalog, "proj-a")
+        conflict_repo = _init_repo(proj_c / "sub" / "nested" / "conflict-repo")
+        intruder_wt = proj_a / "intruder-wt"
+        fixture_git(conflict_repo, "worktree", "add", "-b", "intruder", str(intruder_wt))
+        self.assertFalse(proof3.current(policy.snapshot(), time.monotonic() + 5.0))
+        with self.assertRaises(AccessError) as ctx:
+            with commit_project(catalog, "proj-a", tok3, topology=proof3):
+                pass
+        self.assertEqual(ctx.exception.code, "scope_revoked")
+
+        # Clean up overlap -> recovers cleanly on fresh discovery + commit.
+        fixture_git(conflict_repo, "worktree", "remove", "--force", str(intruder_wt))
+        with local_tool_scope(catalog):
+            proof4 = catalog.repositories.discover_all().topology
+            tok4 = project_token(catalog, "proj-a")
+        with commit_project(catalog, "proj-a", tok4, topology=proof4):
+            pass
+
+    def test_legacy_codex_read_and_item_cursors_survive_unrelated_worktree_and_fail_on_overlap_or_revoke(self):
+        """P2 regression: pre-change non-empty cursors and item_ids for legacy read_codex_thread
+        and read_codex_thread_item survive unrelated project worktree additions, while failing
+        closed on target-project overlap or policy revocation.
+        """
+        proj_a = self.base / "proj-a"
+        proj_a.mkdir()
+        proj_b = _init_repo(self.base / "proj-b")
+        tid_a = str(uuid.uuid4())
+        _write_codex_thread(self.codex_home, tid_a, proj_a, "Legacy Cursor Continuity",
+                            turns=4, include_tool_item=True)
+
+        store, desc, prev = self._activate(self._base_doc(
+            [_dir_project("proj-a", proj_a), _dir_project("proj-b", proj_b)],
+            tool_evidence=[{"id": tid_a, "allow_tool_results": True}],
+        ))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+        legacy = HistoryAccess(None, catalog=catalog, unified_policy=policy)
+        self.addCleanup(legacy.close)
+        worker = IsolatedHistory(legacy, wait_seconds=4.0, step_seconds=3.0)
+        self.addCleanup(worker.close)
+        actor = "a" * 64
+
+        with local_tool_scope(catalog):
+            epoch = policy.snapshot()
+            page1 = worker._call("read_codex_thread", {
+                "thread_id": tid_a, "cursor": "", "limit": 2, "max_chars": 800,
+                "include_tool_refs": True, "view": "all", "turn_id": "",
+                "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+            })
+        self.assertEqual(page1["status"], "ready")
+        self.assertTrue(page1["has_more"])
+        pre_change_cursor = page1["next_cursor"]
+        self.assertTrue(pre_change_cursor)
+        tool_ref = next(e for e in page1["entries"] if e["kind"] == "tool_reference")
+        pre_change_item_id = tool_ref["item_id"]
+
+        # Issue page 1 of read_codex_thread_item BEFORE unrelated worktree change.
+        with local_tool_scope(catalog):
+            item_p1 = worker._call("read_codex_thread_item", {
+                "thread_id": tid_a, "item_id": pre_change_item_id, "cursor": "", "max_chars": 120,
+                "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+            })
+        self.assertEqual(item_p1["status"], "ready")
+        self.assertTrue(item_p1["has_more"])
+        pre_change_item_cursor = item_p1["next_cursor"]
+        self.assertTrue(pre_change_item_cursor)
+
+        # Add an UNRELATED non-overlapping worktree to proj-b.
+        fixture_git(proj_b, "worktree", "add", "-b", "side-wt", str(self.base / "proj-b-side-wt"))
+
+        # Consume the PRE-CHANGE non-empty next_cursor all the way to terminal page!
+        entries = list(page1["entries"])
+        cursor = pre_change_cursor
+        for _ in range(20):
+            with local_tool_scope(catalog):
+                nxt = worker._call("read_codex_thread", {
+                    "thread_id": tid_a, "cursor": cursor, "limit": 2, "max_chars": 800,
+                    "include_tool_refs": True, "view": "all", "turn_id": "",
+                    "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+                })
+            self.assertEqual(nxt["status"], "ready")
+            entries.extend(nxt["entries"])
+            if not nxt["has_more"]:
+                break
+            cursor = nxt["next_cursor"]
+        self.assertEqual(len(entries), 9)  # 4 turns * 2 messages + 1 tool_reference
+
+        # Consume BOTH the PRE-CHANGE item_id AND PRE-CHANGE item_page cursor to terminal page!
+        item_text = item_p1["text"]
+        icursor = pre_change_item_cursor
+        for _ in range(20):
+            with local_tool_scope(catalog):
+                inxt = worker._call("read_codex_thread_item", {
+                    "thread_id": tid_a, "item_id": pre_change_item_id, "cursor": icursor, "max_chars": 120,
+                    "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+                })
+            self.assertEqual(inxt["status"], "ready")
+            item_text += inxt["text"]
+            if not inxt["has_more"]:
+                break
+            icursor = inxt["next_cursor"]
+        self.assertIn("SYNTHETIC_OUTPUT_", item_text)
+        self.assertIn("run-synthetic-check", item_text)
+
+        # Fail-closed check 1: an OVERLAPPING worktree into proj-a MUST invalidate pre-change cursors!
+        overlap_wt = proj_a / "overlap-wt"
+        fixture_git(proj_b, "worktree", "add", "-b", "overlap-wt", str(overlap_wt))
+        with self.assertRaises(AccessError):
+            with local_tool_scope(catalog):
+                worker._call("read_codex_thread", {
+                    "thread_id": tid_a, "cursor": pre_change_cursor, "limit": 2, "max_chars": 800,
+                    "include_tool_refs": True, "view": "all", "turn_id": "",
+                    "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+                })
+        with self.assertRaises(AccessError):
+            with local_tool_scope(catalog):
+                worker._call("read_codex_thread_item", {
+                    "thread_id": tid_a, "item_id": pre_change_item_id, "cursor": pre_change_item_cursor,
+                    "max_chars": 120, "actor": actor, "policy_actor": "local", "policy_digest": epoch[1],
+                })
+        fixture_git(proj_b, "worktree", "remove", "--force", str(overlap_wt))
+
+        # Fail-closed check 2: hot-revoking proj-a MUST invalidate pre-change cursors immediately!
+        _, _, prev = self._activate(self._base_doc([_dir_project("proj-b", proj_b)]),
+                                    store=store, previous=prev)
+        with local_tool_scope(catalog):
+            epoch2 = policy.snapshot()
+        with self.assertRaises(AccessError):
+            with local_tool_scope(catalog):
+                worker._call("read_codex_thread", {
+                    "thread_id": tid_a, "cursor": pre_change_cursor, "limit": 2, "max_chars": 800,
+                    "include_tool_refs": True, "view": "all", "turn_id": "",
+                    "actor": actor, "policy_actor": "local", "policy_digest": epoch2[1],
+                })
+
+    def test_transient_scandir_entry_oserror_marks_incomplete_and_recovers_without_parent_write(self):
+        """P2 regression: a transient per-entry OSError during scandir keeps enumerated siblings,
+        marks scan_witnesses_complete=False, and recovers automatically on the very next call
+        without service restart or any parent directory write.
+        """
+        proj_c = self.base / "proj-c"
+        repo_keep = _init_repo(proj_c / "repos" / "repo-keep")
+        repo_transient = _init_repo(proj_c / "repos" / "repo-transient")
+
+        _, desc, _ = self._activate(self._base_doc([_dir_project("proj-c", proj_c)]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+
+        real_scandir = os.scandir
+        injected = {"done": False}
+
+        class _FlakyEntry:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+
+            def is_symlink(self):
+                return self._inner.is_symlink()
+
+            def is_dir(self, *, follow_symlinks=True):
+                if self.name == "repo-transient" and not injected["done"]:
+                    injected["done"] = True
+                    raise OSError(errno.EIO, "transient metadata fault")
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        class _FlakyScan:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._ctx = self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def __iter__(self):
+                for entry in self._ctx:
+                    yield _FlakyEntry(entry)
+
+        parent_before = os.lstat(proj_c / "repos")
+        with patch.object(workspaces.os, "scandir", side_effect=lambda fd: _FlakyScan(real_scandir(fd))):
+            snap1 = catalog.repositories.discover("proj-c")
+        self.assertTrue(injected["done"])
+        roots1 = {w["root"] for w in snap1["worktrees"]}
+        self.assertIn(str(repo_keep), roots1, "Successfully enumerated siblings must be retained")
+        self.assertNotIn(str(repo_transient), roots1)
+        # Confirm cache recorded scan_witnesses_complete=False so it will not serve stale witnesses.
+        key = catalog.repositories._project_cache_key("proj-c")
+        cached1 = catalog.repositories._project_discovery_cache[key]
+        self.assertFalse(cached1["scan_witnesses_complete"])
+
+        # Without modifying proj-c/repos mtime/ctime and without restart, the very next call recovers!
+        parent_after = os.lstat(proj_c / "repos")
+        self.assertEqual((parent_before.st_mtime_ns, parent_before.st_ctime_ns),
+                         (parent_after.st_mtime_ns, parent_after.st_ctime_ns))
+        with local_tool_scope(catalog):
+            snap2 = catalog.repositories.discover("proj-c")
+        roots2 = {w["root"] for w in snap2["worktrees"]}
+        self.assertIn(str(repo_keep), roots2)
+        self.assertIn(str(repo_transient), roots2)
+        self.assertTrue(catalog.repositories._project_discovery_cache[key]["scan_witnesses_complete"])
+
+        # Also verify that if a transient OSError hits inside local_tool_scope and clears before
+        # commit, TopologyReceipt.current() rejects the incomplete directory witness and fails closed.
+        catalog.repositories._project_discovery_cache.clear()
+        injected["done"] = False
+        with self.assertRaises(AccessError) as ctx:
+            with patch.object(workspaces.os, "scandir", side_effect=lambda fd: _FlakyScan(real_scandir(fd))):
+                with local_tool_scope(catalog):
+                    catalog.repositories.discover("proj-c")
+        self.assertEqual(ctx.exception.code, "scope_revoked")
+
+    def test_open_relative_dir_fd_ownership_and_identity_cleanup_translation(self):
+        """P2 regression: _open_relative_dir closes `following` if closing `previous` fails,
+        and _contained_primary_repos_iter translates `identity_cleanup_pending` to
+        `source_cleanup_pending` without leaking any file descriptors.
+        """
+        def _open_fds():
+            for fd_dir in ("/dev/fd", "/proc/self/fd"):
+                if os.path.isdir(fd_dir):
+                    return {int(x) for x in os.listdir(fd_dir) if x.isdigit()}
+            return set()
+
+        nested = self.base / "fd-test" / "a" / "b" / "c"
+        nested.mkdir(parents=True)
+        root_fd, _ = workspaces._open_path(self.base / "fd-test", directory=True)
+        try:
+            fds_before = _open_fds()
+            real_close = workspaces._close_source_fd
+            close_calls = {"count": 0}
+
+            def fail_first_close(fd):
+                close_calls["count"] += 1
+                real_close(fd)
+                if close_calls["count"] == 1:
+                    raise AccessError("Simulated unconfirmed close", code="source_cleanup_pending")
+
+            with patch.object(workspaces, "_close_source_fd", side_effect=fail_first_close):
+                with self.assertRaises(AccessError) as ctx:
+                    workspaces._open_relative_dir(root_fd, ("a", "b", "c"))
+            self.assertEqual(ctx.exception.code, "source_cleanup_pending")
+            self.assertGreaterEqual(close_calls["count"], 2, "Must close newly opened `following` FD in finally")
+            self.assertEqual(_open_fds() - fds_before, set(), "No FD may leak on close failure")
+        finally:
+            workspaces._close_source_fd(root_fd)
+
+        # Test identity_cleanup_pending translation inside _contained_primary_repos_iter.
+        proj_c = self.base / "proj-ident"
+        sub = proj_c / "sub"
+        sub.mkdir(parents=True)
+        _, desc, _ = self._activate(self._base_doc([_dir_project("proj-ident", proj_c)]))
+        policy = AgentPolicy(desc, mode="v2")
+        sub_ident = persistent_identity(sub)
+        sub_ino = os.stat(sub).st_ino
+        policy.persistent_roots = (*policy.persistent_roots, sub_ident)
+        policy.protected_paths = (*policy.protected_paths, self.base / "unrelated-protected")
+        catalog = Catalog.from_policy(policy)
+        real_pid_fd = workspaces.persistent_identity_fd
+
+        def fail_on_sub(fd):
+            if os.fstat(fd).st_ino == sub_ino:
+                raise AccessError("Unconfirmed identity close", code="identity_cleanup_pending")
+            return real_pid_fd(fd)
+
+        fds_before = _open_fds()
+        with patch.object(workspaces, "persistent_identity_fd", side_effect=fail_on_sub):
+            with self.assertRaises(AccessError) as ctx:
+                with local_tool_scope(catalog):
+                    catalog.repositories.discover("proj-ident")
+        self.assertEqual(ctx.exception.code, "source_cleanup_pending")
+        self.assertEqual(_open_fds() - fds_before, set(), "No FD may leak on identity_cleanup_pending")
+
+    def test_git_commit_updates_head_preserving_fingerprint_and_blocks_stale_race_cache(self):
+        """P2 regression: normal Git commits update displayed HEAD while preserving the scope
+        fingerprint, and a commit racing between `git worktree list` and ref-stamp sampling
+        never caches stale HEAD alongside the newer ref stamp.
+        """
+        proj_dir = self.base / "dir-proj"
+        repo_a = _init_repo(proj_dir / "repo-a")
+        repo_b = _init_repo(self.base / "repo-proj")
+        repo_b_pin = workspaces.repository_pin_v2(repo_b)
+
+        _, desc, _ = self._activate(self._base_doc([
+            _dir_project("dir-proj", proj_dir),
+            {
+                "id": "repo-proj",
+                "name": "repo-proj",
+                "root": str(repo_b),
+                "repository_id": repo_b_pin,
+            },
+        ]))
+        policy = AgentPolicy(desc, mode="v2")
+        catalog = Catalog.from_policy(policy)
+
+        def _rev_head(repo):
+            return fixture_git(repo, "rev-parse", "HEAD").strip()
+
+        def _wt_head(snap, root):
+            return next(w["head"] for w in snap["worktrees"] if w["root"] == str(root))
+
+        # 1. Normal Git commit updates displayed HEAD while keeping fingerprint stable.
+        with local_tool_scope(catalog):
+            d1 = catalog.repositories.discover("dir-proj")
+            r1 = catalog.repositories.discover("repo-proj")
+        h_a1, h_b1 = _rev_head(repo_a), _rev_head(repo_b)
+        self.assertEqual(_wt_head(d1, repo_a), h_a1)
+        self.assertEqual(_wt_head(r1, repo_b), h_b1)
+
+        for repo in (repo_a, repo_b):
+            (repo / "README.md").write_text("commit-2\n", encoding="utf-8")
+            fixture_git(repo, "add", "README.md")
+            fixture_git(repo, "commit", "-m", "commit-2")
+        h_a2, h_b2 = _rev_head(repo_a), _rev_head(repo_b)
+        self.assertNotEqual(h_a2, h_a1)
+        self.assertNotEqual(h_b2, h_b1)
+
+        with local_tool_scope(catalog):
+            d2 = catalog.repositories.discover("dir-proj")
+            r2 = catalog.repositories.discover("repo-proj")
+        self.assertEqual(_wt_head(d2, repo_a), h_a2)
+        self.assertEqual(_wt_head(r2, repo_b), h_b2)
+        self.assertEqual(d2["fingerprint"], d1["fingerprint"])
+        self.assertEqual(r2["fingerprint"], r1["fingerprint"])
+
+        # 2. Simulate a commit landing RIGHT AFTER `git worktree list` returns h_a2 / h_b2
+        # and BEFORE ref-stamp sampling -> MUST NOT cache stale HEAD with the newer ref stamp!
+        real_git = workspaces._git
+        raced = set()
+
+        def racing_git(root, op):
+            out = real_git(root, op)
+            p = Path(root)
+            if op == "worktrees" and p in (repo_a, repo_b) and p not in raced:
+                raced.add(p)
+                (p / "README.md").write_text("commit-3-race\n", encoding="utf-8")
+                fixture_git(p, "add", "README.md")
+                fixture_git(p, "commit", "-m", "commit-3-race")
+            return out
+
+        with patch.object(workspaces, "_git", racing_git):
+            with local_tool_scope(catalog):
+                catalog.repositories.discover_all()
+            h_a3, h_b3 = _rev_head(repo_a), _rev_head(repo_b)
+            self.assertNotEqual(h_a3, h_a2)
+            self.assertNotEqual(h_b3, h_b2)
+            # The very next call (still under the same _git identity!) MUST NOT hit a stale cache!
+            with local_tool_scope(catalog):
+                d3 = catalog.repositories.discover("dir-proj")
+                r3 = catalog.repositories.discover("repo-proj")
+        self.assertEqual(_wt_head(d3, repo_a), h_a3, "Stale HEAD from raced discovery must not be cached")
+        self.assertEqual(_wt_head(r3, repo_b), h_b3, "Stale HEAD from raced discovery must not be cached")
+        self.assertEqual(d3["fingerprint"], d1["fingerprint"])
+        self.assertEqual(r3["fingerprint"], r1["fingerprint"])
 
 
 if __name__ == "__main__":

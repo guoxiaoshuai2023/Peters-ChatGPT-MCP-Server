@@ -86,26 +86,41 @@ def _open_relative_dir(root_fd, rel_parts):
     """Open rel_parts beneath an already-verified root_fd without following symlinks."""
     current = root_fd
     close_current = False
-    for part in rel_parts:
-        try:
-            following = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
-        except OSError:
-            if close_current:
-                _close_source_fd(current)
-            return None
-        if close_current:
+    try:
+        for part in rel_parts:
+            try:
+                following = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            except OSError:
+                return None
+            previous, current = current, following
+            try:
+                if close_current:
+                    _close_source_fd(previous)
+            except BaseException:
+                # Ownership of `current` has already transferred; `finally` closes it.
+                close_current = True
+                raise
+            close_current = True
+        result, current, close_current = current, None, False
+        return result
+    finally:
+        if close_current and current is not None:
             _close_source_fd(current)
-        current = following
-        close_current = True
-    return current
 
 
 def _scan_filtered_child_dirs(fd, rel_parts, exclude, is_excluded, carveouts):
+    """Return `(child_names_tuple_or_None, complete_bool)`.
+
+    Retains all successfully enumerated sibling entries while setting `complete=False`
+    whenever any entry metadata lookup or `scandir` raises `OSError`, so transient
+    filesystem errors can never be permanently cached as complete witnesses.
+    """
     if len(rel_parts) >= MAX_CONTAINED_REPO_DEPTH:
-        return ()
+        return (), True
     if is_excluded:
-        return tuple(carveouts)
+        return tuple(carveouts), True
     names = []
+    complete = True
     try:
         with os.scandir(fd) as scan:
             for item in scan:
@@ -113,10 +128,11 @@ def _scan_filtered_child_dirs(fd, rel_parts, exclude, is_excluded, carveouts):
                     if item.is_symlink() or not item.is_dir(follow_symlinks=False):
                         continue
                 except OSError:
+                    complete = False
                     continue
                 names.append(item.name)
     except OSError:
-        return None
+        return None, False
     out = []
     for name in sorted(names):
         lower = name.casefold()
@@ -126,7 +142,157 @@ def _scan_filtered_child_dirs(fd, rel_parts, exclude, is_excluded, carveouts):
         if path_excluded(child_parts, exclude) and not exclude_carveout_children(child_parts, exclude):
             continue
         out.append(name)
-    return tuple(out)
+    return tuple(out), complete
+
+
+def _verify_new_non_git_subtree(root_fd, initial_rels, exclude):
+    """Confirm a bounded set of newly created subdirectories contains no Git repositories.
+
+    Used only by immutable TopologyReceipt.current() checks so benign create-only directory
+    creation (e.g. `open_parent(create=True)`) does not spuriously invalidate a delivery
+    receipt, while any new `.git` directory/pointer, symlink replacement, carveout subtree,
+    or >_MAX_LOCAL_DIR_RECHECKS new directories still invalidates it for out-of-lock rediscovery.
+    """
+    queue = deque(initial_rels)
+    checked = 0
+    while queue:
+        checked += 1
+        if checked > _MAX_LOCAL_DIR_RECHECKS:
+            return False
+        _time_left(5)
+        sub_rel = queue.popleft()
+        if len(sub_rel) >= MAX_CONTAINED_REPO_DEPTH:
+            return False
+        sub_is_exc = path_excluded(sub_rel, exclude)
+        sub_carveouts = exclude_carveout_children(sub_rel, exclude) if sub_is_exc else ()
+        if sub_is_exc:
+            if sub_carveouts:
+                return False
+            continue
+        sub_fd = _open_relative_dir(root_fd, sub_rel)
+        if sub_fd is None:
+            return False
+        try:
+            sub_before = os.fstat(sub_fd)
+            if _dotgit_kind(sub_fd) is not None:
+                return False
+            sub_kids, sub_complete = _scan_filtered_child_dirs(sub_fd, sub_rel, exclude, False, ())
+            sub_after = os.fstat(sub_fd)
+            if not sub_complete or sub_kids is None or _dir_stamp(sub_before) != _dir_stamp(sub_after):
+                return False
+            for child_name in sub_kids:
+                queue.append((*sub_rel, child_name))
+        finally:
+            _close_source_fd(sub_fd)
+    return True
+
+
+def _verify_changed_dir_witnesses(root, exclude, witnesses, changed, *, allow_new_non_git_dirs=False):
+    """Recheck only modified witnessed directories via no-follow relative dir_fd.
+
+    Returns refreshed witness list if every changed directory kept its exact inode,
+    mode, owner, `.git` kind, and filtered child-directory set without concurrent
+    mutation; otherwise returns None (requiring a full rescan or rediscovery).
+    When `allow_new_non_git_dirs=True` (for immutable TopologyReceipt checks only),
+    a bounded set of newly added non-Git subdirectories is also verified no-follow.
+    """
+    try:
+        root_fd, _ = _open_path(root, directory=True)
+    except (OSError, AccessError) as error:
+        if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+            raise
+        return None
+    refreshed = list(witnesses)
+    pending_new_rels = []
+    try:
+        for idx, item in changed:
+            _time_left(5)
+            path_str, rel_parts, is_exc, carveouts, before_stamp, dotgit_kind, child_dirs = item
+            c_fd = root_fd if not rel_parts else _open_relative_dir(root_fd, rel_parts)
+            if c_fd is None:
+                return None
+            try:
+                before = os.fstat(c_fd)
+                # Only ordinary mtime/ctime changes on the exact same directory inode
+                # qualify for local refresh; any replacement, mode, or ownership change
+                # forces a full no-follow rescan with full policy checks.
+                if _runtime_identity(before) != before_stamp[:5]:
+                    return None
+                cur_dotgit = None if is_exc else _dotgit_kind(c_fd)
+                if cur_dotgit != dotgit_kind:
+                    return None
+                if cur_dotgit is None:
+                    cur_kids, kids_complete = _scan_filtered_child_dirs(c_fd, rel_parts, exclude, is_exc, carveouts)
+                    if not kids_complete or cur_kids is None:
+                        return None
+                    if cur_kids != child_dirs:
+                        if not allow_new_non_git_dirs or is_exc or not set(child_dirs).issubset(cur_kids):
+                            return None
+                        old_set = set(child_dirs)
+                        for added_name in cur_kids:
+                            if added_name not in old_set:
+                                pending_new_rels.append((*rel_parts, added_name))
+                after = os.fstat(c_fd)
+                if _dir_stamp(before) != _dir_stamp(after):
+                    return None
+                refreshed[idx] = (path_str, rel_parts, is_exc, carveouts,
+                                  _dir_stamp(before), dotgit_kind, child_dirs)
+            finally:
+                if rel_parts:
+                    _close_source_fd(c_fd)
+        if pending_new_rels and not _verify_new_non_git_subtree(root_fd, pending_new_rels, exclude):
+            return None
+    finally:
+        _close_source_fd(root_fd)
+    return refreshed
+
+
+def _ref_stores_stamp(common):
+    return (_control_stamp(common / "packed-refs"),
+            _control_stamp(common / "reftable" / "tables.list"))
+
+
+def _verify_head_refs_consistent(common, records, pre_stores, head_refs_map):
+    """Verify HEAD values parsed from `git worktree list` match the sampled ref stamps.
+
+    Prevents caching an old HEAD alongside a newer ref stamp when a normal commit lands
+    between `git worktree list` and `_control_stamp(ref)`, with zero extra Git subprocesses.
+    """
+    if _ref_stores_stamp(common) != pre_stores:
+        return False
+    for record in records:
+        if record.get("bare"):
+            continue
+        branch = record.get("branch")
+        head = record.get("HEAD")
+        if not (isinstance(branch, str) and branch.startswith("refs/heads/")
+                and ".." not in Path(branch).parts and not any(ord(c) < 32 for c in branch)):
+            continue
+        if not isinstance(head, str) or not head:
+            continue
+        ref_path = common / branch
+        recorded_stamp = head_refs_map.get(ref_path)
+        if recorded_stamp is None:
+            return False
+        if recorded_stamp == ("absent",):
+            if _control_stamp(ref_path) != ("absent",):
+                return False
+            continue
+        try:
+            fd, _ = _open_path(ref_path, directory=False)
+            try:
+                raw = os.read(fd, 128)
+            finally:
+                _close_source_fd(fd)
+        except (OSError, AccessError) as error:
+            if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                raise
+            return False
+        if raw.strip() != head.encode("ascii", errors="ignore"):
+            return False
+        if _control_stamp(ref_path) != recorded_stamp:
+            return False
+    return True
 
 
 def _drain_iter(iterator):
@@ -616,6 +782,7 @@ class TopologyReceipt:
     controls: tuple
     registrations: tuple
     complete: bool
+    directories: tuple = ()
 
     def require_complete(self):
         if not self.complete:
@@ -646,6 +813,29 @@ class TopologyReceipt:
                 _time_left(5)
                 if registration_stamp(common) != before:
                     return False
+            for root, exclude, witnesses, complete in self.directories:
+                if not complete:
+                    return False
+                if not witnesses:
+                    continue
+                changed = []
+                for idx, item in enumerate(witnesses):
+                    if idx and idx % 64 == 0:
+                        _time_left(5)
+                    path_str, _, _, _, before_stamp, _, _ = item
+                    try:
+                        info = os.lstat(path_str)
+                    except OSError:
+                        return False
+                    if _dir_stamp(info) != before_stamp:
+                        changed.append((idx, item))
+                        if len(changed) > _MAX_LOCAL_DIR_RECHECKS:
+                            return False
+                if changed:
+                    if _verify_changed_dir_witnesses(
+                        root, exclude, witnesses, changed, allow_new_non_git_dirs=True,
+                    ) is None:
+                        return False
         return True
 
 
@@ -655,6 +845,7 @@ class _TopologyFacts:
         self.controls = {}
         self.git_contexts = set()
         self.registrations = {}
+        self.directories = {}
         self.complete = True
 
     def location(self, path):
@@ -728,7 +919,8 @@ class _TopologyFacts:
             self.control(path)
         fingerprints = tuple(sorted((pid, info["fingerprint"]) for pid, info in snapshots.items()))
         return TopologyReceipt(generation, fingerprints, tuple(self.locations.items()),
-                               tuple(self.controls.items()), tuple(self.registrations.items()), self.complete)
+                               tuple(self.controls.items()), tuple(self.registrations.items()),
+                               self.complete, tuple(self.directories.values()))
 
 
 class DiscoveredWorkspaces(dict):
@@ -831,10 +1023,11 @@ class RepositoryRegistry:
         Linked '.git' pointer files and symlinks are ignored so a foreign worktree
         or forged pointer can never pull an external repository into this project.
 
-        Uses parent-grouped relative dir_fd opens (at most 3 directory FDs plus 1
-        scandir duplicate), pre-filters policy and sibling-project overlap rules once
-        per root, yields cooperatively every bounded chunk of directories, and returns
-        `(repos, witnesses, witnesses_complete)` for zero-TTL live-stamp verification.
+        Uses parent-grouped relative dir_fd opens (at most 4 open FDs on the ordinary
+        path, or 5 during persistent-identity verification on an inode collision — well
+        within the 10-FD auxiliary budget), pre-filters policy and sibling-project overlap
+        rules once per root, yields cooperatively every bounded chunk of directories, and
+        returns `(repos, witnesses, witnesses_complete)` for zero-TTL live verification.
         """
         from .agent_history_policy import AgentPolicy, _identity, _key
 
@@ -904,9 +1097,9 @@ class RepositoryRegistry:
                     witnesses.append((str(root), (), False, (), _dir_stamp(root_before), None, ()))
                 return repos, tuple(witnesses), witnesses_complete
 
-            root_kids = _scan_filtered_child_dirs(root_fd, (), exclude, False, ())
+            root_kids, root_kids_complete = _scan_filtered_child_dirs(root_fd, (), exclude, False, ())
             root_after = os.fstat(root_fd)
-            if root_kids is None or _dir_stamp(root_before) != _dir_stamp(root_after):
+            if not root_kids_complete or root_kids is None or _dir_stamp(root_before) != _dir_stamp(root_after):
                 witnesses_complete = False
             else:
                 witnesses.append((str(root), (), False, (), _dir_stamp(root_before), None, root_kids))
@@ -956,14 +1149,29 @@ class RepositoryRegistry:
                             before = os.fstat(c_fd)
                             if fast_policy and (pinned_ids or persistent_by_ino):
                                 if _identity(before) in pinned_ids:
-                                    witnesses_complete = False
+                                    after = os.fstat(c_fd)
+                                    if _dir_stamp(before) != _dir_stamp(after):
+                                        witnesses_complete = False
+                                    else:
+                                        witnesses.append((str(c_path), c_rel, is_excluded, carveouts,
+                                                          _dir_stamp(before), "protected", ()))
                                     continue
                                 if before.st_ino in persistent_by_ino:
                                     try:
                                         if persistent_identity_fd(c_fd) in persistent_by_ino[before.st_ino]:
-                                            witnesses_complete = False
+                                            after = os.fstat(c_fd)
+                                            if _dir_stamp(before) != _dir_stamp(after):
+                                                witnesses_complete = False
+                                            else:
+                                                witnesses.append((str(c_path), c_rel, is_excluded, carveouts,
+                                                                  _dir_stamp(before), "protected", ()))
                                             continue
                                     except AccessError as error:
+                                        if error.code == "identity_cleanup_pending":
+                                            raise AccessError(
+                                                "Repository identity descriptor cleanup is unconfirmed.",
+                                                code="source_cleanup_pending",
+                                            ) from None
                                         if error.code in {"source_cleanup_pending", "restart_required"}:
                                             raise
                                         witnesses_complete = False
@@ -982,9 +1190,9 @@ class RepositoryRegistry:
                                     # Stop upfront BFS at any Git boundary; deep/nested repos
                                     # inside existing repos are also verified bottom-up on demand.
                                     continue
-                            kids = _scan_filtered_child_dirs(c_fd, c_rel, exclude, is_excluded, carveouts)
+                            kids, kids_complete = _scan_filtered_child_dirs(c_fd, c_rel, exclude, is_excluded, carveouts)
                             after = os.fstat(c_fd)
-                            if kids is None or _dir_stamp(before) != _dir_stamp(after):
+                            if not kids_complete or kids is None or _dir_stamp(before) != _dir_stamp(after):
                                 witnesses_complete = False
                             else:
                                 witnesses.append((str(c_path), c_rel, is_excluded, carveouts,
@@ -1045,53 +1253,10 @@ class RepositoryRegistry:
             if not needs_rescan and not changed:
                 return True, witnesses, True, None
             if not needs_rescan and changed:
-                exclude = getattr(project, "exclude", ())
-                try:
-                    root_fd, _ = _open_path(root, directory=True)
-                except (OSError, AccessError) as error:
-                    if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
-                        raise
-                    needs_rescan = True
-                else:
-                    refreshed = list(witnesses)
-                    try:
-                        for idx, item in changed:
-                            _time_left(5)
-                            path_str, rel_parts, is_exc, carveouts, before_stamp, dotgit_kind, child_dirs = item
-                            c_fd = root_fd if not rel_parts else _open_relative_dir(root_fd, rel_parts)
-                            if c_fd is None:
-                                needs_rescan = True
-                                break
-                            try:
-                                before = os.fstat(c_fd)
-                                # Only ordinary mtime/ctime changes on the exact same directory inode
-                                # qualify for local refresh; any replacement, mode, or ownership change
-                                # forces a full no-follow rescan with full policy checks.
-                                if _runtime_identity(before) != before_stamp[:5]:
-                                    needs_rescan = True
-                                    break
-                                cur_dotgit = None if is_exc else _dotgit_kind(c_fd)
-                                if cur_dotgit != dotgit_kind:
-                                    needs_rescan = True
-                                    break
-                                if cur_dotgit is None:
-                                    cur_kids = _scan_filtered_child_dirs(c_fd, rel_parts, exclude, is_exc, carveouts)
-                                    if cur_kids != child_dirs:
-                                        needs_rescan = True
-                                        break
-                                after = os.fstat(c_fd)
-                                if _dir_stamp(before) != _dir_stamp(after):
-                                    needs_rescan = True
-                                    break
-                                refreshed[idx] = (path_str, rel_parts, is_exc, carveouts,
-                                                  _dir_stamp(before), dotgit_kind, child_dirs)
-                            finally:
-                                if rel_parts:
-                                    _close_source_fd(c_fd)
-                    finally:
-                        _close_source_fd(root_fd)
-                    if not needs_rescan:
-                        return True, tuple(refreshed), True, None
+                exclude = tuple(getattr(project, "exclude", ()))
+                refreshed = _verify_changed_dir_witnesses(root, exclude, witnesses, changed)
+                if refreshed is not None:
+                    return True, tuple(refreshed), True, None
 
         repos, fresh_witnesses, fresh_complete = yield from self._contained_primary_repos_iter(project, root)
         if repos == cached["contained_repos"]:
@@ -1164,6 +1329,11 @@ class RepositoryRegistry:
             except FileNotFoundError:
                 main_entry.update(state="missing", reason="working_directory_missing")
             except (OSError, AccessError) as error:
+                if isinstance(error, AccessError) and error.code == "identity_cleanup_pending":
+                    raise AccessError(
+                        "Repository identity descriptor cleanup is unconfirmed.",
+                        code="source_cleanup_pending",
+                    ) from None
                 if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                     raise
                 main_entry.update(state="unavailable", reason="working_directory_unavailable")
@@ -1180,6 +1350,8 @@ class RepositoryRegistry:
             if scan_meta_out is not None:
                 scan_meta_out["scan_witnesses"] = scan_witnesses
                 scan_meta_out["scan_witnesses_complete"] = scan_complete
+                scan_meta_out["head_refs_consistent"] = True
+            sampled_head_refs = {} if scan_meta_out is not None else None
             exclude = tuple(getattr(project, "exclude", ()))
             use_repo_cache = self.scope_policy is not None and self.generation is not None and facts is not None
             for repo_idx, repo_root in enumerate(contained_repos):
@@ -1210,6 +1382,8 @@ class RepositoryRegistry:
                             )
                             if head_refs_out is not None:
                                 head_refs_out.update(path for path, _ in cached_repo["head_refs"])
+                            if sampled_head_refs is not None:
+                                sampled_head_refs.update(cached_repo["head_refs"])
                             if cached_repo["main_meta"] is not None:
                                 main_entry["branch"], main_entry["head"] = cached_repo["main_meta"]
                             for row in cached_repo["entries"]:
@@ -1217,7 +1391,7 @@ class RepositoryRegistry:
                                 entries.append(dict(row))
                             continue
                 rfacts = _TopologyFacts() if facts is not None else None
-                r_head_refs = set() if (use_repo_cache or head_refs_out is not None) else None
+                r_head_refs = set() if (use_repo_cache or head_refs_out is not None or scan_meta_out is not None) else None
                 r_entries = []
                 r_main_meta = None
                 had_collision = False
@@ -1237,9 +1411,10 @@ class RepositoryRegistry:
                         rfacts.watch_root(repo_root, git=True)
                         rfacts.probe(origin)
                         rfacts.observe_registration(origin["common"])
-                    records = _records(_git(repo_root, "worktrees"))
                     repo_pin = origin["repository_id"]
                     repo_common = origin["common"]
+                    pre_stores = _ref_stores_stamp(repo_common) if (use_repo_cache or scan_meta_out is not None) else None
+                    records = _records(_git(repo_root, "worktrees"))
                     linked_idx = 0
                     for record in records:
                         try:
@@ -1284,11 +1459,19 @@ class RepositoryRegistry:
                         self._merge_facts(facts, locs, ctrls, regs, rfacts.complete)
                         if head_refs_out is not None and r_head_refs:
                             head_refs_out.update(r_head_refs)
-                        if (use_repo_cache and not had_collision and rfacts.complete
+                        if ((use_repo_cache or scan_meta_out is not None) and rfacts.complete
                                 and all(row["state"] != "unavailable" for row in r_entries)):
                             try:
                                 head_refs = tuple((path, _control_stamp(path)) for path in sorted(r_head_refs or ()))
-                                if all(_control_stamp(path) == before for path, before in ctrls):
+                                refs_consistent = _verify_head_refs_consistent(
+                                    repo_common, records, pre_stores, dict(head_refs),
+                                )
+                                if not refs_consistent and scan_meta_out is not None:
+                                    scan_meta_out["head_refs_consistent"] = False
+                                if refs_consistent and sampled_head_refs is not None:
+                                    sampled_head_refs.update(head_refs)
+                                if (use_repo_cache and not had_collision and refs_consistent
+                                        and all(_control_stamp(path) == before for path, before in ctrls)):
                                     repo_record = {
                                         "locations": locs,
                                         "controls": ctrls,
@@ -1301,8 +1484,11 @@ class RepositoryRegistry:
                                         if len(self._repo_discovery_cache) >= _MAX_REPO_CACHE_ENTRIES:
                                             self._repo_discovery_cache.pop(next(iter(self._repo_discovery_cache)))
                                         self._repo_discovery_cache[rkey] = repo_record
-                            except (OSError, AccessError):
-                                pass
+                            except (OSError, AccessError) as error:
+                                if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                                    raise
+                                if scan_meta_out is not None:
+                                    scan_meta_out["head_refs_consistent"] = False
                     elif head_refs_out is not None and r_head_refs:
                         head_refs_out.update(r_head_refs)
                 except (OSError, AccessError) as error:
@@ -1314,6 +1500,8 @@ class RepositoryRegistry:
                         seen_roots.add(repo_root)
                         entries.append(self._entry(repo_root, False, None, forced_state="unavailable",
                                                    reason="repository_discovery_unavailable"))
+            if scan_meta_out is not None:
+                scan_meta_out["sampled_head_refs"] = tuple(sorted(sampled_head_refs.items()))
             entries.sort(key=lambda item: (not item["is_default"], item["root"]))
             return self._snapshot(project, None, "directory", entries)
         try:
@@ -1335,6 +1523,7 @@ class RepositoryRegistry:
             common = origin["common"]
             if facts is not None:
                 facts.observe_registration(common)
+            pre_stores = _ref_stores_stamp(common) if scan_meta_out is not None else None
             records = _records(_git(root, "worktrees"))
         except FileNotFoundError:
             if facts is not None and facts.locations[root] != ("absent",) and facts.locations[root / ".git"] != ("absent",):
@@ -1342,6 +1531,11 @@ class RepositoryRegistry:
             entry = self._entry(root, True, pin, forced_state="missing", reason="configured_directory_missing")
             return self._snapshot(project, pin, "repository", [entry])
         except (OSError, AccessError) as error:
+            if isinstance(error, AccessError) and error.code == "identity_cleanup_pending":
+                raise AccessError(
+                    "Repository identity descriptor cleanup is unconfirmed.",
+                    code="source_cleanup_pending",
+                ) from None
             if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
                 raise
             if facts is not None and facts.locations[root] != ("absent",) and facts.locations[root / ".git"] != ("absent",):
@@ -1379,6 +1573,20 @@ class RepositoryRegistry:
         entries.sort(key=lambda entry: (not entry["is_default"], entry["root"]))
         if facts is not None:
             facts.observe_registration(common)
+        if scan_meta_out is not None:
+            if head_refs_out is not None:
+                try:
+                    sampled = {path: _control_stamp(path) for path in sorted(head_refs_out)}
+                    scan_meta_out["head_refs_consistent"] = _verify_head_refs_consistent(
+                        common, records, pre_stores, sampled,
+                    )
+                    scan_meta_out["sampled_head_refs"] = tuple(sorted(sampled.items()))
+                except (OSError, AccessError) as error:
+                    if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                        raise
+                    scan_meta_out["head_refs_consistent"] = False
+            else:
+                scan_meta_out["head_refs_consistent"] = False
         return self._snapshot(project, pin, "repository", entries)
 
     def _discover(self, project_id, facts=None, *, contained_out=None, head_refs_out=None):
@@ -1445,19 +1653,29 @@ class RepositoryRegistry:
                     raise
                 still_current = False
             if still_current:
+                active_witnesses = cached.get("scan_witnesses", ())
+                active_complete = bool(cached.get("scan_witnesses_complete", False))
                 if (updated_witnesses is not None
                         and (updated_witnesses is not cached.get("scan_witnesses")
                              or updated_complete != cached.get("scan_witnesses_complete"))):
+                    active_witnesses = updated_witnesses
+                    active_complete = bool(updated_complete)
                     refreshed_record = {
                         **cached,
-                        "scan_witnesses": updated_witnesses,
-                        "scan_witnesses_complete": updated_complete,
+                        "scan_witnesses": active_witnesses,
+                        "scan_witnesses_complete": active_complete,
                     }
                     with self._cache_lock:
                         if self._project_discovery_cache.get(key) is cached:
                             self._project_discovery_cache[key] = refreshed_record
                 self._merge_facts(facts, cached["locations"], cached["controls"], cached["registrations"], True)
                 snap = cached["snapshot"]
+                if (snap["mode"] == "directory"
+                        and any(row["is_default"] and row["state"] == "valid" for row in snap["worktrees"])):
+                    facts.directories[project_id] = (
+                        _clean_path(project.root), tuple(getattr(project, "exclude", ())),
+                        active_witnesses, active_complete,
+                    )
                 return {**snap, "worktrees": [dict(row) for row in snap["worktrees"]]}
         pfacts = _TopologyFacts()
         contained_out = []
@@ -1471,9 +1689,18 @@ class RepositoryRegistry:
         ctrls = tuple(pfacts.controls.items())
         regs = tuple(pfacts.registrations.items())
         self._merge_facts(facts, locs, ctrls, regs, pfacts.complete)
-        if pfacts.complete and all(row["state"] != "unavailable" for row in snap["worktrees"]):
+        if (snap["mode"] == "directory"
+                and any(row["is_default"] and row["state"] == "valid" for row in snap["worktrees"])):
+            facts.directories[project_id] = (
+                _clean_path(project.root), tuple(getattr(project, "exclude", ())),
+                scan_meta.get("scan_witnesses", ()), bool(scan_meta.get("scan_witnesses_complete", False)),
+            )
+        if (pfacts.complete and scan_meta.get("head_refs_consistent", False)
+                and all(row["state"] != "unavailable" for row in snap["worktrees"])):
             try:
-                head_refs = tuple((path, _control_stamp(path)) for path in sorted(head_ref_paths))
+                head_refs = scan_meta.get("sampled_head_refs")
+                if head_refs is None:
+                    head_refs = tuple((path, _control_stamp(path)) for path in sorted(head_ref_paths))
                 # Confirm controls stayed stable across discovery before caching.
                 if all(_control_stamp(path) == before for path, before in ctrls):
                     record = {
@@ -1491,8 +1718,9 @@ class RepositoryRegistry:
                         if len(self._project_discovery_cache) >= _MAX_PROJECT_CACHE_ENTRIES:
                             self._project_discovery_cache.pop(next(iter(self._project_discovery_cache)))
                         self._project_discovery_cache[key] = record
-            except (OSError, AccessError):
-                pass
+            except (OSError, AccessError) as error:
+                if isinstance(error, AccessError) and error.code in {"source_cleanup_pending", "restart_required"}:
+                    raise
         return snap
 
     def _discover_project_verified(self, project_id, facts):

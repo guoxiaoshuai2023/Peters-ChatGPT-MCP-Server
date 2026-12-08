@@ -224,7 +224,8 @@ class Catalog:
                 snapshot = snapshot_for(self._history_policy)
             if snapshot is not None:
                 def prepare():
-                    view_key = (snapshot[1], tuple(sorted(snapshot.project_tokens.items())))
+                    # snapshot[1] hashes active.json bytes, covering generation, activation_id, and project_tokens.
+                    view_key = snapshot[1]
                     with self._refresh_lock:
                         cached = self._generation_views.get(view_key)
                         if cached is not None:
@@ -340,7 +341,7 @@ class Catalog:
                                      registration_identities=snapshot.project_identities)
         catalog._history_policy = policy
         catalog._view = replace(catalog._view, digest=snapshot[1])
-        catalog._generation_views[(snapshot[1], tuple(sorted(snapshot.project_tokens.items())))] = catalog._view
+        catalog._generation_views[snapshot[1]] = catalog._view
         catalog._view.repositories.generation = snapshot[1]
         catalog._view.repositories.history_windows = snapshot.root_history
         catalog._view.repositories.history_store = policy.store

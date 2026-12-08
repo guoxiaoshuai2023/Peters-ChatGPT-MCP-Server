@@ -301,7 +301,8 @@ class IsolatedHistory:
     """Synchronous tool facade with one bounded, restartable parsing process."""
 
     def __init__(self, history, *, _factory=None, wait_seconds=4.0, step_seconds=3.0,
-                 worker_rss=256 * 1024 * 1024, ttl=CURSOR_TTL, _spec_extra=None, _max_tasks=5):
+                 topology_seconds=None, worker_rss=256 * 1024 * 1024, ttl=CURSOR_TTL,
+                 _spec_extra=None, _max_tasks=5):
         catalog = history.catalog
         self._catalog = catalog
         self._spec = {"config_path": str(history.config_path) if history.config_path else None,
@@ -319,6 +320,10 @@ class IsolatedHistory:
         self._factory = _factory
         self._wait_seconds = wait_seconds
         self._step_seconds = step_seconds
+        self._topology_seconds = (
+            topology_seconds if topology_seconds is not None
+            else (max(step_seconds, 12.0) if step_seconds >= 1.0 else step_seconds)
+        )
         self._worker_rss = worker_rss
         self._ttl = ttl
         self._key = secrets.token_bytes(32)
@@ -763,12 +768,7 @@ class IsolatedHistory:
     def _verify_delivery_topology(self, digest, project_id):
         from .project_guard import project_token, require_request_epoch
         from .workspaces import discovery_deadline
-        # Whole-topology verification across multiple projects/worktrees may be cold on the
-        # first request after startup or policy activation; avoid capping the entire multi-project
-        # walk to the worker's single cooperative step heartbeat budget while preserving tight
-        # synthetic test bounds (< 1s) and caller reply deadlines.
-        topology_budget = max(self._step_seconds, 12.0) if self._step_seconds >= 1.0 else self._step_seconds
-        bound = time.monotonic() + topology_budget
+        bound = time.monotonic() + self._topology_seconds
         deadline = _reply_deadline.get()
         with discovery_deadline(min(bound, deadline) if deadline is not None else bound):
             self._catalog.refresh()

@@ -1,11 +1,26 @@
 {
   "schema_version": 1,
   "acceptance_contract_version": "v1",
-  "current_stable": "0.6.4",
+  "current_stable": "0.6.5",
   "releases": {
+    "0.6.5": {
+      "version": "0.6.5",
+      "status": "approved_production",
+      "tag": "v0.6.5",
+      "git_main_commit": "86c7e366108f801905992bddffd657eb59d556d3",
+      "l4_frozen_commit": "380bb693ae2db369c21c5ca482613e5e575e5b6a",
+      "version_dir": "versions/0.6.5",
+      "snapshot_id": "productized-four-source-history-0.6.5-candidate",
+      "source_content_fingerprint": "a4e17e69979f998b76dd89f392c34d5fa45e101d447c0049a70b80964684274c",
+      "candidate_fingerprint": "cccf97c4575e87972c58e7d9d5e6c5f38e66ba956eb200499bf58704b3931b5d",
+      "rollback_fingerprint": "49d97f26a2646c6130d63ca9257024cca378109603f53506492e72a33b8aa8d6",
+      "payload_file_count": 66,
+      "recommended_rollback_version": "0.6.4",
+      "summary": "Continuous workspace discovery and history availability maintenance release (Issue #33): cooperative relative-dir_fd contained-repo scanning with zero-TTL live lstat directory witnesses, no-follow exclude carveout checks, commit-time TopologyReceipt directory-member verification with protected-root pruning, per-repo live-stamp/HEAD/reftable verified cache and policy-scoped WeakKeyDictionary sharing, hot v2 activation Catalog._generation_views reuse, decoupled parent topology_seconds verification budget, and single-project Codex cursor scoping with full all-project ProjectGitIndex and cross-project Git continuity delivery checks."
+    },
     "0.6.4": {
       "version": "0.6.4",
-      "status": "approved_production",
+      "status": "frozen_rollback_supported",
       "tag": "v0.6.4",
       "git_main_commit": "797edf4a0f6ae878c6791cc20b8339603286c80f",
       "l4_frozen_commit": "84961dff6d61c2a9c689bb147b62e73c8c1a0182",

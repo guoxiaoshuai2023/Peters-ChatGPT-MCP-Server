@@ -14,8 +14,10 @@ from .common import (
     EXPORT_PROTOCOL_PATHS,
     REQUIRED_TOOL_SCHEMA_TIERS,
     SHA256_RE,
+    _manifest_json_nl,
     parse_utc,
     read_json_strict,
+    sha256_bytes,
     utc_now,
 )
 
@@ -49,6 +51,54 @@ OPTIONAL_V2_SHA_FIELDS = (
     "history_core_digest",
     "export_protocol_digest",
 )
+OPTIONAL_UNMAPPED_SHA_FIELDS = (
+    "unmapped_entrypoints_digest",
+    "unmapped_other_code_digest",
+)
+
+
+def compute_unmapped_code_digests(manifest: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    """Compute or read (unmapped_entrypoints_digest, unmapped_other_code_digest) for fail-closed summary tiering.
+
+    When full `files` + `domain_code_modules` are present, computes canonical SHA-256 digests directly from
+    verified file rows (`TIER2_UNMAPPED_ENTRYPOINTS`, and remaining unmapped `.py` files excluding
+    `peters_mcp/_version.py` and `peters_mcp/server.py`). Otherwise returns precomputed valid SHA-256 fields
+    if BOTH are present, else `(None, None)`.
+    """
+    if not isinstance(manifest, dict):
+        return None, None
+    files = manifest.get("files")
+    dom_mods = manifest.get("domain_code_modules")
+    if isinstance(files, list) and isinstance(dom_mods, dict):
+        row_by_path = {
+            r["path"]: r
+            for r in files
+            if isinstance(r, dict) and isinstance(r.get("path"), str)
+        }
+        mapped_paths: set[str] = {"peters_mcp/_version.py", "peters_mcp/server.py"}
+        for plist in dom_mods.values():
+            if isinstance(plist, list):
+                mapped_paths.update(p for p in plist if isinstance(p, str))
+        ep_rows = [row_by_path[p] for p in sorted(TIER2_UNMAPPED_ENTRYPOINTS) if p in row_by_path]
+        other_rows = [
+            row_by_path[p]
+            for p in sorted(row_by_path)
+            if p.endswith(".py") and p not in mapped_paths and p not in TIER2_UNMAPPED_ENTRYPOINTS
+        ]
+        return (
+            sha256_bytes(_manifest_json_nl(ep_rows)),
+            sha256_bytes(_manifest_json_nl(other_rows)),
+        )
+    ep_sha = manifest.get("unmapped_entrypoints_digest")
+    other_sha = manifest.get("unmapped_other_code_digest")
+    if (
+        isinstance(ep_sha, str)
+        and SHA256_RE.fullmatch(ep_sha)
+        and isinstance(other_sha, str)
+        and SHA256_RE.fullmatch(other_sha)
+    ):
+        return ep_sha, other_sha
+    return None, None
 
 
 def max_upgrade_tier(a: str, b: str) -> str:
@@ -62,7 +112,7 @@ def _validate_optional_v2_manifest_fields(entry: dict[str, Any], label: str) -> 
     msv = entry.get("manifest_schema_version")
     if msv is not None and (type(msv) is not int or msv < 1):
         raise ValueError(f"Invalid manifest_schema_version in {label}: {msv!r}")
-    for key in OPTIONAL_V2_SHA_FIELDS:
+    for key in (*OPTIONAL_V2_SHA_FIELDS, *OPTIONAL_UNMAPPED_SHA_FIELDS):
         val = entry.get(key)
         if val is not None and (not isinstance(val, str) or not SHA256_RE.fullmatch(val)):
             raise ValueError(f"Invalid {key} in {label}")
@@ -203,13 +253,13 @@ def classify_upgrade_tier(
         if dom in changed_domains:
             tier1_reasons.append(f"domain_changed:{dom}")
 
-    # Fail-closed guard against unmapped .py modifications when file inventories + domain_code_modules are present.
+    # Fail-closed guard against unmapped .py modifications (both full manifests and summary records, R2-P1-1).
     prev_mods = prev_manifest.get("domain_code_modules")
     next_mods = next_manifest.get("domain_code_modules")
     if isinstance(prev_files, list) and isinstance(next_files, list) and isinstance(prev_mods, dict) and isinstance(next_mods, dict):
         p_map = {r["path"]: r.get("sha256") for r in prev_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
         n_map = {r["path"]: r.get("sha256") for r in next_files if isinstance(r, dict) and isinstance(r.get("path"), str)}
-        mapped_paths: set[str] = {"peters_mcp/_version.py"}
+        mapped_paths: set[str] = {"peters_mcp/_version.py", "peters_mcp/server.py"}
         for mod_map in (prev_mods, next_mods):
             for plist in mod_map.values():
                 if isinstance(plist, list):
@@ -222,6 +272,18 @@ def classify_upgrade_tier(
                     tier2_reasons.append(f"unmapped_entrypoint_changed:{rel}")
                 else:
                     tier1_reasons.append(f"unmapped_code_changed:{rel}")
+    else:
+        prev_ep, prev_other = compute_unmapped_code_digests(prev_manifest)
+        next_ep, next_other = compute_unmapped_code_digests(next_manifest)
+        if prev_ep is not None and next_ep is not None and prev_other is not None and next_other is not None:
+            if prev_ep != next_ep:
+                tier2_reasons.append("unmapped_entrypoint_digest_changed")
+            if prev_other != next_other:
+                tier1_reasons.append("unmapped_other_code_digest_changed")
+        elif prev_manifest["code_fingerprint"] != next_manifest["code_fingerprint"]:
+            # Fail closed: summary manifests without unmapped code digests cannot prove unmapped
+            # transport/launcher entrypoints (e.g. cloudflare.py) did not change!
+            tier2_reasons.append("unmapped_entrypoints_unverifiable_from_summary")
 
     if tier2_reasons:
         return {
@@ -302,6 +364,8 @@ def validate_releases_against_repo(repo_root: Path) -> list[str]:
             "server_wiring_digest",
             "history_core_digest",
             "export_protocol_digest",
+            "unmapped_entrypoints_digest",
+            "unmapped_other_code_digest",
             "tool_schema_digests",
             "domain_code_digests",
         ):
@@ -355,6 +419,9 @@ def check_host_release(
                 "tool_schema_digests",
                 "domain_code_digests",
             )
+        ) or any(
+            field in live_match and runtime.get(field) != live_match.get(field)
+            for field in OPTIONAL_UNMAPPED_SHA_FIELDS
         ):
             binding_ok = False
             verified_clean = False

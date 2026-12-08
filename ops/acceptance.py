@@ -1109,22 +1109,11 @@ def _resolve_consumer_upgrade_tier(
 
     prev_entry = match_release_by_fingerprint(releases_doc, baseline_fp) if releases_doc else None
     if prev_entry is not None:
-        # Unconditionally classify baseline -> live (missing v2 digests on baseline => tier2_major!).
+        # Unconditionally classify baseline -> live (missing v2 digests or missing unmapped digests => tier2_major!).
         tier = max_upgrade_tier(tier, classify_upgrade_tier(prev_entry, live_rt)["tier"])
     else:
-        # Unlisted baseline release: require complete v2 digests on BOTH live and cell record, else fail closed!
-        if baseline_is_canary or not has_complete_v2_digests(live_rt):
-            return "tier2_major"
-        required_rec_v2 = (
-            "verified_domain_code_digest",
-            "verified_requirements_sha256",
-            "verified_tool_schema_digest",
-            "verified_server_wiring_digest",
-            "verified_core_auth_digest",
-            "verified_export_protocol_digest",
-        )
-        if not all(isinstance(latest.get(k), str) and SHA256_RE.fullmatch(latest[k]) for k in required_rec_v2):
-            return "tier2_major"
+        # Unlisted baseline release: cannot prove unmapped transport/launcher entrypoints unchanged -> fail closed!
+        return "tier2_major"
 
     if not baseline_is_canary:
         live_req = consumer_ctx.get("live_requirements_sha256")
@@ -1510,6 +1499,9 @@ def compute_dashboard_model(
                     "tool_schema_digests",
                     "domain_code_digests",
                 )
+            ) or any(
+                field in live_release_entry and rt.get(field) != live_release_entry.get(field)
+                for field in ("unmapped_entrypoints_digest", "unmapped_other_code_digest")
             )
             if v2_mismatch:
                 binding_ok = False
@@ -1619,6 +1611,17 @@ def compute_dashboard_model(
             and not sync_degraded
             and valid_attestation is not None
             and valid_attestation.get("all_passed") is True
+            and valid_attestation.get("external_mcp_401_ok") is True
+            and valid_attestation.get("external_oauth_discovery_ok") is True
+            and {
+                "unauthorized_project_isolation",
+                "private_exclude_isolation",
+                "revocation_and_denied_threads",
+            }.issubset(set(valid_attestation.get("negative_checks_passed") or ()))
+            and not any(
+                st in {"unavailable", "timed_out"}
+                for st in (valid_attestation.get("source_sample_states") or {}).values()
+            )
             and not canary_failed
         )
 
@@ -1930,10 +1933,73 @@ def compute_dashboard_model(
                     "expected_item_scope_digest": live_security_fp,
                 }, sec_dom_key))
 
-        # 4. Emit at most ONE consolidated release_canary target for consumer Tier 1/2 (or surface failed canary)
+        # 4. Emit at most ONE consolidated release_canary target for consumer Tier 1/2 (or surface failed canary).
+        # R2-P1-1: Compute host-level cumulative upgrade tier from the last independently accepted baseline even
+        # when 0 enabled cells went stale (e.g. export-only Tier 2 change on a 14-tool host, or unmapped
+        # cloudflare.py / plist change), preserving the outstanding canary obligation until independent discharge!
+        host_cumulative_tier: str | None = None
+        host_cumulative_domains: set[str] = set()
+        if (
+            host_role == "consumer"
+            and binding_ok
+            and live_rt_fp is not None
+            and not canary_passed
+            and not canary_failed
+        ):
+            inherited_recs: list[dict[str, Any]] = []
+            for pid_cells in matrix_out.values():
+                for cell_ev in pid_cells.values():
+                    if cell_ev["status"] in {"passed_real", "passed_controlled", "verified_no_sample", "consumer_verified"}:
+                        lev = cell_ev.get("latest_evidence")
+                        if lev and lev.get("verified_runtime_fingerprint") != live_rt_fp:
+                            inherited_recs.append(lev)
+            for cid, cap_ev in caps_out.items():
+                if cid != "agent_history" and cap_ev.get("enabled"):
+                    if cap_ev["acceptance_status"] in {"passed_real", "passed_controlled", "verified_no_sample", "consumer_verified"}:
+                        lev = cap_ev.get("latest_evidence")
+                        if lev and lev.get("verified_runtime_fingerprint") != live_rt_fp:
+                            inherited_recs.append(lev)
+            for sec_ev in sec_out:
+                if sec_ev["status"] in {"passed_real", "passed_controlled", "verified_no_sample", "consumer_verified"}:
+                    lev = sec_ev.get("latest_evidence")
+                    if lev and lev.get("verified_runtime_fingerprint") != live_rt_fp:
+                        inherited_recs.append(lev)
+
+            for rec in inherited_recs:
+                b_fp = rec.get("verified_runtime_fingerprint")
+                rec_key = _record_sort_key(rec)
+                for c_rec in discharged_canaries:
+                    if c_rec.get("verified_runtime_fingerprint") == live_rt_fp:
+                        continue
+                    if _record_sort_key(c_rec) > rec_key:
+                        b_fp = c_rec.get("verified_runtime_fingerprint")
+                prev_entry = match_release_by_fingerprint(releases_doc, b_fp)
+                if prev_entry is not None:
+                    cls = classify_upgrade_tier(prev_entry, rt)
+                    t_cur = cls["tier"]
+                    host_cumulative_domains.update(cls.get("changed_domains") or ())
+                else:
+                    t_cur = "tier2_major"
+                host_cumulative_tier = t_cur if host_cumulative_tier is None else max_upgrade_tier(host_cumulative_tier, t_cur)
+
+            if valid_attestation is not None and valid_attestation.get("upgrade_tier") in {"tier1_core", "tier2_major"}:
+                att_tier = valid_attestation["upgrade_tier"]
+                host_cumulative_tier = att_tier if host_cumulative_tier is None else max_upgrade_tier(host_cumulative_tier, att_tier)
+
+        effective_pending_tier: str | None = None
+        if canary_covered_count > 0 and canary_required_tier is not None:
+            effective_pending_tier = canary_required_tier
+        if host_cumulative_tier in {"tier1_core", "tier2_major"}:
+            effective_pending_tier = (
+                host_cumulative_tier
+                if effective_pending_tier is None
+                else max_upgrade_tier(effective_pending_tier, host_cumulative_tier)
+            )
+            canary_affected_domains |= host_cumulative_domains
+
         release_canary_summary: dict[str, Any] = {
             "required": False,
-            "tier": valid_attestation["upgrade_tier"] if valid_attestation else None,
+            "tier": valid_attestation["upgrade_tier"] if valid_attestation else host_cumulative_tier,
             "status": "not_required",
             "covered_target_count": canary_covered_count,
             "canary_domains": sorted(canary_affected_domains),
@@ -1960,20 +2026,20 @@ def compute_dashboard_model(
                 "expected_policy_digest": live_security_fp,
                 "expected_item_scope_digest": live_security_fp,
             }, None))
-        elif canary_covered_count > 0 and canary_required_tier is not None:
+        elif effective_pending_tier in {"tier1_core", "tier2_major"} and not canary_passed:
             release_canary_summary["required"] = True
-            release_canary_summary["tier"] = canary_required_tier
+            release_canary_summary["tier"] = effective_pending_tier
             release_canary_summary["status"] = "pending"
             targets_out.append(_attach_v2_target_expectations({
                 "host_id": hid,
                 "display_name": snap.get("display_name") or hid,
                 "chatgpt_plugin_name": snap.get("chatgpt_plugin_name") or "",
                 "target_type": "release_canary",
-                "canary_tier": canary_required_tier,
+                "canary_tier": effective_pending_tier,
                 "canary_domains": sorted(canary_affected_domains),
                 "covered_target_count": canary_covered_count,
                 "current_status": "stale",
-                "stale_reasons": [f"awaiting_release_canary:{canary_required_tier}"],
+                "stale_reasons": [f"awaiting_release_canary:{effective_pending_tier}"],
                 "snapshot_seq": snap_seq,
                 "snapshot_self_sha256": snap_sha,
                 "snapshot_captured_at_utc": snap["captured_at_utc"],

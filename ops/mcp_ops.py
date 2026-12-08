@@ -58,6 +58,7 @@ from ops.common import (
     with_self_sha256,
 )
 from ops.inspect_host import (
+    compute_live_policy_inputs_sha256,
     inspect_host,
     is_local_output_verified_for_degraded_redraw,
     load_host_profile,
@@ -307,6 +308,8 @@ def render_host_ops(
     allow_unverified_offline_bootstrap: bool = False,
     verified_snapshot: dict[str, Any] | None = None,
     verified_worktree_scopes: list[dict[str, Any]] | None = None,
+    direct_argv: list[str] | None = None,
+    skip_live_service_checks: bool = False,
 ) -> dict[str, Any]:
     """Read-only render helper supporting zero-redundancy in-process reuse of verified host scopes."""
     raw_state = state_dir if state_dir is not None else (profile["state_dir"] if profile else None)
@@ -326,7 +329,8 @@ def render_host_ops(
             output_dir_override=resolved_out,
             check_state_dir=False,
             check_output_dir=True,
-            skip_live_service_checks=False,
+            direct_argv=direct_argv,
+            skip_live_service_checks=skip_live_service_checks,
             allow_unverified_bootstrap=allow_unverified_offline_bootstrap,
             verified_snapshot=verified_snapshot,
             verified_worktree_scopes=verified_worktree_scopes,
@@ -449,10 +453,11 @@ def refresh_host_ops(
         if paths_overlap(state_dir, runtime_dir) or paths_overlap(output_dir, runtime_dir):
             raise RuntimeError("Refusing refresh_host_ops: state_dir/output_dir overlaps runtime_dir")
 
-        # P1-08: Always verify the ACTUAL write destinations before any write!
-        # Only reuse cached boundary_check without re-verifying when worktree_scopes are supplied
-        # OR when snapshot.boundary_check cryptographically binds the EXACT resolved (state_dir, output_dir, runtime_dir).
+        # P1-08 & R2-P1-3: Always verify BOTH the ACTUAL write destinations AND live on-disk policy freshness
+        # before any write! Cached boundary_check is reused ONLY when live on-disk policy files & project/worktree
+        # identities match `policy_inputs_sha256` AND exact `(state_dir, output_dir, runtime_dir)` digests match.
         bchk_supplied = snapshot.get("boundary_check") or {}
+        live_policy_inputs_sha256 = compute_live_policy_inputs_sha256(profile, direct_argv=direct_argv)
         destinations_cryptographically_bound = bool(
             (snapshot.get("runtime") or {}).get("runtime_binding_verified") is True
             and bchk_supplied.get("scope_verified") is True
@@ -461,6 +466,8 @@ def refresh_host_ops(
             and bchk_supplied.get("verified_state_dir_sha256") == sha256_canonical(str(state_dir))
             and bchk_supplied.get("verified_output_dir_sha256") == sha256_canonical(str(output_dir))
             and bchk_supplied.get("verified_runtime_dir_sha256") == sha256_canonical(str(runtime_dir))
+            and bchk_supplied.get("policy_inputs_sha256") is not None
+            and live_policy_inputs_sha256 == bchk_supplied.get("policy_inputs_sha256")
         )
         if worktree_scopes is not None:
             verify_profile_write_boundaries(
@@ -469,6 +476,8 @@ def refresh_host_ops(
                 output_dir_override=output_dir,
                 check_state_dir=True,
                 check_output_dir=True,
+                direct_argv=direct_argv,
+                skip_live_service_checks=skip_live_service_checks,
                 verified_snapshot=snapshot,
                 verified_worktree_scopes=worktree_scopes,
             )

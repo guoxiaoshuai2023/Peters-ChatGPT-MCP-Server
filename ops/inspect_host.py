@@ -21,6 +21,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timezone
 import http.client
 import json
@@ -47,6 +48,7 @@ from .common import (
     parse_utc,
     paths_overlap,
     read_json_strict,
+    sha256_bytes,
     sha256_canonical,
     utc_iso,
     validate_host_id,
@@ -54,6 +56,7 @@ from .common import (
     verify_self_sha256,
     with_self_sha256,
 )
+from .releases import compute_unmapped_code_digests
 
 CANONICAL_SOURCES = ("codex", "antigravity", "codeg", "deepseek")
 
@@ -1336,12 +1339,20 @@ def validate_host_probe_attestation(
         and att["probe_b1_ok"] is True
         and att["probe_b2_ok"] is True
         and att["external_https_401_ok"] is True
-        and ext_mcp_401_ok is not False
-        and ext_oauth_ok is not False
+        and ext_mcp_401_ok is True
+        and ext_oauth_ok is True
         and att["tunnel_pid_preserved"] is True
         and att["policy_preserved_untouched"] is True
         and leaks == 0
-        and {"unauthorized_project_isolation", "private_exclude_isolation"}.issubset(neg_set)
+        and {
+            "unauthorized_project_isolation",
+            "private_exclude_isolation",
+            "revocation_and_denied_threads",
+        }.issubset(neg_set)
+        and not any(
+            st in {"unavailable", "timed_out"}
+            for st in (source_sample_states or {}).values()
+        )
     )
 
     out: dict[str, Any] = {
@@ -1603,6 +1614,140 @@ def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> 
         "local_status_corrupt": local_status_corrupt,
         "watermark_local_host_id": watermark_local_host_id,
     }
+
+
+def compute_live_policy_inputs_sha256(
+    profile: dict[str, Any],
+    *,
+    direct_argv: list[str] | None = None,
+) -> str | None:
+    """Fast (~1ms), privacy-safe SHA-256 of live on-disk policy files and project/worktree identities (R2-P1-3).
+
+    Returns None (fail-closed) whenever live argv/plist or policy files cannot be read cleanly, ensuring
+    stale cached boundary decisions can NEVER outlive an exclusion removal, generation swap, or root change.
+    """
+    try:
+        if direct_argv is not None:
+            argv = list(direct_argv)
+        elif profile.get("origin_plist"):
+            plist_path = Path(profile["origin_plist"]).expanduser().resolve()
+            if not plist_path.is_file() or plist_path.is_symlink():
+                return None
+            plist_doc = plistlib.loads(plist_path.read_bytes())
+            argv = list(plist_doc.get("ProgramArguments") or [])
+        else:
+            return None
+        if not argv:
+            return None
+
+        idx = 0
+        for i, tok in enumerate(argv):
+            if os.path.basename(str(tok)) == "run_release.py":
+                idx = i + 1
+                break
+            if str(tok) == "peters_mcp.cloudflare":
+                idx = i + 1
+                break
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--config")
+        parser.add_argument("--agent-history-config")
+        parser.add_argument("--history-policy-mode", choices=("v1", "v2"), default="v1")
+        ns, _ = parser.parse_known_args([str(x) for x in argv[idx:]])
+        mode = ns.history_policy_mode
+
+        project_entries: list[dict[str, Any]] = []
+        if mode == "v2":
+            if not ns.agent_history_config:
+                return None
+            desc_path = Path(ns.agent_history_config).expanduser().resolve()
+            if desc_path.is_symlink() or not desc_path.is_file():
+                return None
+            desc_raw = desc_path.read_bytes()
+            desc_doc = json.loads(desc_raw.decode("utf-8"))
+            gen_dir_raw = desc_doc.get("generation_directory")
+            if not isinstance(gen_dir_raw, str) or not gen_dir_raw:
+                return None
+            gen_dir = Path(gen_dir_raw).expanduser().resolve()
+            active_path = gen_dir / "active.json"
+            if active_path.is_symlink() or not active_path.is_file():
+                return None
+            active_raw = active_path.read_bytes()
+            active_doc = json.loads(active_raw.decode("utf-8"))
+            gen_digest = active_doc.get("sha256")
+            if not isinstance(gen_digest, str) or not SHA256_RE.fullmatch(gen_digest):
+                return None
+            anchor_path = gen_dir.parent / f".{gen_dir.name}.active.json"
+            anchor_sha = None
+            if os.path.lexists(anchor_path):
+                if anchor_path.is_symlink() or not anchor_path.is_file():
+                    return None
+                anchor_sha = sha256_bytes(anchor_path.read_bytes())
+            gen_file = gen_dir / "generations" / f"{gen_digest}.json"
+            if gen_file.is_symlink() or not gen_file.is_file():
+                return None
+            gen_raw = gen_file.read_bytes()
+            gen_doc = json.loads(gen_raw.decode("utf-8"))
+            project_entries = list(gen_doc.get("projects") or [])
+            policy_payload: dict[str, Any] = {
+                "mode": "v2",
+                "desc_path_sha256": sha256_canonical(str(desc_path)),
+                "desc_sha256": sha256_bytes(desc_raw),
+                "active_sha256": sha256_bytes(active_raw),
+                "anchor_sha256": anchor_sha,
+                "gen_sha256": sha256_bytes(gen_raw),
+            }
+        else:
+            if not ns.config:
+                return None
+            cfg_path = Path(ns.config).expanduser().resolve()
+            if cfg_path.is_symlink() or not cfg_path.is_file():
+                return None
+            cfg_raw = cfg_path.read_bytes()
+            cfg_doc = json.loads(cfg_raw.decode("utf-8"))
+            project_entries = list(cfg_doc.get("projects") or [])
+            policy_payload = {
+                "mode": "v1",
+                "config_path_sha256": sha256_canonical(str(cfg_path)),
+                "config_sha256": sha256_bytes(cfg_raw),
+            }
+
+        roots_meta: list[dict[str, Any]] = []
+        for proj in sorted(
+            (p for p in project_entries if isinstance(p, dict) and isinstance(p.get("root"), str)),
+            key=lambda p: (str(p.get("id") or ""), str(p.get("root") or "")),
+        ):
+            proot = Path(proj["root"]).expanduser().resolve()
+            st = proot.stat()
+            git_meta: Any = None
+            git_entry = proot / ".git"
+            if os.path.lexists(git_entry):
+                gst = git_entry.lstat()
+                wt_entries: list[list[Any]] = []
+                wt_dir = git_entry / "worktrees"
+                if git_entry.is_dir() and not git_entry.is_symlink() and wt_dir.is_dir() and not wt_dir.is_symlink():
+                    wst = wt_dir.stat()
+                    wt_entries.append(["__dir__", wst.st_dev, wst.st_ino, wst.st_mtime_ns])
+                    for child in sorted(wt_dir.iterdir(), key=lambda c: c.name):
+                        cst = child.lstat()
+                        wt_entries.append([child.name, cst.st_dev, cst.st_ino, cst.st_mtime_ns])
+                git_meta = {
+                    "stat": [gst.st_dev, gst.st_ino, gst.st_mtime_ns],
+                    "worktrees": wt_entries,
+                }
+            roots_meta.append({
+                "id": str(proj.get("id") or ""),
+                "root_sha256": sha256_canonical(str(proot)),
+                "stat": [st.st_dev, st.st_ino],
+                "exclude": list(proj.get("exclude") or []),
+                "git": git_meta,
+            })
+
+        return sha256_canonical({
+            "policy": policy_payload,
+            "roots_meta": roots_meta,
+        })
+    except Exception:
+        return None
 
 
 def verify_offline_write_boundaries(
@@ -2446,11 +2591,26 @@ def inspect_host(
         runtime_section["history_core_digest"] = runtime_manifest.get("history_core_digest")
     if verified_clean and runtime_manifest.get("export_protocol_digest") is not None:
         runtime_section["export_protocol_digest"] = runtime_manifest.get("export_protocol_digest")
+    if (
+        verified_clean
+        and isinstance(runtime_manifest.get("manifest_schema_version"), int)
+        and runtime_manifest["manifest_schema_version"] >= 2
+    ):
+        unmapped_ep_sha, unmapped_other_sha = compute_unmapped_code_digests(runtime_manifest)
+        if unmapped_ep_sha is not None and unmapped_other_sha is not None:
+            runtime_section["unmapped_entrypoints_digest"] = unmapped_ep_sha
+            runtime_section["unmapped_other_code_digest"] = unmapped_other_sha
     if tool_schema_digests is not None:
         runtime_section["tool_schema_digests"] = tool_schema_digests
         runtime_section["active_tool_schema_digest"] = active_tool_schema_digest
     if domain_code_digests is not None:
         runtime_section["domain_code_digests"] = domain_code_digests
+
+    live_policy_inputs_sha256 = (
+        compute_live_policy_inputs_sha256(profile, direct_argv=direct_argv)
+        if scope_verified
+        else None
+    )
 
     # Keep shared snapshot strictly minimal: opaque error codes only (zero raw stderr text!)
     snapshot_body: dict[str, Any] = {
@@ -2485,6 +2645,7 @@ def inspect_host(
             "verified_output_dir_sha256": sha256_canonical(str(output_dir)) if output_dir is not None else None,
             "verified_runtime_dir_sha256": sha256_canonical(str(runtime_dir)),
             "worktree_scopes_sha256": sha256_canonical(worktree_scopes) if scope_verified else None,
+            "policy_inputs_sha256": live_policy_inputs_sha256,
         },
         "projects": projects,
         "sources": probe_result.get("sources") or {},
@@ -2628,27 +2789,33 @@ def verify_profile_write_boundaries(
         }
         if not snap_pids.issubset(scope_pids):
             raise RuntimeError("Refusing cached boundary reuse: verified_worktree_scopes missing snapshot projects")
-        if check_state_dir:
-            ok_s, iss_s = check_target_boundary(
-                state_dir,
-                verified_worktree_scopes,
-                allow_excluded_subdir=False,
-                forbid_overlap_with=runtime_dir,
-                probe_filenames=DEFAULT_OUTPUT_FILENAMES,
-            )
-            if not ok_s:
-                raise RuntimeError(f"Refusing write to state_dir: {', '.join(iss_s)}")
-        if check_output_dir and output_dir is not None:
-            ok_o, iss_o = check_target_boundary(
-                output_dir,
-                verified_worktree_scopes,
-                allow_excluded_subdir=True,
-                forbid_overlap_with=state_dir,
-                probe_filenames=DEFAULT_OUTPUT_FILENAMES,
-            )
-            if not ok_o:
-                raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
-        return {"snapshot": verified_snapshot, "worktree_scopes": list(verified_worktree_scopes)}
+        # R2-P1-3: Confirm live on-disk policy files & project/worktree identities still match the cached snapshot!
+        # If an exclusion was removed, a new generation activated, or live policy cannot be verified, fall through
+        # to full live inspection below so stale cached boundaries can NEVER outlive an exclusion removal.
+        expected_pol_inputs = bchk.get("policy_inputs_sha256")
+        current_pol_inputs = compute_live_policy_inputs_sha256(profile, direct_argv=direct_argv)
+        if expected_pol_inputs is not None and current_pol_inputs == expected_pol_inputs:
+            if check_state_dir:
+                ok_s, iss_s = check_target_boundary(
+                    state_dir,
+                    verified_worktree_scopes,
+                    allow_excluded_subdir=False,
+                    forbid_overlap_with=runtime_dir,
+                    probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+                )
+                if not ok_s:
+                    raise RuntimeError(f"Refusing write to state_dir: {', '.join(iss_s)}")
+            if check_output_dir and output_dir is not None:
+                ok_o, iss_o = check_target_boundary(
+                    output_dir,
+                    verified_worktree_scopes,
+                    allow_excluded_subdir=True,
+                    forbid_overlap_with=state_dir,
+                    probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+                )
+                if not ok_o:
+                    raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
+            return {"snapshot": verified_snapshot, "worktree_scopes": list(verified_worktree_scopes)}
 
     # On any real host with origin_plist (or direct_argv), live runtime & process binding verification is mandatory!
     if direct_argv is None and not profile.get("origin_plist"):

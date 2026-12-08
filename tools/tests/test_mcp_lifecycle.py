@@ -459,7 +459,13 @@ class McpLifecycleTests(unittest.TestCase):
                 if calls["n"] == 1:
                     raise urllib.error.URLError("transient proxy blip")
                 raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
-            return _FakeResp(200, json.dumps({"authorization_servers": ["https://team.cloudflareaccess.com"]}).encode())
+            return _FakeResp(
+                200,
+                json.dumps({
+                    "resource": "https://mcp-demo.example.com/mcp",
+                    "authorization_servers": ["https://team.cloudflareaccess.com"],
+                }).encode(),
+            )
 
         timing = lc.TimingTracker("upgrade", "routine_tier0")
         res = lc.probe_external_https("mcp-demo.example.com", timing=timing, attempts=3, opener=fake_opener)
@@ -651,7 +657,13 @@ class McpLifecycleTests(unittest.TestCase):
             url = req.full_url
             if url.endswith("/mcp"):
                 raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
-            return _FakeHttpsResp(200, json.dumps({"authorization_servers": ["https://demo-team.cloudflareaccess.com"]}).encode())
+            return _FakeHttpsResp(
+                200,
+                json.dumps({
+                    "resource": "https://mcp-legacy.example.com/mcp",
+                    "authorization_servers": ["https://demo-team.cloudflareaccess.com"],
+                }).encode(),
+            )
 
         up1_args = lc.build_parser().parse_args([
             "upgrade",
@@ -1404,6 +1416,7 @@ class McpLifecycleTests(unittest.TestCase):
                     python_bin=Path(sys.executable),
                     reference_dir=self.root,
                     env_overrides={"PETERS_MCP_SERVER_NAME": "Expected Host Name"},
+                    extra_forbidden_roots=[],
                 )
         self.assertIn("serverInfo.name mismatch", str(caught_sn.exception))
 
@@ -1566,6 +1579,23 @@ class McpLifecycleTests(unittest.TestCase):
             cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
         )
 
+        # First: missing state_5.sqlite -> metadata_unavailable -> MUST be "unavailable" (ok=False, NOT "absent"!)
+        with self.assertRaises(lc.ProbeB1Error) as c_missing_db:
+            lc.run_probe_b1(
+                runtime_dir=runtime_dir,
+                server_argv=plist_doc["ProgramArguments"],
+                python_bin=Path(profile["python_bin"]),
+                env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+            )
+        self.assertFalse(c_missing_db.exception.result["ok"])
+        self.assertEqual(c_missing_db.exception.result["source_sample_states"]["codex"], "unavailable")
+        self.assertEqual(c_missing_db.exception.result["scanned_message_bodies"], 0)
+
+        # Create a valid EMPTY state_5.sqlite (complete, error-free empty coverage) -> state MUST be "absent"!
+        with sqlite3.connect(codex_dir / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.commit()
+
         b1_empty = lc.run_probe_b1(
             runtime_dir=runtime_dir,
             server_argv=plist_doc["ProgramArguments"],
@@ -1589,7 +1619,6 @@ class McpLifecycleTests(unittest.TestCase):
             json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": f"Clean final response for {synth_tid}."}]}}),
         ]) + "\n", encoding="utf-8")
         with sqlite3.connect(codex_dir / "state_5.sqlite") as db:
-            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
             db.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", (synth_tid, str(rollout), str(proj_dir.resolve()), "Clean Title", 200, 0))
             db.commit()
 
@@ -2317,6 +2346,524 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("tool_schema_digests", str(c_inst_forged.exception))
         self.assertFalse(clean_base.exists())
         self.assertFalse(clean_launch.exists())
+
+    # ------------------------------------------------------------------
+    # 10. Mini Codex R2 -> R3 Comprehensive Regression Suite (All 8 Items)
+    # ------------------------------------------------------------------
+
+    def test_r3_p1_02_unavailable_history_not_absent_moved_sqlite_and_moved_rollout(self) -> None:
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        codex_dir = base_dir / "private" / "history-sources" / "codex"
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+
+        # Enable codex in v2 policy and populate valid sqlite + rollout
+        env = lc._py_env({"PYTHONPATH": str(runtime_dir)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))["document"]
+        show_doc["sources"]["codex"]["enabled"] = True
+        mod_doc = self.root / "enable-codex-r3.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))
+        prev_file = self.root / "enable-codex-r3-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
+        )
+
+        synth_tid = "-".join(("33445566", "7788", "4999", "aaaa", "bbccddeeff00"))
+        (codex_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        rollout = codex_dir / "sessions" / f"rollout-r3-{synth_tid}.jsonl"
+        ts = "2026-12-08T12:00:00+00:00"
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "R3 user message"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "R3 assistant reply"}]}}),
+        ]) + "\n", encoding="utf-8")
+        db_path = codex_dir / "state_5.sqlite"
+        with sqlite3.connect(db_path) as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", (synth_tid, str(rollout), str(proj_dir.resolve()), "R3 Codex Thread", 300, 0))
+            db.commit()
+
+        # Baseline: healthy populated store -> inspected
+        b1_ok = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_ok["ok"])
+        self.assertEqual(b1_ok["source_sample_states"]["codex"], "inspected")
+        self.assertGreaterEqual(b1_ok["scanned_message_bodies"], 2)
+
+        # Case 1: Move ONLY SQLite index aside -> metadata_unavailable -> MUST be unavailable (ok=False, NOT absent!)
+        moved_db = self.root / "moved-state_5.sqlite"
+        shutil.move(str(db_path), str(moved_db))
+        try:
+            with self.assertRaises(lc.ProbeB1Error) as c_db:
+                lc.run_probe_b1(
+                    runtime_dir=runtime_dir,
+                    server_argv=plist_doc["ProgramArguments"],
+                    python_bin=Path(profile["python_bin"]),
+                    env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+                )
+            res_db = c_db.exception.result
+            self.assertFalse(res_db["ok"])
+            self.assertEqual(res_db["source_sample_states"]["codex"], "unavailable")
+            self.assertEqual(res_db["scanned_message_bodies"], 0)
+            self.assertFalse(res_db["history_notes"]["codex"]["coverage_complete"])
+        finally:
+            shutil.move(str(moved_db), str(db_path))
+
+        # Case 2: Move ONLY rollout file aside -> source_unavailable + unverified candidate -> MUST be unavailable (ok=False)!
+        moved_roll = self.root / "moved-rollout.jsonl"
+        shutil.move(str(rollout), str(moved_roll))
+        try:
+            with self.assertRaises(lc.ProbeB1Error) as c_roll:
+                lc.run_probe_b1(
+                    runtime_dir=runtime_dir,
+                    server_argv=plist_doc["ProgramArguments"],
+                    python_bin=Path(profile["python_bin"]),
+                    env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+                )
+            res_roll = c_roll.exception.result
+            self.assertFalse(res_roll["ok"])
+            self.assertEqual(res_roll["source_sample_states"]["codex"], "unavailable")
+            self.assertEqual(res_roll["scanned_message_bodies"], 0)
+            self.assertFalse(res_roll["history_notes"]["codex"]["coverage_complete"])
+
+            # Verify unavailable state propagates through write_host_probe_attestation with all_passed=False
+            att_p = lc.write_host_probe_attestation(
+                self.root,
+                host_id="r3-host",
+                pid=1111,
+                runtime_fingerprint="a" * 64,
+                host_security_boundary_digest="b" * 64,
+                upgrade_tier="tier0_patch",
+                probe_b1=res_roll,
+                probe_b2={"ok": True, "tier": "14", "tool_count": 14, "observed_tool_schema_digest": "c" * 64},
+                external_https_ok=True,
+                tunnel_pid_preserved=True,
+                policy_preserved_untouched=True,
+                external_mcp_401_ok=True,
+                external_oauth_discovery_ok=True,
+            )
+            att = json.loads(att_p.read_text(encoding="utf-8"))
+            self.assertEqual(att["source_sample_states"]["codex"], "unavailable")
+            self.assertFalse(att["all_passed"])
+
+            # Also verify v1 mode moving ONLY rollout file -> coverage_unverified -> unavailable (ok=False)!
+            v1_dir = self.root / "v1-unavail"
+            v1_dir.mkdir(mode=0o700)
+            v1_proj = v1_dir / "projects.json"
+            v1_hist = v1_dir / "history.json"
+            lc.atomic_write_json(v1_proj, {"projects": [{"id": "alpha", "name": "Alpha", "root": str(proj_dir.resolve()), "exclude": ["private"]}]}, mode=0o600)
+            lc.atomic_write_json(v1_hist, {
+                "version": 2,
+                "codex_home": str(codex_dir.resolve()),
+                "state_db": "state_5.sqlite",
+                "inherit_projects": True,
+                "threads": [],
+                "denied_threads": [],
+            }, mode=0o600)
+            v1_argv = [
+                profile["python_bin"], "-B", str(runtime_dir / "run_release.py"),
+                "--access-config", str(base_dir / "private" / "access.local.json"),
+                "--config", str(v1_proj),
+                "--history-config", str(v1_hist),
+                "--history-policy-mode", "v1",
+                "--file-config", str(base_dir / "private" / "original-files.local.json"),
+                "--file-inspection-only",
+            ]
+            with self.assertRaises(lc.ProbeB1Error) as c_v1_roll:
+                lc.run_probe_b1(
+                    runtime_dir=runtime_dir,
+                    server_argv=v1_argv,
+                    python_bin=Path(profile["python_bin"]),
+                    env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+                )
+            self.assertFalse(c_v1_roll.exception.result["ok"])
+            self.assertEqual(c_v1_roll.exception.result["source_sample_states"]["codex"], "unavailable")
+        finally:
+            shutil.move(str(moved_roll), str(rollout))
+
+    def test_r3_p1_04_oauth_issuer_resource_binding_and_affirmative_attestation(self) -> None:
+        class _Resp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self, size: int = -1) -> bytes:
+                return self._body if size < 0 else self._body[:size]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _make_opener(meta_doc: dict):
+            def _open(req, timeout=8.0):
+                if req.full_url.endswith("/mcp"):
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+                return _Resp(200, json.dumps(meta_doc).encode("utf-8"))
+            return _open
+
+        timing = lc.TimingTracker("verify", "noop")
+        # 1) Empty-host issuer ("https://") MUST be rejected!
+        with self.assertRaises(lc.ExternalHttpsProbeError) as c_empty_host:
+            lc.probe_external_https(
+                "mcp-r3.example.com",
+                timing=timing,
+                attempts=1,
+                opener=_make_opener({"resource": "https://mcp-r3.example.com/mcp", "authorization_servers": ["https://"]}),
+            )
+        self.assertTrue(c_empty_host.exception.mcp_401_ok)
+        self.assertFalse(c_empty_host.exception.oauth_discovery_ok)
+
+        # 2) Mismatched resource host MUST be rejected!
+        with self.assertRaises(lc.ExternalHttpsProbeError) as c_bad_res:
+            lc.probe_external_https(
+                "mcp-r3.example.com",
+                timing=timing,
+                attempts=1,
+                opener=_make_opener({"resource": "https://other-host.example.com/mcp", "authorization_servers": ["https://team.cloudflareaccess.com"]}),
+            )
+        self.assertFalse(c_bad_res.exception.oauth_discovery_ok)
+
+        # 3) Missing resource MUST be rejected!
+        with self.assertRaises(lc.ExternalHttpsProbeError):
+            lc.probe_external_https(
+                "mcp-r3.example.com",
+                timing=timing,
+                attempts=1,
+                opener=_make_opener({"authorization_servers": ["https://team.cloudflareaccess.com"]}),
+            )
+
+        # 4) Valid RFC 9728 issuer + resource binding MUST succeed!
+        ok_res = lc.probe_external_https(
+            "mcp-r3.example.com",
+            timing=timing,
+            attempts=1,
+            opener=_make_opener({"resource": "https://mcp-r3.example.com/mcp", "authorization_servers": ["https://team.cloudflareaccess.com"]}),
+        )
+        self.assertTrue(ok_res["ok"] and ok_res["mcp_401_ok"] and ok_res["oauth_discovery_ok"])
+
+        # 5) Attestation writer MUST require affirmative True for BOTH split HTTPS flags AND all 3 negative checks!
+        base_b1 = {
+            "ok": True,
+            "projects_checked": 1,
+            "sources_checked": ["codex"],
+            "source_sample_states": {"codex": "inspected"},
+            "scanned_message_bodies": 2,
+            "redaction_leaks_found": 0,
+            "negative_checks_passed": ["unauthorized_project_isolation", "private_exclude_isolation", "revocation_and_denied_threads"],
+        }
+        base_b2 = {"ok": True, "tier": "14", "tool_count": 14, "observed_tool_schema_digest": "c" * 64}
+        for label, mcp_flag, oauth_flag, negs, want in (
+            ("both_none", None, None, base_b1["negative_checks_passed"], False),
+            ("oauth_none", True, None, base_b1["negative_checks_passed"], False),
+            ("only_two_negs", True, True, ["unauthorized_project_isolation", "private_exclude_isolation"], False),
+            ("all_affirmative", True, True, base_b1["negative_checks_passed"], True),
+        ):
+            b1_case = {**base_b1, "negative_checks_passed": list(negs)}
+            p = lc.write_host_probe_attestation(
+                self.root,
+                host_id="r3-att",
+                pid=999,
+                runtime_fingerprint="a" * 64,
+                host_security_boundary_digest="b" * 64,
+                upgrade_tier="tier0_patch",
+                probe_b1=b1_case,
+                probe_b2=base_b2,
+                external_https_ok=True,
+                tunnel_pid_preserved=True,
+                policy_preserved_untouched=True,
+                external_mcp_401_ok=mcp_flag,
+                external_oauth_discovery_ok=oauth_flag,
+            )
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(doc["all_passed"], want, f"case={label}: {doc}")
+
+    def test_r3_p2_01_status_rejects_forged_18_tool_schema_and_fallback_classify_tier(self) -> None:
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        forged_rel_dir = self.root / "forged-18-runtime"
+        shutil.copytree(runtime_current.resolve(), forged_rel_dir)
+        for p in forged_rel_dir.rglob("*"):
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+        os.chmod(forged_rel_dir, 0o700)
+        m = json.loads((forged_rel_dir / "manifest.json").read_bytes())
+        m["tool_schema_digests"]["18"] = "0" * 64
+        (forged_rel_dir / "manifest.json").write_bytes(lc._manifest_json(m))
+        lc.atomic_swap_symlink(runtime_current, forged_rel_dir)
+
+        svc = _FakeServiceController(initial_runtime_dir=forged_rel_dir.resolve(), origin_port=8766)
+        svc.bind_runtime_link(runtime_current)
+        st = lc.cmd_status(
+            lc.build_parser().parse_args(["status", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=svc,
+        )
+        self.assertFalse(st["ok"], st)
+        self.assertFalse(st["up_to_date"], st)
+        self.assertFalse(st["integrity_ok"], st)
+        self.assertIn("tool_schema_digests", st.get("error", ""))
+
+        # Subprocess `status` MUST exit 1 on forged 18-tool schema digest
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(REPO_ROOT / "tools" / "mcp_lifecycle.py"),
+                "status", "--profile", str(profile_path), "--releases", str(releases_path), "--skip-launchd", "--json",
+            ],
+            capture_output=True, text=True, env=lc._py_env(), timeout=30,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["up_to_date"])
+
+        # Fallback classify_tier() (without ops.releases) MUST fail closed to tier2_major when summary omits files & unmapped digests
+        prev_sum = {k: v for k, v in self.v066_manifest.items() if k != "files"}
+        next_sum = {k: v for k, v in self.v067_tier0_manifest.items() if k != "files"}
+        with patch.dict(sys.modules, {"ops.releases": None}):
+            t_fb = lc.classify_tier(prev_sum, next_sum, plist_changed=False)
+        self.assertEqual(t_fb["tier"], "tier2_major", t_fb)
+        self.assertIn("unmapped_entrypoints_unverifiable_from_summary", t_fb["reasons"])
+
+    def test_r3_p2_02_b1_real_project_and_worktree_roots_and_b2_refusal(self) -> None:
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        proj_dir = (self.root / "chaos-workspaces" / "alpha").resolve()
+
+        # Add a real linked git worktree to verify B1 yields BOTH main repo AND linked worktree roots!
+        wt_dir = (self.root / "chaos-workspaces" / "alpha-wt").resolve()
+        _git(proj_dir, "worktree", "add", "-b", "wt-branch", str(wt_dir))
+        self.addCleanup(lambda: subprocess.run(["git", "-C", str(proj_dir), "worktree", "remove", "--force", str(wt_dir)], capture_output=True))
+
+        b1 = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1["ok"])
+        self.assertTrue(b1["project_roots_inventory_verified"])
+        self.assertIn(str(proj_dir), b1["project_roots"])
+        self.assertIn(str(wt_dir), b1["project_roots"])
+
+        # Direct real v2 descriptor test: _load_trusted_host_project_roots MUST read `generation_directory` + git worktrees!
+        loaded_roots = [str(p) for p in lc._load_trusted_host_project_roots(plist_doc["ProgramArguments"])]
+        self.assertIn(str(proj_dir), loaded_roots)
+        self.assertIn(str(wt_dir), loaded_roots)
+
+        # Selector MUST reject any temp parent inside either the project root OR its linked worktree!
+        forbidden_paths = [Path(p) for p in b1["project_roots"]]
+        with patch.object(lc.tempfile, "gettempdir", return_value=str(wt_dir / "nested-tmp")), patch.object(
+            lc, "paths_overlap", side_effect=lambda a, b: True if Path(a).resolve() == Path("/private/tmp").resolve() else lc.Path(a).resolve().is_relative_to(Path(b).resolve()) or Path(b).resolve().is_relative_to(Path(a).resolve())
+        ):
+            (wt_dir / "nested-tmp").mkdir(exist_ok=True)
+            with self.assertRaises(RuntimeError) as c_b2:
+                lc._select_same_volume_sandbox_parent(self.root, forbidden_paths)
+        self.assertIn("probe_b2_unavailable", str(c_b2.exception))
+
+        # run_probe_b2 with extra_forbidden_roots=None and unreadable policy argv MUST fail closed!
+        with self.assertRaises(RuntimeError) as c_inv:
+            lc.run_probe_b2(
+                runtime_dir=runtime_dir,
+                server_argv=[profile["python_bin"], "-B", "run_release.py", "--history-policy-mode", "v2", "--agent-history-config", str(self.root / "nonexistent-policy.json")],
+                python_bin=Path(profile["python_bin"]),
+                reference_dir=self.root,
+                extra_forbidden_roots=None,
+            )
+        self.assertIn("probe_b2_unavailable", str(c_inv.exception))
+
+    def test_r3_p2_03_pax_extended_header_and_gzip_bomb_rejected_pre_parser(self) -> None:
+        # 1) Synthetic gzipped PAX archive carrying PAX extended headers MUST be rejected pre-parser!
+        pax_tar = self.root / "pax-archive.tar.gz"
+        with tarfile.open(pax_tar, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+            info = tarfile.TarInfo(name="hello.txt")
+            info.size = 1
+            info.pax_headers = {"comment": "X" * 300}
+            tf.addfile(info, io.BytesIO(b"a"))
+        with self.assertRaises(RuntimeError) as c_pax:
+            lc.extract_release_tarball(pax_tar, self.root / "out-pax")
+        self.assertIn("PAX/extended tar header", str(c_pax.exception))
+
+        # 2) Compressed gzip bomb expanding past stream cap MUST be rejected while decompressing!
+        bomb_tar = self.root / "gzip-bomb.tar.gz"
+        with gzip.GzipFile(filename=str(bomb_tar), mode="wb", mtime=0) as gz:
+            gz.write(b"\x00" * (256 * 1024))
+        with patch.object(lc, "MAX_TARBALL_EXTRACT_BYTES", 1024), patch.object(lc, "MAX_TARBALL_MEMBERS", 2):
+            # Build a non-zero gzip bomb so it doesn't stop at two zero blocks!
+            bomb_nz = self.root / "gzip-bomb-nz.tar.gz"
+            with tarfile.open(bomb_nz, "w:gz", format=tarfile.GNU_FORMAT) as tf:
+                payload = b"Z" * (64 * 1024)
+                info = tarfile.TarInfo(name="huge.bin")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            with self.assertRaises(RuntimeError) as c_bomb:
+                lc.extract_release_tarball(bomb_nz, self.root / "out-bomb")
+            self.assertTrue(
+                "decompressed stream limit" in str(c_bomb.exception) or "extracted size limit" in str(c_bomb.exception),
+                str(c_bomb.exception),
+            )
+
+        # 3) Real build_file_release.py pack_tarball() deterministic archive MUST extract cleanly!
+        import importlib.util
+        bfr_spec = importlib.util.spec_from_file_location("bfr_r3", REPO_ROOT / "versions" / "0.6.6" / "tools" / "build_file_release.py")
+        bfr = importlib.util.module_from_spec(bfr_spec)
+        bfr_spec.loader.exec_module(bfr)
+        real_tar = self.root / "real-v066.tar.gz"
+        bfr.pack_tarball(self.v066_cand, real_tar)
+        extracted = lc.extract_release_tarball(real_tar, self.root / "out-real-v066")
+        self.assertEqual(lc.verify_payload(extracted)["content_fingerprint"], self.v066_manifest["content_fingerprint"])
+
+    def test_r3_p2_04_upgrade_dry_run_zero_persistent_writes_and_r2_note_degraded_noop(self) -> None:
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        releases_dir = base_dir / "releases"
+        private_dir = base_dir / "private"
+        prof = json.loads(profile_path.read_text(encoding="utf-8"))
+        snap_path = Path(prof["state_dir"]) / "hosts" / prof["host_id"] / "snapshot.json"
+        seq_before = json.loads(snap_path.read_text(encoding="utf-8"))["snapshot_seq"]
+        releases_before = sorted(p.name for p in releases_dir.iterdir())
+        private_before = sorted(p.name for p in private_dir.iterdir())
+
+        svc = _FakeServiceController(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        svc.bind_runtime_link(runtime_current)
+
+        # 1) Upgrade --dry-run to v0.6.7 MUST NOT write to persistent releases/, private/, or snapshot!
+        dry_up = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                "--skip-git-sync", "--dry-run", "--json",
+            ]),
+            service=svc,
+        )
+        self.assertTrue(dry_up["ok"] and dry_up["dry_run"])
+        self.assertEqual(sorted(p.name for p in releases_dir.iterdir()), releases_before)
+        self.assertEqual(sorted(p.name for p in private_dir.iterdir()), private_before)
+        self.assertEqual(json.loads(snap_path.read_text(encoding="utf-8"))["snapshot_seq"], seq_before)
+
+        # 2) No-op --dry-run on matching v0.6.6 MUST NOT increment snapshot_seq!
+        dry_noop = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                "--version", "0.6.6", "--skip-git-sync", "--dry-run", "--json",
+            ]),
+            service=svc,
+        )
+        self.assertTrue(dry_noop["ok"] and dry_noop["dry_run"] and dry_noop["idempotent_noop"])
+        self.assertEqual(json.loads(snap_path.read_text(encoding="utf-8"))["snapshot_seq"], seq_before)
+
+        # 3) R2-Note: Degraded no-op upgrade with top-level ops_res["health"] (matching real refresh_host_ops() shape!)
+        degraded_ops = {
+            "ok": False,
+            "snapshot_seq": seq_before + 1,
+            "health": {"ok": False, "issues": ["tunnel_service_down"]},
+        }
+        with patch.object(lc, "call_ops_refresh", return_value=degraded_ops):
+            noop_deg = lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                    "--version", "0.6.6", "--skip-git-sync", "--json",
+                ]),
+                service=svc,
+            )
+        self.assertFalse(noop_deg["ok"], noop_deg)
+        self.assertTrue(noop_deg["idempotent_noop"])
+        self.assertTrue(noop_deg["package_up_to_date"])
+        self.assertEqual(noop_deg["restarts_required"], 0)
+        self.assertFalse(noop_deg["health_ok"])
+        self.assertIn("tunnel_service_down", noop_deg["health_issues"])
+        self.assertNotIn("verified", noop_deg["next_step"].lower())
+
+    def test_r3_p2_05_double_failure_and_persistent_storage_fault_recovery_reporting(self) -> None:
+        # Case A: Persistent storage fault during auto-rollback leaves candidate on disk!
+        # Receipt MUST NOT claim previous fingerprint was restored; must preserve primary + recovery errors & actual observed fp!
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        svc = _FakeServiceController(
+            initial_runtime_dir=runtime_current.resolve(),
+            origin_port=8766,
+            crash_on_runtime_fingerprints={self.v067_tier0_manifest["content_fingerprint"]},
+        )
+        svc.bind_runtime_link(runtime_current)
+        orig_restart = svc.restart_origin_and_verify
+        svc.restart_origin_and_verify = lambda *a, **kw: orig_restart(*a, **{**kw, "timeout_s": 0.15})  # type: ignore[method-assign]
+
+        real_swap = lc.atomic_swap_symlink
+        swap_count = {"n": 0}
+
+        def fail_on_rollback_swap(link_path: Path, target_dir: Path) -> None:
+            swap_count["n"] += 1
+            # Swaps 1 & 2 are `previous` + `current` during cutover; swap 3 is rollback attempting to restore `current`
+            if swap_count["n"] >= 3:
+                raise OSError("persistent storage fault during rollback symlink restore")
+            return real_swap(link_path, target_dir)
+
+        with patch.object(lc, "atomic_swap_symlink", side_effect=fail_on_rollback_swap):
+            res = lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                    "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                    "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+                ]),
+                service=svc,
+            )
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["auto_rolled_back"])
+        self.assertTrue(res["primary_error"])
+        self.assertIn("persistent storage fault", res["recovery_error"])
+        self.assertEqual(len(res["errors"]), 2)
+        self.assertEqual(res["intended_target_fingerprint"], self.v066_manifest["content_fingerprint"])
+        self.assertEqual(res["observed_on_disk_fingerprint"], self.v067_tier0_manifest["content_fingerprint"])
+        self.assertFalse(res["on_disk_restored"])
+        self.assertFalse(res["serving_confirmed"])
+        receipt = json.loads(Path(res["rollback_receipt_path"]).read_text(encoding="utf-8"))
+        self.assertIsNone(receipt["restored_fingerprint"])
+        self.assertEqual(receipt["observed_on_disk_fingerprint"], self.v067_tier0_manifest["content_fingerprint"])
+        self.assertFalse(receipt["serving_confirmed"])
+
+        # Case B: Manual `rollback` double failure (both rollback restart AND recovery restart fail!)
+        # Restore current to v0.6.7 with previous=v0.6.6 cleanly, then fail ALL restarts during `cmd_rollback`!
+        svc2 = _FakeServiceController(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        svc2.bind_runtime_link(runtime_current)
+        call_n = {"n": 0}
+
+        def fail_both_restarts(*a, **kw):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                raise RuntimeError("primary rollback start failed")
+            raise RuntimeError("secondary recovery start also failed")
+
+        svc2.restart_origin_and_verify = fail_both_restarts  # type: ignore[method-assign]
+        with self.assertRaises(lc.RollbackRecoveryError) as c_dbl:
+            lc.cmd_rollback(
+                lc.build_parser().parse_args([
+                    "rollback", "--profile", str(profile_path), "--releases", str(releases_path), "--yes", "--json",
+                ]),
+                service=svc2,
+            )
+        err = c_dbl.exception
+        self.assertNotIn("reverted to prior state", str(err))
+        self.assertIn("primary rollback start failed", err.details["primary_error"])
+        self.assertIn("secondary recovery start also failed", err.details["recovery_error"])
+        self.assertEqual(len(err.details["errors"]), 2)
+        self.assertTrue(err.details["on_disk_restored"])
+        self.assertFalse(err.details["serving_confirmed"])
+        self.assertFalse(err.details["reverted_cleanly"])
 
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [

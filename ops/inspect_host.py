@@ -34,8 +34,10 @@ from typing import Any
 
 from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
 from .common import (
+    CANONICAL_MANIFEST_DOMAINS_SET,
     DEFAULT_OUTPUT_FILENAMES,
     HOST_ROLES,
+    REQUIRED_TOOL_SCHEMA_TIERS,
     SHA256_RE,
     atomic_write_bytes,
     atomic_write_json,
@@ -95,6 +97,7 @@ def main():
     runtime_dir = Path(sys.argv[1]).resolve()
     probe_coverage = sys.argv[2] == "1"
     server_argv = json.loads(sys.argv[3])
+    verify_tool_schemas = len(sys.argv) > 4 and sys.argv[4] == "1"
     sys.path.insert(0, str(runtime_dir))
 
     ns, unknown = extract_server_args(server_argv)
@@ -930,10 +933,99 @@ def main():
     else:
         active_tool_tier = None
 
+    computed_tool_schema_digests = None
+    tool_schema_probe_error = None
+    if verify_tool_schemas:
+        try:
+            import asyncio
+            import tempfile
+            from types import SimpleNamespace
+            from peters_mcp.agent_history_admin import activate_preview, preview_activation, write_descriptor
+            from peters_mcp.agent_history_generation import initialize_store
+            from peters_mcp.file_export_tools import PROTOCOL as EXPORT_PROTOCOL
+            from peters_mcp.fs_identity import persistent_identity
+            from peters_mcp.server import create_server
+
+            def _digest_tier(instructions, export_protocol_version, tools):
+                normalized = []
+                for tool in tools:
+                    row = tool.model_dump(by_alias=True, exclude_none=True)
+                    annotations = row.get("annotations")
+                    if hasattr(annotations, "model_dump"):
+                        annotations = annotations.model_dump(by_alias=True, exclude_none=True)
+                    normalized.append({
+                        "name": row.get("name"),
+                        "description": row.get("description"),
+                        "inputSchema": row.get("inputSchema"),
+                        "annotations": annotations,
+                    })
+                normalized.sort(key=lambda item: item["name"] or "")
+                payload = {
+                    "instructions": instructions,
+                    "export_protocol_version": export_protocol_version,
+                    "tools": normalized,
+                }
+                raw = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                return hashlib.sha256(raw).hexdigest()
+
+            with tempfile.TemporaryDirectory(prefix="peters-ops-schema-sandbox-") as stmp:
+                sroot = Path(stmp).resolve()
+                sproj = sroot / "project"
+                sproj.mkdir()
+                sctrl = sroot / "control"
+                sctrl.mkdir(mode=0o700)
+                sdoc = {
+                    "version": 2,
+                    "projects": [{
+                        "id": "synthetic",
+                        "name": "Synthetic",
+                        "root": str(sproj),
+                        "directory_identity": persistent_identity(sproj),
+                    }],
+                    "sources": {},
+                    "legacy_history": None,
+                }
+                sstore = initialize_store(sctrl / "generations")
+                spv, sdg = preview_activation(sdoc)
+                activate_preview(sstore, spv, sdg, initial=True)
+                sdesc = sctrl / "policy.json"
+                write_descriptor(sdesc, sstore)
+                spolicy = AgentPolicy(sdesc, mode="v2", read_only=True)
+                try:
+                    scatalog = Catalog.from_policy(spolicy)
+                    scatalog.set_agent_history_policy(spolicy)
+                    files_stub = SimpleNamespace(close=lambda: None, inspection_only=False)
+                    exports_stub = SimpleNamespace(
+                        protocol=None,
+                        close=lambda: {"state": "stopped"},
+                        start_lifespan=None,
+                        close_lifespan=None,
+                    )
+                    tiers = (
+                        ("14", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=True, exports=None), None),
+                        ("18", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=None), None),
+                        ("27", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+                    )
+                    out_schemas = {}
+                    for label, kwargs, proto in tiers:
+                        srv = create_server(scatalog, **kwargs)
+                        tools = asyncio.run(srv.list_tools())
+                        if str(len(tools)) != label:
+                            raise RuntimeError(f"tier_count_mismatch:{label}:{len(tools)}")
+                        out_schemas[label] = _digest_tier(srv.instructions, proto, tools)
+                    computed_tool_schema_digests = out_schemas
+                finally:
+                    spolicy.store.locations.close()
+        except Exception as exc:
+            tool_schema_probe_error = type(exc).__name__
+            computed_tool_schema_digests = None
+
     print(json.dumps({
         "ok": True,
         "port": ns.port,
         "active_tool_tier": active_tool_tier,
+        "computed_tool_schema_digests": computed_tool_schema_digests,
+        "tool_schema_probe_error": tool_schema_probe_error,
         "unrecognized_server_args_count": unrecognized_count,
         "startup_config_mtimes": startup_config_mtimes,
         "policy": {
@@ -1084,6 +1176,7 @@ def load_host_profile(path: Path) -> dict[str, Any]:
 
 _VALID_UPGRADE_TIERS = frozenset({"tier0_patch", "tier1_core", "tier2_major"})
 _VALID_TOOL_TIERS = frozenset({"14", "18", "27"})
+_VALID_SAMPLE_STATES = frozenset({"inspected", "absent", "unavailable", "timed_out"})
 _VALID_NEGATIVE_CHECK_IDS = frozenset({
     "unauthorized_project_isolation",
     "private_exclude_isolation",
@@ -1171,10 +1264,13 @@ def validate_host_probe_attestation(
         return None
 
     if isinstance(live_tool_schema_digests, dict) and live_tool_schema_digests:
+        # P1-01: Require exact {"14", "18", "27"} key set; never skip comparison on partial schema maps.
+        if set(live_tool_schema_digests.keys()) != REQUIRED_TOOL_SCHEMA_TIERS:
+            return None
         if live_active_tool_tier in _VALID_TOOL_TIERS and tool_tier != live_active_tool_tier:
             return None
         expected_schema = live_tool_schema_digests.get(tool_tier)
-        if expected_schema is not None and obs_schema != expected_schema:
+        if not isinstance(expected_schema, str) or not SHA256_RE.fullmatch(expected_schema) or obs_schema != expected_schema:
             return None
 
     proj_checked = att.get("projects_checked")
@@ -1191,19 +1287,64 @@ def validate_host_probe_attestation(
     if not isinstance(neg_passed, list) or any(c not in _VALID_NEGATIVE_CHECK_IDS for c in neg_passed):
         return None
 
+    # P1-04 + P2-04 optional attestation fields (preserved end-to-end; malformed values fail closed -> None).
+    has_sample_states = "source_sample_states" in att and att["source_sample_states"] is not None
+    source_sample_states: dict[str, str] | None = None
+    if has_sample_states:
+        raw_states = att["source_sample_states"]
+        if (
+            not isinstance(raw_states, dict)
+            or any(
+                not isinstance(k, str)
+                or k not in CANONICAL_SOURCES
+                or not isinstance(v, str)
+                or v not in _VALID_SAMPLE_STATES
+                for k, v in raw_states.items()
+            )
+        ):
+            return None
+        source_sample_states = {k: raw_states[k] for k in sorted(raw_states)}
+
+    has_scanned_bodies = "scanned_message_bodies" in att and att["scanned_message_bodies"] is not None
+    scanned_bodies: int | None = None
+    if has_scanned_bodies:
+        raw_bodies = att["scanned_message_bodies"]
+        if type(raw_bodies) is not int or raw_bodies < 0:
+            return None
+        scanned_bodies = raw_bodies
+
+    if (
+        source_sample_states is not None
+        and scanned_bodies == 0
+        and any(v == "inspected" for v in source_sample_states.values())
+    ):
+        return None
+
+    has_ext_mcp = "external_mcp_401_ok" in att
+    ext_mcp_401_ok = att.get("external_mcp_401_ok")
+    if ext_mcp_401_ok is not None and type(ext_mcp_401_ok) is not bool:
+        return None
+
+    has_ext_oauth = "external_oauth_discovery_ok" in att
+    ext_oauth_ok = att.get("external_oauth_discovery_ok")
+    if ext_oauth_ok is not None and type(ext_oauth_ok) is not bool:
+        return None
+
     neg_set = set(neg_passed)
     effective_all_passed = bool(
         att["all_passed"] is True
         and att["probe_b1_ok"] is True
         and att["probe_b2_ok"] is True
         and att["external_https_401_ok"] is True
+        and ext_mcp_401_ok is not False
+        and ext_oauth_ok is not False
         and att["tunnel_pid_preserved"] is True
         and att["policy_preserved_untouched"] is True
         and leaks == 0
         and {"unauthorized_project_isolation", "private_exclude_isolation"}.issubset(neg_set)
     )
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": 1,
         "host_id": host_id,
         "captured_at_utc": utc_iso(captured_dt, subsecond=True),
@@ -1225,6 +1366,15 @@ def validate_host_probe_attestation(
         "negative_checks_passed": sorted(neg_set),
         "all_passed": effective_all_passed,
     }
+    if source_sample_states is not None:
+        out["source_sample_states"] = source_sample_states
+    if scanned_bodies is not None:
+        out["scanned_message_bodies"] = scanned_bodies
+    if has_ext_mcp:
+        out["external_mcp_401_ok"] = ext_mcp_401_ok
+    if has_ext_oauth:
+        out["external_oauth_discovery_ok"] = ext_oauth_ok
+    return out
 
 
 def _load_validated_local_host_probe(
@@ -1683,6 +1833,100 @@ def _try_write_local_inspect_status(
         pass
 
 
+def _authenticate_manifest_v2_against_repo(
+    runtime_manifest: dict[str, Any],
+    repo_dir_raw: str | Path | None,
+) -> str | None:
+    """Cross-check manifest v2 metadata (especially tool_schema_digests) against authoritative repo specs/RELEASES.json.
+
+    Returns an opaque error code string if a matching candidate/rollback fingerprint carries
+    contradictory v2 metadata; returns None when consistent or when no matching repo spec exists.
+    """
+    if runtime_manifest.get("manifest_schema_version") is None:
+        return None
+    if int(runtime_manifest.get("manifest_schema_version") or 0) < 2:
+        return None
+    rt_fp = runtime_manifest.get("content_fingerprint")
+    bundle_mode = runtime_manifest.get("bundle_mode")
+    if not isinstance(rt_fp, str) or not SHA256_RE.fullmatch(rt_fp):
+        return "runtime_manifest_metadata_mismatch"
+
+    candidate_roots: list[Path] = []
+    if repo_dir_raw:
+        try:
+            candidate_roots.append(Path(repo_dir_raw).expanduser().resolve())
+        except OSError:
+            pass
+    default_root = Path(__file__).resolve().parent.parent
+    if default_root not in candidate_roots:
+        candidate_roots.append(default_root)
+
+    common_v2_fields = (
+        "requirements_sha256",
+        "server_wiring_digest",
+        "history_core_digest",
+        "export_protocol_digest",
+        "tool_schema_digests",
+    )
+    candidate_only_fields = (
+        "code_fingerprint",
+        "domain_code_digests",
+        "domain_code_modules",
+    )
+
+    def _compare_spec(spec_doc: dict[str, Any], *, is_candidate_match: bool) -> bool:
+        for key in common_v2_fields:
+            if key in spec_doc and runtime_manifest.get(key) != spec_doc[key]:
+                return False
+        if is_candidate_match:
+            for key in candidate_only_fields:
+                if key in spec_doc and runtime_manifest.get(key) != spec_doc[key]:
+                    return False
+        return True
+
+    rel_ver = runtime_manifest.get("release_version")
+    for repo_root in candidate_roots:
+        if not repo_root.is_dir():
+            continue
+        # 1. Check authoritative RELEASES.json when matching candidate_fingerprint or rollback_fingerprint
+        releases_path = repo_root / "RELEASES.json"
+        if releases_path.is_file() and not releases_path.is_symlink():
+            try:
+                rel_doc = read_json_strict(releases_path)
+                for entry in (rel_doc.get("releases") or {}).values():
+                    if not isinstance(entry, dict):
+                        continue
+                    if bundle_mode == "candidate" and entry.get("candidate_fingerprint") == rt_fp:
+                        if not _compare_spec(entry, is_candidate_match=True):
+                            return "runtime_manifest_metadata_mismatch"
+                    elif bundle_mode == "rollback" and entry.get("rollback_fingerprint") == rt_fp:
+                        if not _compare_spec(entry, is_candidate_match=False):
+                            return "runtime_manifest_metadata_mismatch"
+            except Exception:
+                pass
+        # 2. Scan ALL versions/*/BUILD_SPEC.json (never trust manifest release_version alone for lookup!)
+        versions_dir = repo_root / "versions"
+        if versions_dir.is_dir() and not versions_dir.is_symlink():
+            for spec_path in sorted(versions_dir.glob("*/BUILD_SPEC.json")):
+                if not spec_path.is_file() or spec_path.is_symlink():
+                    continue
+                try:
+                    spec_doc = read_json_strict(spec_path)
+                    if bundle_mode == "candidate" and spec_doc.get("candidate_fingerprint") == rt_fp:
+                        if not _compare_spec(spec_doc, is_candidate_match=True):
+                            return "runtime_manifest_metadata_mismatch"
+                        if rel_ver is not None and rel_ver != spec_path.parent.name:
+                            return "runtime_manifest_metadata_mismatch"
+                    elif bundle_mode == "rollback" and spec_doc.get("rollback_fingerprint") == rt_fp:
+                        if not _compare_spec(spec_doc, is_candidate_match=False):
+                            return "runtime_manifest_metadata_mismatch"
+                        if rel_ver is not None and rel_ver != spec_path.parent.name:
+                            return "runtime_manifest_metadata_mismatch"
+                except Exception:
+                    pass
+    return None
+
+
 def inspect_host(
     profile: dict[str, Any],
     *,
@@ -1712,13 +1956,18 @@ def inspect_host(
 
     issues: list[str] = []
 
-    # 1. Verify runtime payload byte-for-byte BEFORE importing any code from runtime_dir
+    # 1. Verify runtime payload byte-for-byte & authenticate manifest v2 metadata BEFORE importing any code!
     runtime_manifest: dict[str, Any] = {}
     verified_clean = False
     runtime_error_code = None
     try:
         runtime_manifest = verify_runtime_payload(runtime_dir, ignore_top=("work",))
-        verified_clean = True
+        auth_err = _authenticate_manifest_v2_against_repo(runtime_manifest, profile.get("repo_dir"))
+        if auth_err is not None:
+            runtime_error_code = auth_err
+            issues.append(auth_err)
+        else:
+            verified_clean = True
     except Exception:
         runtime_error_code = "runtime_payload_unverified"
         issues.append("runtime_payload_unverified")
@@ -1823,6 +2072,11 @@ def inspect_host(
         probe_error_code = "runtime_untrusted_for_probe"
         issues.append("runtime_probe_skipped_unverified")
     else:
+        verify_v2_schemas = bool(
+            verified_clean
+            and isinstance(runtime_manifest.get("manifest_schema_version"), int)
+            and runtime_manifest["manifest_schema_version"] >= 2
+        )
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
@@ -1834,6 +2088,7 @@ def inspect_host(
                 str(runtime_dir),
                 "1" if probe_coverage else "0",
                 json.dumps(plist_argv),
+                "1" if verify_v2_schemas else "0",
             ],
             cwd=str(runtime_dir),
             capture_output=True,
@@ -1847,6 +2102,13 @@ def inspect_host(
             local_probe_stderr = (proc.stderr or proc.stdout).strip()[:2000]
         else:
             probe_result = json.loads(proc.stdout)
+            if verify_v2_schemas:
+                computed_schemas = probe_result.get("computed_tool_schema_digests")
+                if not isinstance(computed_schemas, dict) or computed_schemas != runtime_manifest.get("tool_schema_digests"):
+                    verified_clean = False
+                    runtime_binding_verified = False
+                    runtime_error_code = "runtime_manifest_metadata_mismatch"
+                    issues.append("runtime_manifest_metadata_mismatch")
 
     port = probe_result.get("port") or profile.get("origin_port") or 8766
     if not skip_live_service_checks:
@@ -2080,26 +2342,31 @@ def inspect_host(
     captured_at = utc_iso()
     ops_tool = compute_ops_tool_provenance()
 
-    # Extract optional manifest.json v2 fields when runtime payload is clean.
+    # Extract optional manifest.json v2 fields ONLY when runtime payload is clean AND exact key sets hold.
     raw_tool_schemas = runtime_manifest.get("tool_schema_digests") if verified_clean else None
     tool_schema_digests = (
         {str(k): str(v) for k, v in raw_tool_schemas.items()}
-        if isinstance(raw_tool_schemas, dict) and raw_tool_schemas
+        if (
+            isinstance(raw_tool_schemas, dict)
+            and set(raw_tool_schemas.keys()) == REQUIRED_TOOL_SCHEMA_TIERS
+            and all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in raw_tool_schemas.values())
+        )
         else None
     )
     raw_domain_digests = runtime_manifest.get("domain_code_digests") if verified_clean else None
     domain_code_digests = (
         {str(k): str(v) for k, v in raw_domain_digests.items()}
-        if isinstance(raw_domain_digests, dict) and raw_domain_digests
+        if (
+            isinstance(raw_domain_digests, dict)
+            and set(raw_domain_digests.keys()) == CANONICAL_MANIFEST_DOMAINS_SET
+            and all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in raw_domain_digests.values())
+        )
         else None
     )
     active_tool_tier = probe_result.get("active_tool_tier")
     active_tool_schema_digest = None
-    if tool_schema_digests is not None:
-        if isinstance(active_tool_tier, str) and active_tool_tier in tool_schema_digests:
-            active_tool_schema_digest = tool_schema_digests[active_tool_tier]
-        else:
-            active_tool_schema_digest = sha256_canonical(tool_schema_digests)
+    if tool_schema_digests is not None and isinstance(active_tool_tier, str) and active_tool_tier in tool_schema_digests:
+        active_tool_schema_digest = tool_schema_digests[active_tool_tier]
 
     live_rt_fp_for_att = (
         runtime_manifest.get("content_fingerprint")
@@ -2214,6 +2481,10 @@ def inspect_host(
             "state_dir_outside_all_worktrees": state_boundary_ok,
             "output_dir_protected_from_mcp": output_boundary_ok,
             "output_dir_issues": output_boundary_issues,
+            "verified_state_dir_sha256": sha256_canonical(str(state_dir)),
+            "verified_output_dir_sha256": sha256_canonical(str(output_dir)) if output_dir is not None else None,
+            "verified_runtime_dir_sha256": sha256_canonical(str(runtime_dir)),
+            "worktree_scopes_sha256": sha256_canonical(worktree_scopes) if scope_verified else None,
         },
         "projects": projects,
         "sources": probe_result.get("sources") or {},
@@ -2342,6 +2613,21 @@ def verify_profile_write_boundaries(
         bchk = verified_snapshot.get("boundary_check") or {}
         if rt_sec.get("runtime_binding_verified") is not True or bchk.get("scope_verified") is not True:
             raise RuntimeError("Refusing cached boundary reuse: snapshot binding or scope not verified")
+        if not isinstance(verified_worktree_scopes, list):
+            raise RuntimeError("Refusing cached boundary reuse: verified_worktree_scopes must be a list")
+        expected_wt_sha = bchk.get("worktree_scopes_sha256")
+        if expected_wt_sha is not None and sha256_canonical(verified_worktree_scopes) != expected_wt_sha:
+            raise RuntimeError("Refusing cached boundary reuse: verified_worktree_scopes digest mismatch")
+        snap_pids = {
+            p["id"] for p in (verified_snapshot.get("projects") or [])
+            if isinstance(p, dict) and isinstance(p.get("id"), str) and p["id"]
+        }
+        scope_pids = {
+            s.get("project_id") for s in verified_worktree_scopes
+            if isinstance(s, dict) and isinstance(s.get("project_id"), str) and s.get("roots")
+        }
+        if not snap_pids.issubset(scope_pids):
+            raise RuntimeError("Refusing cached boundary reuse: verified_worktree_scopes missing snapshot projects")
         if check_state_dir:
             ok_s, iss_s = check_target_boundary(
                 state_dir,
@@ -2397,7 +2683,7 @@ def verify_profile_write_boundaries(
         raise RuntimeError(
             f"Refusing write to state_dir: overlaps an authorized project or valid worktree ({snap['health']['issues']})"
         )
-    if check_output_dir and bchk["output_dir_protected_from_mcp"] is False:
+    if check_output_dir and output_dir is not None and bchk["output_dir_protected_from_mcp"] is not True:
         raise RuntimeError(
             f"Refusing write to output_dir: exposed to MCP or overlaps state_dir/runtime_dir ({bchk['output_dir_issues']})"
         )

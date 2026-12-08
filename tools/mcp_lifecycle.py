@@ -3,9 +3,10 @@
 
 Designed for any macOS user/machine to perform first-time installation (`install`),
 idempotent atomic upgrades (`upgrade`), safe rollbacks (`rollback`), live status (`status`),
-diagnostics (`doctor`), immutable symlink layout migration (`migrate-layout`), and
-emergency legacy rollback (`rollback-legacy`) directly from GitHub Releases or a local
-Git checkout — using only Python 3.12+ standard library and read-only repo `ops/` helpers.
+diagnostics (`doctor`), standalone read-only verification (`verify`), immutable symlink
+layout migration (`migrate-layout`), and emergency legacy rollback (`rollback-legacy`)
+directly from GitHub Releases or a local Git checkout — using only Python 3.12+ standard
+library and read-only repo `ops/` helpers.
 
 Invariants:
 - Zero third-party imports at top level (runs cleanly before `.venv` exists).
@@ -20,6 +21,7 @@ Invariants:
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
@@ -61,6 +63,94 @@ _DEFAULT_USER_AGENT = "curl/8.7.1"
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+CANONICAL_MANIFEST_DOMAINS = frozenset({
+    "core_auth",
+    "project_files_read",
+    "candidate_markdown",
+    "native_file_save",
+    "original_file_export",
+    "chunked_file_export",
+    "agent_history",
+    "unauthorized_project_isolation",
+    "private_exclude_isolation",
+    "revocation_and_denied_threads",
+    "non_public_content_redaction",
+})
+CANONICAL_TOOL_TIERS = frozenset({"14", "18", "27"})
+EXPORT_PROTOCOL_PATHS = (
+    "peters_mcp/chunked_export_config.py",
+    "peters_mcp/file_export.py",
+    "peters_mcp/file_export_tools.py",
+    "peters_mcp/native_chunk_receiver.py",
+    "peters_mcp/transport_asset.py",
+    "tools/native_receiver_loader.py",
+)
+_MANIFEST_V2_KEYS = frozenset({
+    "code_fingerprint",
+    "requirements_sha256",
+    "server_wiring_digest",
+    "history_core_digest",
+    "export_protocol_digest",
+    "tool_schema_digests",
+    "domain_code_digests",
+    "domain_code_modules",
+})
+_DOMAIN_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    ("core_auth", ("cloudflare_auth",), (), ("_version",)),
+    ("project_files_read", ("catalog", "workspaces", "fs_identity", "project_guard"), (), ("_version",)),
+    ("candidate_markdown", ("candidates",), (), ("_version",)),
+    (
+        "native_file_save",
+        ("file_config", "file_tools", "file_jobs", "file_receiver", "file_source", "file_targets", "file_discovery", "private_roots"),
+        (),
+        ("_version",),
+    ),
+    ("original_file_export", ("file_export", "file_export_tools", "transport_asset"), (), ("_version",)),
+    (
+        "chunked_file_export",
+        ("chunked_export_config", "native_chunk_receiver", "file_export", "file_export_tools"),
+        ("tools/native_receiver_loader.py",),
+        ("_version",),
+    ),
+    ("agent_history", ("agent_history_service", "agent_history", "agent_history_aggregate"), (), ("_version",)),
+    ("unauthorized_project_isolation", ("catalog", "workspaces", "agent_history_policy", "project_guard"), (), ("_version",)),
+    ("private_exclude_isolation", ("catalog", "workspaces", "private_roots", "project_guard"), (), ("_version",)),
+    (
+        "revocation_and_denied_threads",
+        (
+            "agent_history_policy",
+            "project_guard",
+            "catalog",
+            "agent_history_service",
+            "agent_history",
+            "agent_history_aggregate",
+            "history",
+            "history_process",
+        ),
+        (),
+        ("_version", "history_redaction"),
+    ),
+    (
+        "non_public_content_redaction",
+        (
+            "history_redaction",
+            "history_projection",
+            "history_scan",
+            "agent_history_antigravity",
+            "agent_history_antigravity_native",
+            "agent_history_codeg",
+            "agent_history_deepseek",
+            "agent_history",
+        ),
+        (),
+        ("_version",),
+    ),
+)
+MAX_TARBALL_COMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_TARBALL_EXTRACT_BYTES = 32 * 1024 * 1024
+MAX_TARBALL_MEMBERS = 512
+MAX_SHA256SUMS_BYTES = 64 * 1024
 
 # Public privacy redaction rules mirrored from build_file_release.py (static repo hygiene scan)
 SCAN_RULES = (
@@ -249,6 +339,76 @@ def ensure_private_dir(path: Path, mode: int = 0o700) -> Path:
     return path
 
 
+class ExternalHttpsProbeError(RuntimeError):
+    """Structured error carrying independent MCP 401 and OAuth discovery results (P2-04)."""
+
+    def __init__(self, message: str, *, mcp_401_ok: bool, oauth_discovery_ok: bool) -> None:
+        super().__init__(message)
+        self.mcp_401_ok = bool(mcp_401_ok)
+        self.oauth_discovery_ok = bool(oauth_discovery_ok)
+
+
+def _validate_canonical_non_symlink_work_dir_readonly(raw_path: Path) -> None:
+    """Read-only P1-10 check rejecting any symlinked ancestor, symlinked work_dir, non-dir, or foreign owner."""
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        raise RuntimeError(f"work_dir must be an explicit canonical absolute path: {raw_path}")
+    cur = Path(raw_path.anchor)
+    for part in raw_path.parts[1:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"work_dir parent directory does not exist: {cur}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError(f"Refusing non-canonical or symlinked ancestor in work_dir path: {cur}")
+    if os.path.lexists(raw_path):
+        w_st = os.lstat(raw_path)
+        if stat.S_ISLNK(w_st.st_mode):
+            raise RuntimeError(f"Refusing symlinked work_dir: {raw_path}")
+        if not stat.S_ISDIR(w_st.st_mode):
+            raise RuntimeError(f"work_dir is not a directory: {raw_path}")
+        if w_st.st_uid != os.getuid():
+            raise RuntimeError(f"work_dir is not owned by current user: {raw_path}")
+
+
+def ensure_canonical_private_work_dir(raw_path: Path) -> Path:
+    """Create or tighten a canonical 0700 work directory without following symlinks (P1-10)."""
+    _validate_canonical_non_symlink_work_dir_readonly(raw_path)
+    try:
+        os.lstat(raw_path)
+    except FileNotFoundError:
+        os.mkdir(raw_path, 0o700)
+
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(raw_path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != os.getuid():
+            raise RuntimeError(f"work_dir failed O_NOFOLLOW ownership/directory verification: {raw_path}")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+    if raw_path.resolve() != raw_path:
+        raise RuntimeError(f"work_dir resolved path differs from canonical path: {raw_path}")
+    return raw_path
+
+
+def _restore_raw_symlink(link_path: Path, raw_target: str) -> None:
+    """Atomically restore a symlink with its exact verbatim link target, preserving relative targets (P1-05)."""
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_link = link_path.parent / f".{link_path.name}.restore.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        os.symlink(raw_target, tmp_link)
+        os.replace(tmp_link, link_path)
+    finally:
+        if os.path.lexists(tmp_link):
+            try:
+                os.unlink(tmp_link)
+            except OSError:
+                pass
+
+
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600, dir_mode: int = 0o700) -> None:
     if not path.parent.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -400,19 +560,317 @@ def resolve_base_python(python_bin: Path) -> Path:
 # Payload verification, GitHub/offline release staging, & atomic swaps
 # ---------------------------------------------------------------------------
 
-def verify_payload(root: Path, *, ignore_top: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Byte-for-byte manifest check refusing symlinks, bytecode, extra/missing files, or drift."""
+def _manifest_json(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _extract_version_from_ast(tree: ast.AST) -> str:
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "VERSION":
+                    if (
+                        isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                        and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]{0,63}", node.value.value)
+                    ):
+                        return node.value.value
+                    raise RuntimeError("Invalid VERSION constant in peters_mcp/_version.py")
+    raise RuntimeError("Missing VERSION constant in peters_mcp/_version.py")
+
+
+def _verify_v2_manifest_metadata(
+    resolved: Path,
+    manifest: dict[str, Any],
+    rows: list[dict[str, Any]],
+    expected_map: dict[str, dict[str, Any]],
+) -> None:
+    """Authenticate manifest v2 metadata against verified payload files on disk (P1-01 & P1-02)."""
+    version_rel = "peters_mcp/_version.py"
+    has_version_module = version_rel in expected_map
+    has_any_v2 = (
+        has_version_module
+        or manifest.get("manifest_schema_version") is not None
+        or any(k in manifest for k in _MANIFEST_V2_KEYS)
+    )
+    if not has_any_v2:
+        return
+    schema_ver = manifest.get("manifest_schema_version")
+    if type(schema_ver) is not int or schema_ver != 2:
+        raise RuntimeError(f"Invalid or stripped manifest_schema_version in {resolved}: {schema_ver!r}")
+
+    for k in ("code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest"):
+        val = manifest.get(k)
+        if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+            raise RuntimeError(f"Missing or invalid manifest v2 field {k!r} in {resolved}")
+
+    tsd = manifest.get("tool_schema_digests")
+    if (
+        not isinstance(tsd, dict)
+        or set(tsd) != CANONICAL_TOOL_TIERS
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in tsd.values())
+    ):
+        raise RuntimeError(f"Incomplete or invalid tool_schema_digests in {resolved}")
+
+    dcd = manifest.get("domain_code_digests")
+    if (
+        not isinstance(dcd, dict)
+        or set(dcd) != CANONICAL_MANIFEST_DOMAINS
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in dcd.values())
+    ):
+        raise RuntimeError(f"Incomplete or invalid domain_code_digests in {resolved}")
+
+    dcm = manifest.get("domain_code_modules")
+    if not isinstance(dcm, dict) or set(dcm) != CANONICAL_MANIFEST_DOMAINS:
+        raise RuntimeError(f"Incomplete or invalid domain_code_modules in {resolved}")
+
+    # Verify bundle_mode matches generated _file_release_mode.py marker
+    mode = manifest.get("bundle_mode")
+    marker_rel = "peters_mcp/_file_release_mode.py"
+    if mode in ("candidate", "rollback") and marker_rel in expected_map:
+        marker_text = (resolved / marker_rel).read_text(encoding="utf-8")
+        want_insp = "INSPECTION_ONLY = True" if mode == "rollback" else "INSPECTION_ONLY = False"
+        if want_insp not in marker_text:
+            raise RuntimeError(f"bundle_mode ({mode}) conflicts with {marker_rel} in {resolved}")
+
+    # Recompute exact payload-bound v2 digests from verified file rows
+    recomputed_code_fp = sha256_bytes(_manifest_json([r for r in rows if r["path"].endswith(".py")]))
+    if recomputed_code_fp != manifest["code_fingerprint"]:
+        raise RuntimeError(f"Manifest code_fingerprint mismatch in {resolved}")
+
+    if "requirements.lock" not in expected_map or expected_map["requirements.lock"]["sha256"] != manifest["requirements_sha256"]:
+        raise RuntimeError(f"Manifest requirements_sha256 mismatch in {resolved}")
+
+    if "peters_mcp/server.py" not in expected_map or expected_map["peters_mcp/server.py"]["sha256"] != manifest["server_wiring_digest"]:
+        raise RuntimeError(f"Manifest server_wiring_digest mismatch in {resolved}")
+
+    if not all(ep in expected_map for ep in EXPORT_PROTOCOL_PATHS):
+        raise RuntimeError(f"Manifest missing export protocol files in {resolved}")
+    recomputed_exp_proto = sha256_bytes(_manifest_json([expected_map[ep] for ep in sorted(EXPORT_PROTOCOL_PATHS)]))
+    if recomputed_exp_proto != manifest["export_protocol_digest"]:
+        raise RuntimeError(f"Manifest export_protocol_digest mismatch in {resolved}")
+
+    # Recompute exact AST transitive-closure domain maps from verified peters_mcp/*.py on disk
+    pkg_modules: dict[str, ast.AST] = {}
+    for rel in sorted(expected_map):
+        if rel.startswith("peters_mcp/") and rel.endswith(".py"):
+            mod = PurePosixPath(rel).stem
+            try:
+                pkg_modules[mod] = ast.parse((resolved / rel).read_bytes())
+            except (SyntaxError, ValueError) as exc:
+                raise RuntimeError(f"Invalid Python AST in {rel}: {exc}") from None
+
+    if has_version_module:
+        expected_ver = _extract_version_from_ast(pkg_modules["_version"])
+        if manifest.get("release_version") != expected_ver:
+            raise RuntimeError(
+                f"Manifest release_version ({manifest.get('release_version')!r}) != _version.py ({expected_ver!r}) in {resolved}"
+            )
+
+    graph: dict[str, set[str]] = {}
+    for mod, tree in pkg_modules.items():
+        deps: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level == 1:
+                    if node.module:
+                        deps.add(node.module.split(".")[0])
+                    else:
+                        for alias in node.names:
+                            if alias.name in pkg_modules:
+                                deps.add(alias.name)
+                elif node.level == 0 and node.module:
+                    if node.module == "peters_mcp":
+                        for alias in node.names:
+                            if alias.name in pkg_modules:
+                                deps.add(alias.name)
+                    elif node.module.startswith("peters_mcp."):
+                        deps.add(node.module.split(".")[1])
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("peters_mcp."):
+                        deps.add(alias.name.split(".")[1])
+        graph[mod] = deps
+
+    for domain, seeds, extras, excluded in _DOMAIN_SPECS:
+        excluded_set = frozenset(excluded)
+        seed_paths = [f"peters_mcp/{m}.py" for m in seeds] + list(extras)
+        if not all(p in expected_map for p in seed_paths):
+            raise RuntimeError(f"Missing required seed files for domain {domain!r} in {resolved}")
+        visited: set[str] = set()
+        stack = list(seeds)
+        while stack:
+            current = stack.pop()
+            if current in visited or current in excluded_set or current not in pkg_modules:
+                continue
+            visited.add(current)
+            for nxt in graph.get(current, ()):
+                if nxt not in visited and nxt not in excluded_set:
+                    stack.append(nxt)
+        expected_paths = sorted({f"peters_mcp/{m}.py" for m in visited} | set(extras))
+        if dcm[domain] != expected_paths:
+            raise RuntimeError(
+                f"Forged or mismatched domain_code_modules[{domain!r}] in {resolved}"
+            )
+        recomputed_dom = sha256_bytes(_manifest_json([expected_map[p] for p in expected_paths]))
+        if recomputed_dom != dcd[domain]:
+            raise RuntimeError(f"Forged or mismatched domain_code_digests[{domain!r}] in {resolved}")
+
+    hist_core_paths = [
+        p for p in dcm["agent_history"] if p not in ("peters_mcp/history_redaction.py", "peters_mcp/_version.py")
+    ]
+    recomputed_hist_core = sha256_bytes(_manifest_json([expected_map[p] for p in hist_core_paths]))
+    if recomputed_hist_core != manifest["history_core_digest"]:
+        raise RuntimeError(f"Manifest history_core_digest mismatch in {resolved}")
+
+
+def _verify_manifest_against_release_entry(manifest: dict[str, Any], release_entry: dict[str, Any] | None) -> None:
+    """Cross-check staged manifest v2 fields against trusted RELEASES.json / BUILD_SPEC.json entry."""
+    if not isinstance(release_entry, dict):
+        return
+    for key in (
+        "source_content_fingerprint",
+        "code_fingerprint",
+        "requirements_sha256",
+        "server_wiring_digest",
+        "history_core_digest",
+        "export_protocol_digest",
+        "tool_schema_digests",
+        "domain_code_digests",
+    ):
+        expected = release_entry.get(key)
+        if expected is not None and manifest.get(key) != expected:
+            raise RuntimeError(f"Staged manifest {key} does not match trusted release registry")
+
+
+_TOOL_SCHEMA_AUTH_SCRIPT = r"""
+import asyncio, hashlib, json, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+stage_dir = sys.argv[1]
+sys.path.insert(0, stage_dir)
+
+from peters_mcp.agent_history_admin import activate_preview, preview_activation, write_descriptor
+from peters_mcp.agent_history_generation import initialize_store
+from peters_mcp.agent_history_policy import AgentPolicy
+from peters_mcp.catalog import Catalog
+from peters_mcp.file_export_tools import PROTOCOL as EXPORT_PROTOCOL
+from peters_mcp.fs_identity import persistent_identity
+from peters_mcp.server import create_server
+
+def _digest_tier(instructions, export_protocol_version, tools):
+    normalized = []
+    for tool in tools:
+        row = tool.model_dump(by_alias=True, exclude_none=True)
+        annotations = row.get("annotations")
+        if hasattr(annotations, "model_dump"):
+            annotations = annotations.model_dump(by_alias=True, exclude_none=True)
+        normalized.append({
+            "name": row.get("name"),
+            "description": row.get("description"),
+            "inputSchema": row.get("inputSchema"),
+            "annotations": annotations,
+        })
+    normalized.sort(key=lambda item: item["name"] or "")
+    payload = {"instructions": instructions, "export_protocol_version": export_protocol_version, "tools": normalized}
+    raw = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+with tempfile.TemporaryDirectory(prefix="peters-schema-auth-") as tmp:
+    root = Path(tmp).resolve()
+    proj = root / "project"
+    proj.mkdir()
+    ctrl = root / "control"
+    ctrl.mkdir(mode=0o700)
+    doc = {
+        "version": 2,
+        "projects": [{"id": "synthetic", "name": "Synthetic", "root": str(proj), "directory_identity": persistent_identity(proj)}],
+        "sources": {},
+        "legacy_history": None,
+    }
+    store = initialize_store(ctrl / "generations")
+    pv, dg = preview_activation(doc)
+    activate_preview(store, pv, dg, initial=True)
+    desc = ctrl / "policy.json"
+    write_descriptor(desc, store)
+    policy = AgentPolicy(desc, mode="v2", read_only=True)
+    try:
+        catalog = Catalog.from_policy(policy)
+        catalog.set_agent_history_policy(policy)
+        files_stub = SimpleNamespace(close=lambda: None, inspection_only=False)
+        exports_stub = SimpleNamespace(protocol=None, close=lambda: {"state": "stopped"}, start_lifespan=None, close_lifespan=None)
+        out = {}
+        tiers = (
+            ("14", dict(agent_policy=policy, files=files_stub, file_inspection_only=True, exports=None), None),
+            ("18", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=None), None),
+            ("27", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+        )
+        for label, kwargs, proto in tiers:
+            srv = create_server(catalog, **kwargs)
+            tools = asyncio.run(srv.list_tools())
+            if str(len(tools)) != label:
+                raise RuntimeError(f"tier_count_mismatch:{label}:{len(tools)}")
+            out[label] = _digest_tier(srv.instructions, proto, tools)
+        print(json.dumps(out, sort_keys=True))
+    finally:
+        policy.store.locations.close()
+"""
+
+
+def _verify_tool_schema_digests_3tier(resolved: Path, manifest: dict[str, Any], python_bin: Path) -> None:
+    """Authenticate all 3 tiers ({14, 18, 27}) of tool_schema_digests directly against verified code (P1-01)."""
+    if manifest.get("manifest_schema_version") != 2:
+        return
+    declared = manifest.get("tool_schema_digests")
+    if not isinstance(declared, dict) or set(declared) != CANONICAL_TOOL_TIERS:
+        raise RuntimeError(f"Incomplete tool_schema_digests in {resolved}")
+    env = _py_env()
+    env.pop("PETERS_MCP_SERVER_NAME", None)
+    proc = subprocess.run(
+        [str(python_bin), "-B", "-c", _TOOL_SCHEMA_AUTH_SCRIPT, str(resolved)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Tool schema 3-tier authentication failed in {resolved}: {(proc.stderr or proc.stdout).strip()}")
+    computed = json.loads(proc.stdout)
+    if computed != declared:
+        raise RuntimeError(f"Forged or mismatched tool_schema_digests in {resolved}")
+
+
+def verify_payload(
+    root: Path,
+    *,
+    ignore_top: tuple[str, ...] = (),
+    expected_release_entry: dict[str, Any] | None = None,
+    verify_tool_schemas_python: Path | None = None,
+) -> dict[str, Any]:
+    """Byte-for-byte manifest + v2 metadata check refusing symlinks, bytecode, drift, or forged v2 digests."""
     try:
         resolved = root.resolve()
         manifest_path = resolved / "manifest.json"
         if not manifest_path.is_file() or manifest_path.is_symlink():
             raise RuntimeError(f"Missing or symlinked manifest.json in {resolved}")
-        manifest = json.loads(manifest_path.read_bytes())
+        manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=_unique_json_pairs)
         if not isinstance(manifest, dict):
             raise RuntimeError(f"Invalid manifest root object in {resolved}")
         rows = manifest.get("files")
         if not isinstance(rows, list) or not rows:
             raise RuntimeError(f"Invalid manifest files list in {resolved}")
+        if rows != sorted(rows, key=lambda r: r.get("path", "") if isinstance(r, dict) else ""):
+            raise RuntimeError(f"Unsorted manifest files list in {resolved}")
         expected_map: dict[str, dict[str, Any]] = {}
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not row["path"]:
@@ -446,11 +904,45 @@ def verify_payload(root: Path, *, ignore_top: tuple[str, ...] = ()) -> dict[str,
             if len(data) != row["bytes"] or sha256_bytes(data) != row["sha256"]:
                 raise RuntimeError(f"Digest mismatch for {rel} in {resolved}")
 
-        recomputed = sha256_bytes(
-            json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
-        )
+        recomputed = sha256_bytes(_manifest_json(rows))
         if recomputed != manifest.get("content_fingerprint"):
             raise RuntimeError(f"Manifest content_fingerprint mismatch in {resolved}")
+        source_rows = [r for r in rows if r["path"] not in ("peters_mcp/_file_release_mode.py", "run_release.py")]
+        if "source_content_fingerprint" in manifest:
+            if sha256_bytes(_manifest_json(source_rows)) != manifest.get("source_content_fingerprint"):
+                raise RuntimeError(f"Manifest source_content_fingerprint mismatch in {resolved}")
+        # Authenticate generated release mode marker, bundle_mode, and mandatory envelope invariants
+        marker_rel = "peters_mcp/_file_release_mode.py"
+        if marker_rel in expected_map:
+            mode = manifest.get("bundle_mode")
+            if (
+                manifest.get("format_version") != 1
+                or manifest.get("startup_module") != "peters_mcp.cloudflare"
+                or manifest.get("explicit_file_config_required") is not True
+                or manifest.get("require_private_config") is not True
+                or manifest.get("deployment_status") != "prepared-not-deployed"
+                or mode not in ("candidate", "rollback")
+            ):
+                raise RuntimeError(f"Invalid manifest envelope or bundle_mode ({mode!r}) in {resolved}")
+            expected_marker = (
+                "# Generated immutable release mode.\nINSPECTION_ONLY = "
+                + ("True" if mode == "rollback" else "False")
+                + "\nREQUIRE_PRIVATE_CONFIG = True\n"
+            ).encode("utf-8")
+            if (resolved / marker_rel).read_bytes() != expected_marker:
+                raise RuntimeError(f"bundle_mode ({mode}) conflicts with {marker_rel} in {resolved}")
+            if mode == "rollback" and (
+                manifest.get("rollback_mode") != "inspection-only" or manifest.get("background_writer_enabled") is not False
+            ):
+                raise RuntimeError(f"Invalid rollback manifest mode flags in {resolved}")
+            if mode == "candidate" and (
+                manifest.get("rollback_mode") is not None or manifest.get("background_writer_enabled") != "operator-configured"
+            ):
+                raise RuntimeError(f"Invalid candidate manifest mode flags in {resolved}")
+        _verify_v2_manifest_metadata(resolved, manifest, rows, expected_map)
+        _verify_manifest_against_release_entry(manifest, expected_release_entry)
+        if verify_tool_schemas_python is not None:
+            _verify_tool_schema_digests_3tier(resolved, manifest, verify_tool_schemas_python)
         return manifest
     except RuntimeError:
         raise
@@ -502,85 +994,113 @@ def _derive_github_release_base_url(repo_dir: Path) -> str | None:
     return f"https://github.com/{m.group(1)}/releases/download"
 
 
-MAX_TARBALL_EXTRACT_BYTES = 32 * 1024 * 1024
-
-
 def extract_release_tarball(tarball_path: Path, dest_dir: Path) -> Path:
-    """Safely extract a deterministic release tarball into dest_dir, rejecting links, traversal & oversize payloads."""
+    """Stream-extract a release tarball enforcing member count, byte caps, and rejecting links/traversal (P2-08)."""
     ensure_private_dir(dest_dir, 0o700)
-    with tarfile.open(tarball_path, mode="r:gz") as tf:
-        members = tf.getmembers()
-        if not members:
-            raise RuntimeError("Empty release tarball")
-        # Detect optional single top-level wrapper folder (e.g. candidate/manifest.json)
-        non_empty_first = set()
+    raw_dir = Path(tempfile.mkdtemp(prefix=".tar-stream-", dir=str(dest_dir.parent)))
+    os.chmod(raw_dir, 0o700)
+    try:
+        member_count = 0
         declared_total = 0
-        for m in members:
-            norm = PurePosixPath(m.name)
-            if norm.is_absolute() or ".." in norm.parts:
-                raise RuntimeError(f"Unsafe path in tarball: {m.name}")
-            if not (m.isfile() or m.isdir()):
-                raise RuntimeError(f"Disallowed tar member type ({m.type!r}): {m.name}")
-            if m.isfile():
-                if m.size < 0:
-                    raise RuntimeError(f"Invalid negative member size in tarball: {m.name}")
-                declared_total += m.size
-                if declared_total > MAX_TARBALL_EXTRACT_BYTES:
-                    raise RuntimeError(
-                        f"Release tarball exceeds {MAX_TARBALL_EXTRACT_BYTES // (1024 * 1024)} MiB extracted size limit"
-                    )
-            parts = [p for p in norm.parts if p not in ("", ".")]
-            if parts:
-                non_empty_first.add(parts[0])
-        strip_prefix = None
-        if len(non_empty_first) == 1:
-            only = next(iter(non_empty_first))
-            # Check if manifest.json lives directly under `only/`
-            has_nested_manifest = any(
-                [p for p in PurePosixPath(m.name).parts if p not in ("", ".")] == [only, "manifest.json"]
-                for m in members
-            )
-            if has_nested_manifest:
-                strip_prefix = only
-
         extracted_total = 0
-        for m in members:
-            parts = [p for p in PurePosixPath(m.name).parts if p not in ("", ".")]
-            if strip_prefix is not None:
-                if not parts or parts[0] != strip_prefix:
+        with tarfile.open(tarball_path, mode="r:gz") as tf:
+            while True:
+                m = tf.next()
+                if m is None:
+                    break
+                member_count += 1
+                if member_count > MAX_TARBALL_MEMBERS:
+                    raise RuntimeError(f"Release tarball exceeds {MAX_TARBALL_MEMBERS} member limit")
+                norm = PurePosixPath(m.name)
+                if norm.is_absolute() or ".." in norm.parts:
+                    raise RuntimeError(f"Unsafe path in tarball: {m.name}")
+                if not (m.isfile() or m.isdir()):
+                    raise RuntimeError(f"Disallowed tar member type ({m.type!r}): {m.name}")
+                parts = [p for p in norm.parts if p not in ("", ".")]
+                if not parts:
                     continue
-                parts = parts[1:]
-            if not parts:
-                continue
-            if any(p in ("..", "", ".") or p == "__pycache__" for p in parts):
-                raise RuntimeError(f"Disallowed member path: {m.name}")
-            target = dest_dir.joinpath(*parts)
-            if m.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            elif m.isfile():
-                target.parent.mkdir(parents=True, exist_ok=True)
-                src_fh = tf.extractfile(m)
-                if src_fh is None:
-                    raise RuntimeError(f"Unreadable tar file member: {m.name}")
-                remaining = MAX_TARBALL_EXTRACT_BYTES - extracted_total
-                with src_fh:
-                    data = src_fh.read(remaining + 1)
-                if len(data) > remaining:
-                    raise RuntimeError(
-                        f"Release tarball exceeds {MAX_TARBALL_EXTRACT_BYTES // (1024 * 1024)} MiB extracted size limit"
-                    )
-                extracted_total += len(data)
-                atomic_write_bytes(target, data, mode=0o600)
-    return dest_dir
+                if any(p in ("..", "", ".") or p == "__pycache__" for p in parts):
+                    raise RuntimeError(f"Disallowed member path: {m.name}")
+                if m.isfile():
+                    if m.size < 0:
+                        raise RuntimeError(f"Invalid negative member size in tarball: {m.name}")
+                    declared_total += m.size
+                    if declared_total > MAX_TARBALL_EXTRACT_BYTES:
+                        raise RuntimeError(
+                            f"Release tarball exceeds {MAX_TARBALL_EXTRACT_BYTES // (1024 * 1024)} MiB extracted size limit"
+                        )
+                    target = raw_dir.joinpath(*parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(m)
+                    if src_fh is None:
+                        raise RuntimeError(f"Unreadable tar file member: {m.name}")
+                    remaining = MAX_TARBALL_EXTRACT_BYTES - extracted_total
+                    chunks: list[bytes] = []
+                    read_for_file = 0
+                    with src_fh:
+                        while True:
+                            need = min(65536, remaining - read_for_file + 1)
+                            chunk = src_fh.read(need)
+                            if not chunk:
+                                break
+                            read_for_file += len(chunk)
+                            if read_for_file > remaining:
+                                raise RuntimeError(
+                                    f"Release tarball exceeds {MAX_TARBALL_EXTRACT_BYTES // (1024 * 1024)} MiB extracted size limit"
+                                )
+                            chunks.append(chunk)
+                    extracted_total += read_for_file
+                    atomic_write_bytes(target, b"".join(chunks), mode=0o600)
+                elif m.isdir():
+                    raw_dir.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+
+        if member_count == 0:
+            raise RuntimeError("Empty release tarball")
+
+        # Handle either direct top-level manifest.json or single top-level wrapper folder
+        top_entries = list(raw_dir.iterdir())
+        if (raw_dir / "manifest.json").is_file():
+            source_root = raw_dir
+        elif len(top_entries) == 1 and top_entries[0].is_dir() and (top_entries[0] / "manifest.json").is_file():
+            source_root = top_entries[0]
+        else:
+            source_root = raw_dir
+
+        for child in list(source_root.iterdir()):
+            dst_child = dest_dir / child.name
+            if dst_child.exists():
+                remove_tree_safe(dst_child)
+            shutil.move(str(child), str(dst_child))
+        return dest_dir
+    finally:
+        remove_tree_safe(raw_dir)
 
 
-def _download_bytes(url: str, *, timeout: float = 20.0, opener=urllib.request.urlopen) -> bytes:
+def _download_bytes(
+    url: str,
+    *,
+    timeout: float = 20.0,
+    max_bytes: int = MAX_TARBALL_COMPRESSED_BYTES,
+    chunk_size: int = 65536,
+    opener=urllib.request.urlopen,
+) -> bytes:
+    """Download bounded bytes via chunked reads (never unbounded .read(-1), P2-08)."""
     req = urllib.request.Request(url, headers={"User-Agent": _DEFAULT_USER_AGENT})
     with opener(req, timeout=timeout) as resp:
         status = getattr(resp, "status", 200)
         if status != 200:
             raise RuntimeError(f"HTTP {status} fetching {url}")
-        return resp.read()
+        buf = bytearray()
+        while True:
+            remaining = max_bytes - len(buf)
+            to_read = min(chunk_size, remaining + 1)
+            chunk = resp.read(to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise RuntimeError(f"Download from {url} exceeds compressed limit of {max_bytes} bytes")
+        return bytes(buf)
 
 
 def _parse_sha256sums(text: str, filename: str) -> str | None:
@@ -650,7 +1170,7 @@ def stage_release_bundle(
 
     if candidate_dir is not None:
         cand = Path(candidate_dir).expanduser().resolve()
-        manifest = verify_payload(cand)
+        manifest = verify_payload(cand, expected_release_entry=release_entry)
         if expected_fp and manifest["content_fingerprint"] != expected_fp:
             raise RuntimeError(
                 f"Explicit --candidate-dir fingerprint {manifest['content_fingerprint']} "
@@ -671,10 +1191,10 @@ def stage_release_bundle(
             sums_url = f"{base_url.rstrip('/')}/{tag}/SHA256SUMS"
             try:
                 with timing.external_wait("github_download"):
-                    tar_bytes = _download_bytes(tar_url, timeout=20.0, opener=opener)
+                    tar_bytes = _download_bytes(tar_url, timeout=20.0, max_bytes=MAX_TARBALL_COMPRESSED_BYTES, opener=opener)
                     sums_expected: str | None = None
                     try:
-                        sums_bytes = _download_bytes(sums_url, timeout=10.0, opener=opener)
+                        sums_bytes = _download_bytes(sums_url, timeout=10.0, max_bytes=MAX_SHA256SUMS_BYTES, opener=opener)
                         sums_expected = _parse_sha256sums(sums_bytes.decode("utf-8", errors="replace"), tar_name)
                     except Exception:
                         sums_expected = None
@@ -683,7 +1203,7 @@ def stage_release_bundle(
                 tar_file = staging_root / tar_name
                 atomic_write_bytes(tar_file, tar_bytes, mode=0o600)
                 extracted = extract_release_tarball(tar_file, staging_root / "downloaded-candidate")
-                manifest = verify_payload(extracted)
+                manifest = verify_payload(extracted, expected_release_entry=release_entry)
                 if expected_fp and manifest["content_fingerprint"] != expected_fp:
                     raise RuntimeError(
                         f"Downloaded bundle fingerprint {manifest['content_fingerprint']} "
@@ -701,6 +1221,7 @@ def stage_release_bundle(
             fallback_reason = "no_github_origin_remote"
 
     cand_dir, manifest = _build_local_candidate(repo_dir, release_entry["version_dir"], staging_root, python_bin)
+    _verify_manifest_against_release_entry(manifest, release_entry)
     if expected_fp and manifest["content_fingerprint"] != expected_fp:
         raise RuntimeError(
             f"Local build fingerprint {manifest['content_fingerprint']} "
@@ -863,9 +1384,31 @@ def classify_tier(
 
     prev_domains = prev_manifest.get("domain_code_digests")
     next_domains = next_manifest.get("domain_code_digests")
-    if not isinstance(prev_domains, dict) or not isinstance(next_domains, dict):
-        reasons.append("missing_v2_domain_digests")
-        return {"tier": "tier2_major", "changed_domains": changed_domains, "reasons": reasons}
+    if (
+        not isinstance(prev_domains, dict)
+        or not isinstance(next_domains, dict)
+        or set(prev_domains) != CANONICAL_MANIFEST_DOMAINS
+        or set(next_domains) != CANONICAL_MANIFEST_DOMAINS
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in prev_domains.values())
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in next_domains.values())
+    ):
+        reasons.append("incomplete_v2_domain_digests")
+        return {"tier": "tier2_major", "changed_domains": changed_domains, "reasons": sorted(set(reasons))}
+
+    for m_label, m_doc in (("prev", prev_manifest), ("next", next_manifest)):
+        tsd = m_doc.get("tool_schema_digests")
+        if (
+            not isinstance(tsd, dict)
+            or set(tsd) != CANONICAL_TOOL_TIERS
+            or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in tsd.values())
+        ):
+            reasons.append(f"incomplete_tool_schema_digests:{m_label}")
+            return {"tier": "tier2_major", "changed_domains": changed_domains, "reasons": sorted(set(reasons))}
+        for req_key in ("requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest"):
+            val = m_doc.get(req_key)
+            if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
+                reasons.append(f"missing_v2_field:{m_label}:{req_key}")
+                return {"tier": "tier2_major", "changed_domains": changed_domains, "reasons": sorted(set(reasons))}
 
     for key in sorted(set(prev_domains) | set(next_domains)):
         if prev_domains.get(key) != next_domains.get(key):
@@ -1477,11 +2020,13 @@ import sys
 import tempfile
 import time
 
-# Runtime prose redaction leak rules (matches history_redaction.py boundaries; intentionally
-# omits generic UUIDs so legitimate session/fixture IDs in chat prose never cause false rollbacks).
-PROSE_LEAK_RULES = (
-    ("personal_home", re.compile(r"/(?:Users|home)/[^\s/\"'<>]+")),
-    ("local_drive", re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\s\\/\"']+")),
+# Runtime prose redaction leak rules aligned with history_redaction.py (P2-02):
+# - Never false-positive on generic UUIDs or sanctioned https web URLs with user path segments
+# - Catch unredacted local home paths, file-scheme user paths, tilde home shorthand, Windows drive
+#   user paths, private keys, provider tokens, JWTs, signed download URLs, temporary endpoints, and
+#   unstripped internal prompt blocks.
+_WEB_URL_RE = re.compile(r"(?i:https?://)[^\s\"'<>`\]\)]+")
+_GLOBAL_LEAK_RULES = (
     ("temporary_endpoint", re.compile(r"https?://[^\s\"']*\.(?:trycloudflare\.com|ngrok(?:-free)?\.app)\b", re.I)),
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
     ("provider_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b")),
@@ -1493,6 +2038,12 @@ PROSE_LEAK_RULES = (
         re.I,
     )),
 )
+_LOCAL_PATH_LEAK_RULES = (
+    ("personal_home", re.compile(r"(?:(?i:file://(?:localhost)?)/+|(?<![A-Za-z0-9_./:])/+)(?:Users|home)/[^\s/\"'<>]+")),
+    ("home_shorthand", re.compile(r"(?<![A-Za-z0-9_./~])~/+(?:\.(?:[^\s/\"'<>:;,!?&|(\[{.]|/[^\s/\"'<>:;,!?&|(\[{])|[^\s/\"'<>:;,!?&|(\[{.])[^\s/\"'<>]*")),
+    ("local_drive", re.compile(r"[A-Za-z]:[\\/]Users[\\/][^\s\\/\"']+")),
+)
+PROSE_LEAK_RULES = _GLOBAL_LEAK_RULES + _LOCAL_PATH_LEAK_RULES
 
 def _extract_args(argv):
     idx = 0
@@ -1519,8 +2070,12 @@ def _scan_text_leaks(text):
     hits = []
     if not isinstance(text, str) or not text:
         return hits
-    for label, pat in PROSE_LEAK_RULES:
+    for label, pat in _GLOBAL_LEAK_RULES:
         if pat.search(text):
+            hits.append(label)
+    without_web = _WEB_URL_RE.sub(" ", text)
+    for label, pat in _LOCAL_PATH_LEAK_RULES:
+        if pat.search(without_web):
             hits.append(label)
     return hits
 
@@ -1598,7 +2153,7 @@ def main():
             chunked_config_path=ns.chunked_export_config,
         )
 
-        # 1. Projects, worktrees, and SHA-256 sample read_file per file-accessible project
+        # 1. Projects, worktrees, and SHA-256 sample read_file per file-accessible project (P2-01)
         listed = catalog.list_projects()
         projects = listed.get("projects") or []
         worktree_map = catalog.repositories.discover_all()
@@ -1606,73 +2161,162 @@ def main():
         for proj in projects:
             pid = proj["id"]
             if proj.get("files_all_excluded"):
+                sha_checks.append({"project_id": pid, "path": None, "status": "files_all_excluded", "sha256_ok": None})
                 continue
             wt_info = worktree_map.get(pid) or {}
             default_wt = next((w for w in wt_info.get("worktrees", ()) if w.get("is_default") and w.get("state") == "valid"), None)
             if default_wt is None:
+                sha_checks.append({"project_id": pid, "path": None, "status": "no_valid_default_worktree", "sha256_ok": None})
                 continue
-            lf = catalog.list_files(project_id=pid, limit=30)
+
+            def _is_eligible_sample(ent):
+                if ent.get("type") != "file":
+                    return False
+                if ent.get("format_supported") is not True:
+                    return False
+                if ent.get("readable_size") is not True:
+                    return False
+                size_val = ent.get("bytes")
+                return isinstance(size_val, int) and 0 <= size_val <= 262144
+
+            lf = catalog.list_files(project_id=pid, limit=100)
+            entries = lf.get("entries") or ()
             sample_rel = None
-            for ent in lf.get("entries") or ():
-                if ent.get("type") == "file" and (ent.get("size_bytes") or 0) <= 262144:
+            for ent in entries:
+                if _is_eligible_sample(ent):
                     sample_rel = ent["path"]
                     break
+            if sample_rel is None:
+                subdirs = [e for e in entries if e.get("type") == "directory" and not e.get("repository_boundary")][:5]
+                for sub in subdirs:
+                    sub_lf = catalog.list_files(project_id=pid, directory=sub["path"], limit=50)
+                    for ent in sub_lf.get("entries") or ():
+                        if _is_eligible_sample(ent):
+                            sample_rel = ent["path"]
+                            break
+                    if sample_rel is not None:
+                        break
             if sample_rel is not None:
                 rf = catalog.read_file(project_id=pid, path=sample_rel)
                 actual_bytes = (Path(default_wt["root"]) / sample_rel).read_bytes()
                 expected_sha = hashlib.sha256(actual_bytes).hexdigest()
                 if rf.get("sha256") != expected_sha:
                     raise RuntimeError(f"read_file SHA-256 mismatch for {pid}/{sample_rel}")
-                sha_checks.append({"project_id": pid, "path": sample_rel, "sha256_ok": True})
+                sha_checks.append({"project_id": pid, "path": sample_rel, "status": "verified", "sha256_ok": True})
+            else:
+                sha_checks.append({"project_id": pid, "path": None, "status": "no_eligible_sample", "sha256_ok": None})
 
-        # 2. Bounded 1-thread/source read-only history projection + SCAN_RULES zero-leak check
+        # 2. Bounded 1-thread/source read-only history projection + ACTUAL message-body scanning (P1-04)
         sources_checked = []
         redaction_leaks = 0
+        total_scanned_bodies = 0
         history_notes = {}
-        if mode == "v2" and enabled_sources and projects:
+        source_sample_states = {}
+        if enabled_sources and projects:
             from peters_mcp.agent_history import AgentHistoryCore
-            core = AgentHistoryCore(policy, catalog, legacy, secrets.token_bytes(32))
             actor = secrets.token_hex(32)
-            first_pid = projects[0]["id"]
+            core = None
+            if mode == "v2" or policy.path is not None:
+                core = AgentHistoryCore(policy, catalog, legacy, secrets.token_bytes(32))
+
             for source_id in enabled_sources:
                 src_deadline = time.monotonic() + per_source_timeout
                 sources_checked.append(source_id)
-                checked_thread = False
+                bodies_scanned = 0
                 timed_out = False
-                for proj in projects:
-                    if time.monotonic() >= src_deadline:
-                        timed_out = True
-                        break
-                    try:
-                        scope = core._configuration(proj["id"], actor, "local")
-                        sess, to1 = _drain_bounded(core._start_browse(scope, source_id, ""), src_deadline)
-                        if to1 or sess is None:
-                            timed_out = True
-                            break
-                        _, to2 = _drain_bounded(
-                            core._advance_browse(sess, scope, 1, page_seconds=max(0.1, src_deadline - time.monotonic())),
-                            src_deadline,
-                        )
-                        if sess.rows:
-                            summary, _vouchers, _canon, _primary = sess.rows[0]
-                            for field_val in (summary.get("title"), summary.get("snippet")):
-                                redaction_leaks += len(_scan_text_leaks(field_val))
-                            native_id = summary.get("thread_id") or summary.get("native_id")
-                            if native_id and time.monotonic() < src_deadline:
-                                rec, to3 = _drain_bounded(core._load(scope, source_id, native_id), src_deadline)
-                                if not to3 and rec is not None:
-                                    for msg in (rec.entries or ())[:5]:
-                                        redaction_leaks += len(_scan_text_leaks(getattr(msg, "text", "")))
-                            checked_thread = True
-                            break
-                        if to2:
-                            timed_out = True
-                            break
-                    except AccessError:
-                        continue
-                history_notes[source_id] = {"sampled_thread": checked_thread, "bounded_timeout": timed_out}
+                saw_unavailable = False
+                title_scanned = False
 
-        # 3. Negative security checks (never mutates live serving-v2!)
+                if mode == "v1" and source_id == "codex" and legacy.configured:
+                    for proj in projects:
+                        if time.monotonic() >= src_deadline:
+                            timed_out = True
+                            break
+                        try:
+                            found = legacy.find_codex_threads(query="", project_id=proj["id"], limit=5)
+                            threads = found.get("threads") or ()
+                            if not threads:
+                                continue
+                            t0 = threads[0]
+                            title_scanned = True
+                            redaction_leaks += len(_scan_text_leaks(t0.get("title")))
+                            tid = t0.get("thread_id")
+                            if tid and time.monotonic() < src_deadline:
+                                read_res = legacy.read_codex_thread(thread_id=tid, limit=20)
+                                for ent in (read_res.get("entries") or ()):
+                                    txt = ent.get("text") if isinstance(ent, dict) else getattr(ent, "text", None)
+                                    if isinstance(txt, str):
+                                        redaction_leaks += len(_scan_text_leaks(txt))
+                                        bodies_scanned += 1
+                            if bodies_scanned > 0:
+                                break
+                        except AccessError as exc:
+                            if exc.code not in ("unauthorized", "scope_revoked"):
+                                saw_unavailable = True
+                            continue
+                elif core is not None:
+                    for proj in projects:
+                        if time.monotonic() >= src_deadline:
+                            timed_out = True
+                            break
+                        try:
+                            scope = core._configuration(proj["id"], actor, "local")
+                            sess, to1 = _drain_bounded(core._start_browse(scope, source_id, ""), src_deadline)
+                            if to1 or sess is None:
+                                timed_out = True
+                                break
+                            _, to2 = _drain_bounded(
+                                core._advance_browse(sess, scope, 1, page_seconds=max(0.1, src_deadline - time.monotonic())),
+                                src_deadline,
+                            )
+                            if sess.rows:
+                                summary, _vouchers, _canon, _primary = sess.rows[0]
+                                title_scanned = True
+                                redaction_leaks += len(_scan_text_leaks(summary.get("title")))
+                                thread_ref = summary.get("thread_ref")
+                                if thread_ref and time.monotonic() < src_deadline:
+                                    prepared, to3 = _drain_bounded(
+                                        core._read(thread_ref, "all", "", "", 20, 40000, actor, "local"),
+                                        src_deadline,
+                                    )
+                                    if to3:
+                                        timed_out = True
+                                        break
+                                    if isinstance(prepared, dict):
+                                        for ent in (prepared.get("entries") or ()):
+                                            txt = ent.get("text") if isinstance(ent, dict) else getattr(ent, "text", None)
+                                            if isinstance(txt, str):
+                                                redaction_leaks += len(_scan_text_leaks(txt))
+                                                bodies_scanned += 1
+                                if bodies_scanned > 0:
+                                    break
+                            if to2:
+                                timed_out = True
+                                break
+                        except AccessError as exc:
+                            if exc.code not in ("unauthorized", "scope_revoked"):
+                                saw_unavailable = True
+                            continue
+
+                total_scanned_bodies += bodies_scanned
+                if bodies_scanned > 0:
+                    sample_state = "inspected"
+                elif timed_out:
+                    sample_state = "timed_out"
+                elif saw_unavailable:
+                    sample_state = "unavailable"
+                else:
+                    sample_state = "absent"
+                source_sample_states[source_id] = sample_state
+                history_notes[source_id] = {
+                    "state": sample_state,
+                    "sampled_thread": (sample_state == "inspected" and bodies_scanned > 0),
+                    "scanned_message_bodies": bodies_scanned,
+                    "title_scanned": title_scanned,
+                    "bounded_timeout": timed_out,
+                }
+
+        # 3. Negative security checks (never mutates live serving-v2 or live v1 configs!)
         negative_passed = []
         # 3a. unauthorized_project_isolation
         try:
@@ -1703,53 +2347,165 @@ def main():
         if excl_ok:
             negative_passed.append("private_exclude_isolation")
 
-        # 3c. revocation_and_denied_threads (on isolated temp clone, NEVER live serving-v2!)
+        # 3c. revocation_and_denied_threads: real positive-before / negative-after in isolated synthetic fixture (P1-04)
         rev_ok = False
-        if mode == "v2" and policy_doc is not None:
-            clone_dir = tmp_root / "policy-clone"
-            clone_dir.mkdir(mode=0o700)
-            clone_store = clone_dir / "generations-state"
-            clone_desc = clone_dir / "policy.json"
-            from copy import deepcopy
+        import sqlite3
+        rev_root = tmp_root / "rev-fixture"
+        rev_root.mkdir(mode=0o700)
+        os.chmod(rev_root, 0o700)
+        rev_proj = rev_root / "proj"
+        rev_proj.mkdir(mode=0o700)
+        (rev_proj / "hello.txt").write_text("positive before revoke\n", encoding="utf-8")
+        rev_codex = rev_root / "codex"
+        (rev_codex / "sessions").mkdir(parents=True, mode=0o700)
+        os.chmod(rev_codex, 0o700)
+        synth_tid = "-".join(("11223344", "5566", "4777", "8888", "99aabbccddee"))
+        rollout_path = rev_codex / "sessions" / f"rollout-probe-{synth_tid}.jsonl"
+        ts_val = "2026-12-08T10:00:00+00:00"
+        rollout_path.write_text("\n".join([
+            json.dumps({"timestamp": ts_val, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(rev_proj), "timestamp": ts_val}}),
+            json.dumps({"timestamp": ts_val, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "positive before revoke user"}]}}),
+            json.dumps({"timestamp": ts_val, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "positive before revoke answer"}]}}),
+        ]) + "\n", encoding="utf-8")
+        with sqlite3.connect(rev_codex / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", (synth_tid, str(rollout_path), str(rev_proj), "Revocation Probe Thread", 100, 0))
+            db.commit()
+
+        if mode == "v2":
+            from peters_mcp.agent_history import AgentHistoryCore
             from peters_mcp.agent_history_admin import activate_preview, preview_activation, write_descriptor
             from peters_mcp.agent_history_generation import initialize_store
-            doc_mod = deepcopy(policy_doc)
-            # Keep at most first project (or synthetic) and add a synthetic denied_thread + revoke removed project
-            synth_root = tmp_root / "synth-keep"
-            synth_root.mkdir(mode=0o700)
-            (synth_root / "hello.txt").write_text("ok\n", encoding="utf-8")
-            doc_mod["projects"] = [{"id": "probe-kept", "name": "Probe Kept", "root": str(synth_root), "exclude": []}]
-            synthetic_denied_id = "-".join(("0" * 8, "0" * 4, "4000", "8000", "0" * 12))
-            for sdoc in doc_mod.get("sources", {}).values():
-                sdoc["denied_threads"] = sorted(set(list(sdoc.get("denied_threads") or []) + [synthetic_denied_id]))
-                sdoc["path_aliases"] = []
-                sdoc["exceptions"] = {}
-            prev, prev_sha = preview_activation(doc_mod, previous=None)
-            st = initialize_store(clone_store)
-            activate_preview(st, prev, prev_sha, initial=True)
-            write_descriptor(clone_desc, st)
-            cpol = AgentPolicy(clone_desc, mode="v2", read_only=True)
+            rev_store_dir = rev_root / "generations-state"
+            rev_desc = rev_root / "policy.json"
+            rev_scratch = rev_root / "rev-scratch"
+            rev_scratch.mkdir(mode=0o700)
+            os.chmod(rev_scratch, 0o700)
+            base_doc = {
+                "version": 2,
+                "projects": [{"id": "probe-rev-proj", "name": "Probe Rev", "root": str(rev_proj), "exclude": []}],
+                "sources": {
+                    "codex": {
+                        "adapter": "codex",
+                        "root": str(rev_codex),
+                        "format": "public-jsonl-stream-v4",
+                        "enabled": True,
+                        "instance_id": "probe-rev-codex",
+                        "denied_threads": [],
+                    }
+                },
+                "legacy_history": {"codex_home": str(rev_codex), "state_db": "state_5.sqlite", "tool_evidence": []},
+            }
+            p1, p1_sha = preview_activation(base_doc, previous=None)
+            st = initialize_store(rev_store_dir)
+            activate_preview(st, p1, p1_sha, initial=True)
+            write_descriptor(rev_desc, st)
+            cpol = AgentPolicy(rev_desc, mode="v2", read_only=True)
+            cpol.scratch = rev_scratch
+            cpol.scratch_identity = SourceRoot(rev_scratch).identity
+            cleg = None
             try:
                 ccat = Catalog.from_policy(cpol)
+                ccat.set_agent_history_policy(cpol)
+                cleg = HistoryAccess(catalog=ccat, unified_policy=cpol)
+                ccore = AgentHistoryCore(cpol, ccat, cleg, secrets.token_bytes(32))
+                rev_actor = secrets.token_hex(32)
+                # Phase A (Positive-before): file readable AND thread readable via public _read
+                pos_file = ccat.read_file(project_id="probe-rev-proj", path="hello.txt")
+                pos_scope = ccore._configuration("probe-rev-proj", rev_actor, "local")
+                pos_sess, _ = _drain_bounded(ccore._start_browse(pos_scope, "codex", ""), time.monotonic() + 5.0)
+                _drain_bounded(ccore._advance_browse(pos_sess, pos_scope, 1, page_seconds=3.0), time.monotonic() + 5.0)
+                pos_ref = pos_sess.rows[0][0]["thread_ref"] if (pos_sess and pos_sess.rows) else None
+                pos_read, _ = _drain_bounded(ccore._read(pos_ref, "all", "", "", 20, 40000, rev_actor, "local"), time.monotonic() + 5.0) if pos_ref else (None, False)
+                pos_texts = [e.get("text", "") for e in (pos_read.get("entries") or ())] if isinstance(pos_read, dict) else []
+                pos_ok = ("positive before revoke" in pos_file.get("text", "")) and any("positive before revoke" in t for t in pos_texts)
+
+                # Phase B (Negative-after: denied_threads): activate gen2 denying synth_tid -> read MUST fail & browse returns 0
+                doc_deny = json.loads(json.dumps(base_doc))
+                doc_deny["sources"]["codex"]["denied_threads"] = [synth_tid]
+                p2, p2_sha = preview_activation(doc_deny, previous=cpol.snapshot())
+                activate_preview(st, p2, p2_sha)
+                deny_blocked = False
                 try:
-                    ccat.list_files(project_id="probe-revoked-old")
+                    _drain_bounded(ccore._read(pos_ref, "all", "", "", 20, 40000, rev_actor, "local"), time.monotonic() + 5.0)
                 except AccessError:
-                    entries, _ = cpol.config()
-                    if all(synthetic_denied_id in s.denied for s in entries.values()):
-                        rev_ok = True
+                    deny_scope = ccore._configuration("probe-rev-proj", rev_actor, "local")
+                    deny_sess, _ = _drain_bounded(ccore._start_browse(deny_scope, "codex", ""), time.monotonic() + 5.0)
+                    _drain_bounded(ccore._advance_browse(deny_sess, deny_scope, 1, page_seconds=2.0), time.monotonic() + 5.0)
+                    deny_blocked = (deny_sess is not None and len(deny_sess.rows) == 0)
+
+                # Phase C (Negative-after: project revocation): activate gen3 removing project -> file read MUST fail
+                doc_rev = json.loads(json.dumps(doc_deny))
+                doc_rev["projects"] = []
+                p3, p3_sha = preview_activation(doc_rev, previous=cpol.snapshot())
+                activate_preview(st, p3, p3_sha)
+                proj_revoked = False
+                try:
+                    ccat.read_file(project_id="probe-rev-proj", path="hello.txt")
+                except AccessError:
+                    proj_revoked = True
+                rev_ok = bool(pos_ok and deny_blocked and proj_revoked)
             finally:
+                if cleg is not None:
+                    try:
+                        cleg.close()
+                    except Exception:
+                        pass
                 cpol.store.locations.close()
         else:
-            # v1 temp clone check
-            synth_root = tmp_root / "synth-v1"
-            synth_root.mkdir(mode=0o700)
-            v1_cfg = tmp_root / "v1-projects.json"
-            v1_cfg.write_text(json.dumps({"projects": [{"id": "probe-kept", "name": "Probe", "root": str(synth_root)}]}), encoding="utf-8")
-            ccat = Catalog.from_config(v1_cfg)
+            # v1 positive-before / negative-after in isolated temp fixture
+            v1_proj_cfg = rev_root / "v1-projects.json"
+            v1_hist_cfg = rev_root / "v1-history.json"
+            v1_proj_cfg.write_text(json.dumps({"projects": [{"id": "probe-rev-proj", "name": "Probe Rev", "root": str(rev_proj)}]}), encoding="utf-8")
+            v1_hist_cfg.write_text(json.dumps({
+                "version": 2,
+                "codex_home": str(rev_codex),
+                "state_db": "state_5.sqlite",
+                "inherit_projects": True,
+                "threads": [],
+                "denied_threads": [],
+            }), encoding="utf-8")
+            ccat = Catalog.from_config(v1_proj_cfg)
+            cleg = HistoryAccess(v1_hist_cfg, ccat.projects, catalog=ccat)
             try:
-                ccat.list_files(project_id="probe-revoked-old")
-            except AccessError:
-                rev_ok = True
+                pos_file = ccat.read_file(project_id="probe-rev-proj", path="hello.txt")
+                pos_found = cleg.find_codex_threads(query="", project_id="probe-rev-proj", limit=5)
+                pos_read = cleg.read_codex_thread(thread_id=synth_tid, limit=20)
+                pos_texts = [e.get("text", "") for e in (pos_read.get("entries") or ())]
+                pos_ok = ("positive before revoke" in pos_file.get("text", "")) and bool(pos_found.get("threads")) and any("positive before revoke" in t for t in pos_texts)
+
+                # Negative-after (denied_threads)
+                v1_hist_cfg.write_text(json.dumps({
+                    "version": 2,
+                    "codex_home": str(rev_codex),
+                    "state_db": "state_5.sqlite",
+                    "inherit_projects": True,
+                    "threads": [],
+                    "denied_threads": [synth_tid],
+                }), encoding="utf-8")
+                deny_blocked = False
+                try:
+                    cleg.read_codex_thread(thread_id=synth_tid, limit=20)
+                except AccessError:
+                    deny_blocked = True
+
+                # Negative-after (project revocation: remove probe-rev-proj while keeping another authorized project)
+                other_proj = rev_root / "other-proj"
+                other_proj.mkdir(mode=0o700, exist_ok=True)
+                v1_proj_cfg.write_text(json.dumps({"projects": [{"id": "other-proj", "name": "Other", "root": str(other_proj)}]}), encoding="utf-8")
+                ccat2 = Catalog.from_config(v1_proj_cfg)
+                proj_revoked = False
+                try:
+                    ccat2.read_file(project_id="probe-rev-proj", path="hello.txt")
+                except AccessError:
+                    proj_revoked = True
+                rev_ok = bool(pos_ok and deny_blocked and proj_revoked)
+            finally:
+                try:
+                    cleg.close()
+                except Exception:
+                    pass
+
         if rev_ok:
             negative_passed.append("revocation_and_denied_threads")
 
@@ -1766,9 +2522,12 @@ def main():
             "mode": mode,
             "policy_digest": policy_digest,
             "projects_checked": len(projects),
+            "project_roots": [p.get("root") for p in projects if isinstance(p.get("root"), str)],
             "sha_checks": sha_checks,
             "sources_checked": sources_checked,
             "history_notes": history_notes,
+            "source_sample_states": source_sample_states,
+            "scanned_message_bodies": total_scanned_bodies,
             "redaction_leaks_found": redaction_leaks,
             "negative_checks_passed": sorted(negative_passed),
         }))
@@ -2023,19 +2782,31 @@ if __name__ == "__main__":
 
 
 def _select_same_volume_sandbox_parent(reference_dir: Path, forbidden_roots: list[Path]) -> Path:
-    """Choose a canonical temp parent on the same volume as reference_dir and outside all forbidden roots."""
-    ref_dev = reference_dir.resolve().stat().st_dev
+    """Choose a verified same-volume writable parent outside ALL forbidden roots; fail closed if none qualifies (P2-03)."""
+    ref_resolved = reference_dir.resolve()
+    ref_dev = ref_resolved.stat().st_dev
     candidates = [Path("/private/tmp"), Path(tempfile.gettempdir())]
+    seen: set[Path] = set()
     for cand in candidates:
-        if cand.is_dir():
-            rc = cand.resolve()
-            try:
-                if rc.stat().st_dev == ref_dev and not any(paths_overlap(rc, fr) for fr in forbidden_roots):
-                    return rc
-            except OSError:
-                continue
-    fallback = Path(tempfile.gettempdir()).resolve()
-    return fallback
+        if not cand.is_dir():
+            continue
+        rc = cand.resolve()
+        if rc in seen:
+            continue
+        seen.add(rc)
+        try:
+            st = rc.stat()
+            if (
+                st.st_dev == ref_dev
+                and os.access(rc, os.W_OK | os.X_OK)
+                and not any(paths_overlap(rc, fr) for fr in forbidden_roots)
+            ):
+                return rc
+        except OSError:
+            continue
+    raise RuntimeError(
+        f"probe_b2_unavailable:no_same_volume_isolated_parent (ref_dev={ref_dev}, reference_dir={ref_resolved})"
+    )
 
 
 def run_probe_b1(
@@ -2081,10 +2852,12 @@ def run_probe_b2(
     reference_dir: Path,
     manifest: dict[str, Any] | None = None,
     env_overrides: dict[str, str] | None = None,
+    extra_forbidden_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     tier = determine_host_tool_tier(server_argv, runtime_dir)
     expected_server_name = (env_overrides or {}).get("PETERS_MCP_SERVER_NAME") or DEFAULT_SERVER_NAME
-    sandbox_parent = _select_same_volume_sandbox_parent(reference_dir, [runtime_dir.resolve()])
+    forbidden = [runtime_dir.resolve(), *(Path(p).resolve() for p in (extra_forbidden_roots or ()) if p)]
+    sandbox_parent = _select_same_volume_sandbox_parent(reference_dir, forbidden)
     proc = subprocess.run(
         [
             str(python_bin),
@@ -2136,10 +2909,12 @@ def probe_external_https(
     timeout: float = 8.0,
     opener=urllib.request.urlopen,
 ) -> dict[str, Any]:
-    """Verify public https://<hostname>/mcp returns HTTP 401 and OAuth metadata, honoring HTTPS_PROXY with retry."""
+    """Verify public https://<hostname>/mcp returns HTTP 401 AND valid RFC 9728 OAuth metadata (P2-04)."""
     mcp_url = f"https://{public_hostname}/mcp"
     meta_url = f"https://{public_hostname}/.well-known/oauth-protected-resource"
     last_err: Exception | None = None
+    last_mcp_401_ok = False
+    last_oauth_ok = False
     with timing.phase("external_https_probe"), timing.external_wait("public_https_probe"):
         for attempt in range(attempts):
             try:
@@ -2155,34 +2930,59 @@ def probe_external_https(
                         status = getattr(resp, "status", 200)
                 except urllib.error.HTTPError as exc:
                     status = exc.code
-                if status != 401:
+                mcp_401_ok = (status == 401)
+                last_mcp_401_ok = mcp_401_ok
+                if not mcp_401_ok:
                     raise RuntimeError(f"Expected HTTP 401 on {mcp_url}, got HTTP {status}")
 
-                meta_ok = False
+                oauth_discovery_ok = False
                 for murl in (f"{meta_url}/mcp", meta_url):
                     try:
                         mreq = urllib.request.Request(
                             murl, headers={"Accept": "application/json", "User-Agent": _DEFAULT_USER_AGENT}
                         )
                         with opener(mreq, timeout=timeout) as mresp:
-                            doc = json.loads(mresp.read().decode("utf-8", errors="replace"))
-                            if isinstance(doc, dict) and isinstance(doc.get("authorization_servers"), list):
-                                meta_ok = True
+                            mstatus = getattr(mresp, "status", 200)
+                            if mstatus != 200:
+                                continue
+                            doc = json.loads(mresp.read(65536).decode("utf-8", errors="replace"))
+                            auth_srvs = doc.get("authorization_servers") if isinstance(doc, dict) else None
+                            if (
+                                isinstance(auth_srvs, list)
+                                and auth_srvs
+                                and all(isinstance(s, str) and s.startswith("https://") for s in auth_srvs)
+                            ):
+                                oauth_discovery_ok = True
                                 break
                     except Exception:
                         continue
+                last_oauth_ok = oauth_discovery_ok
+                if not oauth_discovery_ok:
+                    raise ExternalHttpsProbeError(
+                        f"External OAuth protected-resource discovery failed for {mcp_url} "
+                        "(mcp_401_ok=True, oauth_discovery_ok=False)",
+                        mcp_401_ok=True,
+                        oauth_discovery_ok=False,
+                    )
                 return {
                     "ok": True,
+                    "mcp_401_ok": True,
+                    "oauth_discovery_ok": True,
+                    "oauth_metadata_ok": True,
                     "mcp_url": mcp_url,
                     "unauthenticated_status": status,
-                    "oauth_metadata_ok": meta_ok,
                     "attempts": attempt + 1,
                 }
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 < attempts:
                     time.sleep(0.4 * (2 ** attempt))
-    raise RuntimeError(f"External HTTPS 401 probe failed for {mcp_url} after {attempts} attempts: {last_err}")
+    raise ExternalHttpsProbeError(
+        f"External HTTPS probe failed for {mcp_url} after {attempts} attempts "
+        f"(mcp_401_ok={last_mcp_401_ok}, oauth_discovery_ok={last_oauth_ok}): {last_err}",
+        mcp_401_ok=last_mcp_401_ok,
+        oauth_discovery_ok=last_oauth_ok,
+    )
 
 
 def write_host_probe_attestation(
@@ -2198,12 +2998,23 @@ def write_host_probe_attestation(
     external_https_ok: bool,
     tunnel_pid_preserved: bool,
     policy_preserved_untouched: bool,
+    external_mcp_401_ok: bool | None = None,
+    external_oauth_discovery_ok: bool | None = None,
 ) -> Path:
-    """Write signed local Layer B attestation (0600, with_self_sha256) matching contract #19 §3."""
+    """Write signed local Layer B attestation (0600, with_self_sha256) preserving P1-04 & P2-04 fields."""
+    raw_states = probe_b1.get("source_sample_states")
+    source_sample_states = (
+        {str(k): str(v) for k, v in raw_states.items()}
+        if isinstance(raw_states, dict)
+        else {}
+    )
+    scanned_bodies = int(probe_b1.get("scanned_message_bodies") or 0)
     all_passed = bool(
         probe_b1.get("ok")
         and probe_b2.get("ok")
         and external_https_ok
+        and (external_mcp_401_ok is not False)
+        and (external_oauth_discovery_ok is not False)
         and tunnel_pid_preserved
         and policy_preserved_untouched
         and int(probe_b1.get("redaction_leaks_found", 1)) == 0
@@ -2219,6 +3030,8 @@ def write_host_probe_attestation(
         "probe_b1_ok": bool(probe_b1.get("ok")),
         "probe_b2_ok": bool(probe_b2.get("ok")),
         "external_https_401_ok": bool(external_https_ok),
+        "external_mcp_401_ok": external_mcp_401_ok,
+        "external_oauth_discovery_ok": external_oauth_discovery_ok,
         "tunnel_pid_preserved": bool(tunnel_pid_preserved),
         "policy_preserved_untouched": bool(policy_preserved_untouched),
         "tool_tier": str(probe_b2.get("tier") or "14"),
@@ -2226,6 +3039,8 @@ def write_host_probe_attestation(
         "observed_tool_schema_digest": probe_b2.get("observed_tool_schema_digest"),
         "projects_checked": int(probe_b1.get("projects_checked") or 0),
         "sources_checked": list(probe_b1.get("sources_checked") or []),
+        "source_sample_states": source_sample_states,
+        "scanned_message_bodies": scanned_bodies,
         "redaction_leaks_found": int(probe_b1.get("redaction_leaks_found") or 0),
         "negative_checks_passed": list(probe_b1.get("negative_checks_passed") or []),
         "all_passed": all_passed,
@@ -2510,6 +3325,36 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
         if paths_overlap(state_dir, output_dir):
             raise RuntimeError(f"Boundary violation: state_dir {state_dir} overlaps output_dir {output_dir}")
 
+        launch_agents_dir = (
+            Path(args.launch_agents_dir).expanduser().resolve()
+            if args.launch_agents_dir
+            else (Path.home() / "Library" / "LaunchAgents")
+        )
+        origin_label = args.origin_label or DEFAULT_ORIGIN_LABEL
+        tunnel_label = args.tunnel_label or DEFAULT_TUNNEL_LABEL
+        origin_plist_path = launch_agents_dir / f"{origin_label}.plist"
+
+        # P1-07: Refuse repeat `install` over an existing installation BEFORE any disk/link/plist mutation!
+        existing_artifacts = [
+            str(p)
+            for p in (
+                private_dir / "access.local.json",
+                private_dir / "host-profile.local.json",
+                private_dir / "serving-v2" / "policy.json",
+                private_dir / "serving-v2" / "generations-state",
+                private_dir / "original-files.local.json",
+                runtime_parent / "current",
+                runtime_parent / "manifest.json",
+                origin_plist_path,
+            )
+            if os.path.lexists(p)
+        ]
+        if existing_artifacts:
+            raise RuntimeError(
+                f"Refusing repeat install: existing installation artifacts detected ({', '.join(existing_artifacts[:4])}). "
+                "Use `upgrade` to update an existing host or specify a fresh --base-dir / --origin-label."
+            )
+
         if args.dry_run:
             return {
                 "ok": True,
@@ -2525,20 +3370,29 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
                 "timing": timing.to_dict(),
             }
 
-    # Ensure base directories
-    ensure_private_dir(base_dir, 0o700)
-    ensure_private_dir(private_dir, 0o700)
-    ensure_private_dir(state_dir, 0o700)
-    ensure_private_dir(output_dir, 0o700)
-    if created_starter_project:
-        starter_root = Path(projects[0]["root"])
-        starter_root.mkdir(parents=True, exist_ok=True)
-        readme = starter_root / "README.md"
-        if not readme.exists():
-            readme.write_text("# Peters MCP Starter Project\n\nInitial connection test document.\n", encoding="utf-8")
+    # P2-09: Provision isolated .venv BEFORE offline/fallback local source build so clean consumers
+    # with zero preinstalled third-party packages can build and probe tool schemas offline.
+    active_python: Path = python_input
+    pre_staged_req_sha: str | None = None
+    if not args.skip_venv and (args.offline or args.candidate_dir is None):
+        ver_dir = release_entry.get("version_dir")
+        repo_req_lock = (repo_dir / ver_dir / "requirements.lock") if isinstance(ver_dir, str) else None
+        if repo_req_lock is not None and repo_req_lock.is_file() and not repo_req_lock.is_symlink():
+            ensure_private_dir(base_dir, 0o700)
+            with timing.phase("venv_sync"):
+                active_python = stage_venv(
+                    base_dir / ".venv",
+                    python_input,
+                    repo_req_lock,
+                    timing=timing,
+                    wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
+                )
+            pre_staged_req_sha = sha256_bytes(repo_req_lock.read_bytes())
 
-    # Stage & verify release bundle
-    tmp_stage = Path(tempfile.mkdtemp(prefix="peters-install-stage-", dir=str(private_dir)))
+    # Stage & authenticate release bundle (including P1-01 3-tier tool_schema_digests auth) in an
+    # isolated temp dir BEFORE creating runtime/current, releases/, private configs, or LaunchAgent plist!
+    stage_parent = Path("/private/tmp") if Path("/private/tmp").is_dir() else None
+    tmp_stage = Path(tempfile.mkdtemp(prefix="peters-install-stage-", dir=str(stage_parent) if stage_parent else None))
     os.chmod(tmp_stage, 0o700)
     try:
         with timing.phase("stage_and_verify"):
@@ -2546,7 +3400,7 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
                 repo_dir=repo_dir,
                 release_entry=release_entry,
                 staging_root=tmp_stage,
-                python_bin=python_input,
+                python_bin=active_python,
                 timing=timing,
                 offline=bool(args.offline),
                 candidate_dir=Path(args.candidate_dir) if args.candidate_dir else None,
@@ -2554,11 +3408,43 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
                 opener=opener,
             )
             manifest = staged["manifest"]
+
+        # Venv creation (skip if already staged with identical requirements.lock SHA-256 above)
+        req_lock = staged["bundle_dir"].resolve() / "requirements.lock"
+        bundle_req_sha = sha256_bytes(req_lock.read_bytes()) if req_lock.is_file() else None
+        if not args.skip_venv and (pre_staged_req_sha is None or pre_staged_req_sha != bundle_req_sha):
+            ensure_private_dir(base_dir, 0o700)
+            with timing.phase("venv_sync"):
+                active_python = stage_venv(
+                    base_dir / ".venv",
+                    python_input,
+                    req_lock,
+                    timing=timing,
+                    wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
+                )
+        active_python_str = _normalize_preserved_path(active_python)
+
+        # P1-01: Authenticate all 3 tiers ({14,18,27}) of tool_schema_digests BEFORE any host/runtime/config mutations!
+        with timing.phase("stage_and_verify"):
+            _verify_tool_schema_digests_3tier(staged["bundle_dir"].resolve(), manifest, active_python)
+
+            # Now safe to create base/private directories and materialize verified release layout
+            ensure_private_dir(base_dir, 0o700)
+            ensure_private_dir(private_dir, 0o700)
+            ensure_private_dir(state_dir, 0o700)
+            ensure_private_dir(output_dir, 0o700)
+            if created_starter_project:
+                starter_root = Path(projects[0]["root"])
+                starter_root.mkdir(parents=True, exist_ok=True)
+                readme = starter_root / "README.md"
+                if not readme.exists():
+                    readme.write_text("# Peters MCP Starter Project\n\nInitial connection test document.\n", encoding="utf-8")
+
             use_immutable = supports_work_dir_env(staged["bundle_dir"], manifest)
             if use_immutable:
                 release_dir, manifest = stage_immutable_release(staged["bundle_dir"], releases_root, target_ver)
                 ensure_private_dir(runtime_parent, 0o700)
-                ensure_private_dir(runtime_work, 0o700)
+                ensure_canonical_private_work_dir(runtime_parent.resolve() / "work")
                 runtime_current = runtime_parent / "current"
                 atomic_swap_symlink(runtime_current, release_dir)
                 profile_runtime_dir = _normalize_preserved_path(runtime_current)
@@ -2566,27 +3452,12 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
             else:
                 # Fallback clean writable layout for <= v0.6.5
                 ensure_private_dir(runtime_parent, 0o700)
-                ensure_private_dir(runtime_work, 0o700)
+                ensure_canonical_private_work_dir(runtime_parent.resolve() / "work")
                 manifest = sync_legacy_payload(staged["bundle_dir"], runtime_parent)
                 profile_runtime_dir = _normalize_preserved_path(runtime_parent)
                 live_runtime_resolved = runtime_parent.resolve()
     finally:
         remove_tree_safe(tmp_stage)
-
-    # Venv creation
-    with timing.phase("venv_sync"):
-        if args.skip_venv:
-            active_python = python_input
-        else:
-            req_lock = live_runtime_resolved / "requirements.lock"
-            active_python = stage_venv(
-                base_dir / ".venv",
-                python_input,
-                req_lock,
-                timing=timing,
-                wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
-            )
-    active_python_str = _normalize_preserved_path(active_python)
 
     # Private configs, starter v2 policy, starter file config, host profile, and LaunchAgent plist
     access_path = private_dir / "access.local.json"
@@ -2614,15 +3485,7 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
         policy_descriptor=policy_descriptor,
     )
 
-    launch_agents_dir = (
-        Path(args.launch_agents_dir).expanduser().resolve()
-        if args.launch_agents_dir
-        else (Path.home() / "Library" / "LaunchAgents")
-    )
     launch_agents_dir.mkdir(parents=True, exist_ok=True)
-    origin_label = args.origin_label or DEFAULT_ORIGIN_LABEL
-    tunnel_label = args.tunnel_label or DEFAULT_TUNNEL_LABEL
-    origin_plist_path = launch_agents_dir / f"{origin_label}.plist"
     entry_script = str(Path(profile_runtime_dir) / "run_release.py")
     plist_doc = build_origin_plist(
         label=origin_label,
@@ -2701,11 +3564,18 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
             reference_dir=base_dir,
             manifest=manifest,
             env_overrides=plist_env,
+            extra_forbidden_roots=[Path(p) for p in (probe_b1.get("project_roots") or ())],
         )
 
     # External HTTPS probe only when a real non-placeholder hostname is given and not skipped
     is_placeholder_host = hostname.endswith(".example.com") or aud == ("0" * 64)
-    ext_https_info: dict[str, Any] = {"skipped": True, "reason": "placeholder_or_skipped"}
+    ext_https_info: dict[str, Any] = {
+        "skipped": True,
+        "ok": False,
+        "mcp_401_ok": None,
+        "oauth_discovery_ok": None,
+        "reason": "placeholder_or_skipped",
+    }
     if not args.skip_external_https and not args.no_launchd and not is_placeholder_host:
         ext_https_info = probe_external_https(hostname, timing=timing, opener=opener)
 
@@ -2731,6 +3601,8 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
                 external_https_ok=bool(ext_https_info.get("ok")),
                 tunnel_pid_preserved=True,
                 policy_preserved_untouched=True,
+                external_mcp_401_ok=ext_https_info.get("mcp_401_ok"),
+                external_oauth_discovery_ok=ext_https_info.get("oauth_discovery_ok"),
             )
 
     next_steps = [
@@ -2883,7 +3755,27 @@ def _sync_git_main(repo_dir: Path, timing: TimingTracker) -> dict[str, Any]:
             f"git merge --ff-only origin/main failed in {repo_dir}: {(ff.stderr or ff.stdout).strip()}. "
             "Reconcile local commits on main or pass --skip-git-sync."
         )
-    return {"synced": True, "branch": branch}
+    # P2-05: verify post-sync HEAD matches fetched origin/main (reject local main ahead of origin/main!)
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    origin_proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "origin/main"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    origin_sha = origin_proc.stdout.strip() if origin_proc.returncode == 0 else ""
+    if not head_sha or not origin_sha or head_sha != origin_sha:
+        raise RuntimeError(
+            f"Local 'main' HEAD ({head_sha[:12] or 'unknown'}) does not match fetched origin/main "
+            f"({origin_sha[:12] or 'unknown'}); push/reset local commits or pass --skip-git-sync."
+        )
+    return {"synced": True, "branch": branch, "head_commit": head_sha}
 
 
 def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
@@ -3055,9 +3947,10 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                 else "major_tier2"
             )
 
-            # Verify candidate --check with current python (unless deps changed — then after venv_sync!)
+            # Verify candidate --check and 3-tier tool_schema_digests with current python (unless deps changed — then after venv_sync!)
             check_res = None
             if not deps_changed:
+                _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, python_bin)
                 check_res = run_candidate_check(staged_release_dir, plist_argv, python_bin, env_overrides=plist_env)
 
         if args.dry_run:
@@ -3096,40 +3989,89 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                     wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
                 )
                 updated_plist_doc = _update_plist_python(plist_doc, _normalize_preserved_path(new_python_bin))
+                _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, new_python_bin)
                 check_res = run_candidate_check(
                     staged_release_dir, updated_plist_doc["ProgramArguments"], new_python_bin, env_overrides=plist_env
                 )
 
-        # 5. Cutover swap
+        # 5 & 6. Full Atomic Transaction Boundary (cutover_swap + restart + Layer B + ops refresh)
+        # Wrapped in Automatic Rollback Guard (P1-05) + Atomic Rollback Unit persistence (P1-06)!
         orig_profile = dict(profile)
+        orig_profile_bytes = profile_path.read_bytes()
         previous_link_path = runtime_link_path.parent / "previous"
-        with timing.phase("cutover_swap"):
-            if layout == "immutable_symlink":
-                atomic_swap_symlink(previous_link_path, current_resolved)
-                atomic_swap_symlink(runtime_link_path, staged_release_dir)
-                active_resolved = staged_release_dir.resolve()
-            else:
-                sync_legacy_payload(staged_release_dir, runtime_link_path)
-                active_resolved = runtime_link_path.resolve()
-                profile["rollback_dir"] = str(rollback_bundle_dir.resolve())
-                atomic_write_json(profile_path, profile, mode=0o600)
+        orig_previous_target: str | None = (
+            os.readlink(previous_link_path)
+            if (layout == "immutable_symlink" and os.path.islink(previous_link_path))
+            else None
+        )
+        rollback_unit_path = private_dir / "last-upgrade-rollback-unit.json"
+        rollback_plist_bak_path = private_dir / "rollback-origin.plist.bak"
+        orig_rb_unit_bytes = rollback_unit_path.read_bytes() if rollback_unit_path.is_file() else None
+        orig_rb_plist_bak_bytes = rollback_plist_bak_path.read_bytes() if rollback_plist_bak_path.is_file() else None
 
-            if plist_changed:
-                atomic_write_bytes(origin_plist_path, plistlib.dumps(updated_plist_doc), mode=0o600)
-                profile["python_bin"] = _normalize_preserved_path(new_python_bin)
-                atomic_write_json(profile_path, profile, mode=0o600)
+        payload_mutated = False
+        previous_mutated = False
+        plist_mutated = False
+        profile_mutated = False
+        rb_unit_mutated = False
+        service_restarted = False
 
-        # 6. Restart, drain, security/policy parity, Split Layer B — wrapped in Automatic Rollback Guard!
         post_service: dict[str, Any] = {"skipped": skip_launchd}
         post_pid: int | None = None
         probe_b1: dict[str, Any] = {}
         probe_b2: dict[str, Any] = {}
-        ext_https_res: dict[str, Any] = {"skipped": True, "ok": False}
+        ext_https_res: dict[str, Any] = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
         active_argv = updated_plist_doc["ProgramArguments"]
 
         try:
+            with timing.phase("cutover_swap"):
+                # P1-06: Persist signed atomic rollback unit (code + prior python/venv + prior plist)
+                rb_unit_doc = with_self_sha256({
+                    "schema_version": 1,
+                    "recorded_at_utc": utc_iso(),
+                    "host_id": profile["host_id"],
+                    "layout": layout,
+                    "previous_fingerprint": current_fp,
+                    "previous_runtime_dir": str(rollback_bundle_dir.resolve()),
+                    "previous_python_bin": _normalize_preserved_path(python_bin),
+                    "previous_requirements_sha256": cur_req_sha,
+                    "previous_plist_backup_path": str(rollback_plist_bak_path),
+                    "previous_profile_runtime_dir": orig_profile.get("runtime_dir"),
+                    "previous_profile_rollback_dir": orig_profile.get("rollback_dir"),
+                    "target_fingerprint": cand_manifest["content_fingerprint"],
+                    "target_python_bin": _normalize_preserved_path(new_python_bin),
+                    "target_requirements_sha256": new_req_sha,
+                    "deps_changed": deps_changed,
+                    "plist_changed": plist_changed,
+                })
+                rb_unit_mutated = True
+                atomic_write_bytes(rollback_plist_bak_path, orig_plist_bytes, mode=0o600)
+                atomic_write_json(rollback_unit_path, rb_unit_doc, mode=0o600)
+
+                if layout == "immutable_symlink":
+                    previous_mutated = True
+                    atomic_swap_symlink(previous_link_path, current_resolved)
+                    payload_mutated = True
+                    atomic_swap_symlink(runtime_link_path, staged_release_dir)
+                    active_resolved = staged_release_dir.resolve()
+                else:
+                    payload_mutated = True
+                    sync_legacy_payload(staged_release_dir, runtime_link_path)
+                    active_resolved = runtime_link_path.resolve()
+                    profile["rollback_dir"] = str(rollback_bundle_dir.resolve())
+                    profile_mutated = True
+                    atomic_write_json(profile_path, profile, mode=0o600)
+
+                if plist_changed:
+                    plist_mutated = True
+                    atomic_write_bytes(origin_plist_path, plistlib.dumps(updated_plist_doc), mode=0o600)
+                    profile["python_bin"] = _normalize_preserved_path(new_python_bin)
+                    profile_mutated = True
+                    atomic_write_json(profile_path, profile, mode=0o600)
+
             if not skip_launchd:
                 with timing.phase("origin_restart_and_drain"):
+                    service_restarted = True
                     post_service = svc.restart_origin_and_verify(
                         label=origin_label,
                         plist_path=origin_plist_path,
@@ -3146,7 +4088,7 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                             f"Tunnel PID drift detected: pre={pre_tunnel_pid} post={post_tunnel_pid}"
                         )
 
-            # Split Layer B self-probe (B1 + B2 + external HTTPS 401)
+            # Split Layer B self-probe (B1 + B2 + external HTTPS 401 + OAuth discovery)
             with timing.phase("layer_b_probe_b1"):
                 probe_b1 = run_probe_b1(
                     runtime_dir=active_resolved,
@@ -3169,13 +4111,14 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                     reference_dir=base_dir,
                     manifest=cand_manifest,
                     env_overrides=plist_env,
+                    extra_forbidden_roots=[Path(p) for p in (probe_b1.get("project_roots") or ())],
                 )
 
             pub_host = _read_public_hostname(active_argv)
             if pub_host and not args.skip_external_https:
                 ext_https_res = probe_external_https(pub_host, timing=timing, opener=opener)
             elif args.skip_external_https:
-                ext_https_res = {"skipped": True, "ok": False}
+                ext_https_res = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
 
             # Write signed Layer B attestation bound to pre_sec_digest BEFORE single in-process ops refresh
             # so ops/inspect_host validates & embeds it in ONE pass (avoiding redundant 65-git inspect_host!).
@@ -3192,6 +4135,8 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                     external_https_ok=bool(ext_https_res.get("ok")),
                     tunnel_pid_preserved=True,
                     policy_preserved_untouched=True,
+                    external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
+                    external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
                 )
                 ops_res = call_ops_refresh(
                     profile,
@@ -3212,25 +4157,41 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                     )
 
         except Exception as cutover_exc:
-            # AUTOMATIC ROLLBACK GUARD
+            # AUTOMATIC ROLLBACK GUARD (P1-05): covers EVERY mutation from cutover_swap through ops_publish!
             rb_started = time.perf_counter()
             rb_service: dict[str, Any] = {"skipped": skip_launchd}
             rb_error: str | None = None
             try:
-                if layout == "immutable_symlink":
-                    atomic_swap_symlink(runtime_link_path, current_resolved)
-                else:
-                    sync_legacy_payload(rollback_bundle_dir, runtime_link_path)
-                if plist_changed:
+                if payload_mutated:
+                    if layout == "immutable_symlink":
+                        atomic_swap_symlink(runtime_link_path, current_resolved)
+                    else:
+                        sync_legacy_payload(rollback_bundle_dir, runtime_link_path)
+                if previous_mutated and layout == "immutable_symlink":
+                    if orig_previous_target is not None:
+                        _restore_raw_symlink(previous_link_path, orig_previous_target)
+                    elif os.path.lexists(previous_link_path):
+                        previous_link_path.unlink()
+                if plist_mutated:
                     atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
-                atomic_write_json(profile_path, orig_profile, mode=0o600)
+                if profile_mutated or profile_path.read_bytes() != orig_profile_bytes:
+                    atomic_write_bytes(profile_path, orig_profile_bytes, mode=0o600)
+                if rb_unit_mutated:
+                    if orig_rb_unit_bytes is not None:
+                        atomic_write_bytes(rollback_unit_path, orig_rb_unit_bytes, mode=0o600)
+                    elif os.path.lexists(rollback_unit_path):
+                        rollback_unit_path.unlink()
+                    if orig_rb_plist_bak_bytes is not None:
+                        atomic_write_bytes(rollback_plist_bak_path, orig_rb_plist_bak_bytes, mode=0o600)
+                    elif os.path.lexists(rollback_plist_bak_path):
+                        rollback_plist_bak_path.unlink()
 
                 # Never leave a passing probe attestation after failure
                 probe_att_path = output_dir / ".local-host-probe.json"
                 if probe_att_path.exists():
                     probe_att_path.unlink()
 
-                if not skip_launchd:
+                if not skip_launchd and (service_restarted or payload_mutated or plist_mutated):
                     # Within ThrottleInterval (10s) -> origin-only bootout+bootstrap avoids 10s throttle stall!
                     rb_service = svc.restart_origin_and_verify(
                         label=origin_label,
@@ -3297,7 +4258,14 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
         atomic_write_json(receipt_path, receipt, mode=0o600)
 
         if tier == "tier0_patch":
-            next_step = "Tier 0 patch complete: 0 manual Web prompts needed (consumer host auto-verified)."
+            if bool(ext_https_res.get("ok")) and bool(probe_b1.get("ok")) and bool(probe_b2.get("ok")):
+                next_step = "Tier 0 patch complete: 0 manual Web prompts needed (consumer host auto-verified)."
+            else:
+                next_step = (
+                    "Tier 0 patch complete (local probes passed, but external HTTPS 401 + OAuth discovery was "
+                    "not completed; attestation all_passed=false — run `verify` without --skip-external-https "
+                    "before treating this host as auto-verified)."
+                )
         elif tier == "tier1_core":
             next_step = (
                 f"Tier 1 core upgrade complete: run 1 fast-model Web canary prompt on changed domains "
@@ -3342,10 +4310,18 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
     svc = service or ServiceController(dry_run=bool(args.dry_run))
     profile_path = Path(args.profile).expanduser().resolve()
     profile = _load_profile_dict(profile_path)
+    orig_profile_bytes = profile_path.read_bytes()
+    orig_profile = dict(profile)
+    private_dir = profile_path.parent
     repo_dir = Path(profile["repo_dir"]).expanduser().resolve()
     releases_path = Path(args.releases).expanduser().resolve() if args.releases else (repo_dir / "RELEASES.json")
     runtime_link_path = Path(_normalize_preserved_path(profile["runtime_dir"]))
     layout = detect_layout(runtime_link_path)
+    base_dir = (
+        runtime_link_path.parent.parent
+        if layout == "immutable_symlink"
+        else runtime_link_path.parent
+    )
     python_bin = Path(_normalize_preserved_path(profile["python_bin"]))
     origin_plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
     origin_label = profile.get("origin_label")
@@ -3377,17 +4353,92 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
                 "use `rollback-legacy --rollback-dir ...` instead."
             )
 
+        before_resolved = runtime_link_path.resolve()
+        before_manifest: dict[str, Any] | None = None
         try:
-            before_fp = verify_payload(runtime_link_path.resolve(), ignore_top=("work",) if layout == "legacy_inplace" else ())["content_fingerprint"]
+            before_manifest = verify_payload(before_resolved, ignore_top=("work",) if layout == "legacy_inplace" else ())
+            before_fp = before_manifest["content_fingerprint"]
         except Exception:
             before_fp = None
 
+        cur_req_sha = requirements_sha256_of_bundle(before_resolved, before_manifest) if before_manifest else None
+        rb_req_sha = requirements_sha256_of_bundle(target_rb, rb_manifest)
+
+        orig_plist_bytes: bytes | None = None
+        orig_plist_doc: dict[str, Any] | None = None
         if origin_plist_path and origin_plist_path.is_file():
-            plist_doc = plistlib.loads(origin_plist_path.read_bytes())
-            plist_info = validate_origin_plist_doc(plist_doc, origin_plist_path)
-            policy_mode, policy_desc = _read_policy_descriptor(plist_info["argv"])
+            orig_plist_bytes = origin_plist_path.read_bytes()
+            orig_plist_doc = plistlib.loads(orig_plist_bytes)
+            validate_origin_plist_doc(orig_plist_doc, origin_plist_path)
+
+        # P1-06: Atomic rollback unit resolution (code + prior .venv/python_bin + prior plist + profile)
+        effective_python_bin = python_bin
+        effective_plist_doc = orig_plist_doc
+        restored_plist_bytes: bytes | None = None
+        unit_restored = False
+        rollback_unit_path = private_dir / "last-upgrade-rollback-unit.json"
+        if rollback_unit_path.is_file():
+            try:
+                rb_unit = json.loads(rollback_unit_path.read_text(encoding="utf-8"))
+            except Exception:
+                rb_unit = None
+            if (
+                isinstance(rb_unit, dict)
+                and verify_self_sha256(rb_unit)
+                and rb_unit.get("previous_fingerprint") == rb_manifest["content_fingerprint"]
+            ):
+                prev_py_raw = rb_unit.get("previous_python_bin")
+                prev_plist_raw = rb_unit.get("previous_plist_backup_path")
+                if not isinstance(prev_py_raw, str) or not Path(prev_py_raw).is_file():
+                    raise RuntimeError(
+                        f"Rollback unit previous_python_bin is missing: {prev_py_raw!r}; "
+                        "cannot atomically restore pre-upgrade interpreter."
+                    )
+                prev_py = Path(_normalize_preserved_path(prev_py_raw))
+                validate_python_312(prev_py)
+                if not isinstance(prev_plist_raw, str) or not Path(prev_plist_raw).is_file():
+                    raise RuntimeError(
+                        f"Rollback unit previous_plist_backup_path is missing: {prev_plist_raw!r}; "
+                        "cannot atomically restore pre-upgrade LaunchAgent plist."
+                    )
+                prev_plist_bytes = Path(prev_plist_raw).read_bytes()
+                prev_plist_doc = plistlib.loads(prev_plist_bytes)
+                validate_origin_plist_doc(prev_plist_doc, Path(prev_plist_raw))
+                if (prev_plist_doc.get("ProgramArguments") or [None])[0] != _normalize_preserved_path(prev_py):
+                    raise RuntimeError(
+                        "Rollback unit plist ProgramArguments[0] does not match previous_python_bin"
+                    )
+                effective_python_bin = prev_py
+                effective_plist_doc = prev_plist_doc
+                restored_plist_bytes = prev_plist_bytes
+                unit_restored = True
+
+        # Fail closed if rollback target requires a different dependency lock than current runtime and no matching unit/venv exists
+        if rb_req_sha and cur_req_sha and rb_req_sha != cur_req_sha and not unit_restored:
+            cand_venv_py = base_dir / f".venv-{rb_req_sha[:12]}" / "bin" / "python"
+            if cand_venv_py.is_file() and orig_plist_doc is not None:
+                validate_python_312(cand_venv_py)
+                effective_python_bin = cand_venv_py
+                effective_plist_doc = _update_plist_python(orig_plist_doc, _normalize_preserved_path(cand_venv_py))
+                restored_plist_bytes = plistlib.dumps(effective_plist_doc)
+                unit_restored = True
+            else:
+                raise RuntimeError(
+                    f"Rollback target requires requirements_sha256={rb_req_sha[:12]} (current={cur_req_sha[:12]}) "
+                    "and no matching rollback unit or matching .venv exists; refusing incompatible interpreter rollback."
+                )
+
+        if effective_plist_doc is not None:
+            eff_plist_info = validate_origin_plist_doc(effective_plist_doc, origin_plist_path or Path("origin.plist"))
+            policy_mode, policy_desc = _read_policy_descriptor(eff_plist_info["argv"])
             if policy_mode == "v2" and policy_desc is not None:
-                check_policy_decode(target_rb, policy_desc, python_bin)
+                check_policy_decode(target_rb, policy_desc, effective_python_bin)
+            run_candidate_check(
+                target_rb,
+                eff_plist_info["argv"],
+                effective_python_bin,
+                env_overrides=eff_plist_info["env"],
+            )
         pre_tunnel_pid = None if skip_launchd else svc.get_pid(tunnel_label)
 
     if args.dry_run:
@@ -3399,32 +4450,101 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
             "current_fingerprint": before_fp,
             "rollback_target": str(target_rb),
             "rollback_fingerprint": rb_manifest["content_fingerprint"],
+            "rollback_unit_available": unit_restored,
+            "effective_python_bin": _normalize_preserved_path(effective_python_bin),
             "timing": timing.to_dict(),
         }
 
-    with timing.phase("cutover_swap"):
-        if layout == "immutable_symlink":
-            atomic_swap_symlink(runtime_link_path, target_rb)
-            active_resolved = target_rb.resolve()
-        else:
-            sync_legacy_payload(target_rb, runtime_link_path)
-            active_resolved = runtime_link_path.resolve()
-
     svc_info: dict[str, Any] = {"skipped": skip_launchd}
-    if not skip_launchd and origin_label:
-        with timing.phase("origin_restart_and_drain"):
-            svc_info = svc.restart_origin_and_verify(
-                label=origin_label,
-                plist_path=origin_plist_path,
-                host=origin_host,
-                port=origin_port,
-                expected_runtime_dir=active_resolved,
-                expected_status=expected_http,
-                use_bootout_bootstrap=True,
+    payload_swapped = False
+    plist_swapped = False
+    profile_swapped = False
+    tmp_rb_backup: Path | None = None
+    legacy_before_backup: Path | None = None
+    try:
+        # P1-06: On legacy_inplace, snapshot pre-rollback runtime into an isolated backup BEFORE mutating
+        # so mid-rollback failure restores cleanly without self-overwriting runtime_link_path!
+        if layout == "legacy_inplace" and before_manifest is not None:
+            tmp_rb_backup = Path(tempfile.mkdtemp(prefix="peters-rb-before-", dir=str(private_dir)))
+            os.chmod(tmp_rb_backup, 0o700)
+            legacy_before_backup = tmp_rb_backup / "before"
+            copy_runtime_as_rollback_bundle(before_resolved, legacy_before_backup)
+
+        with timing.phase("cutover_swap"):
+            if layout == "immutable_symlink":
+                payload_swapped = True
+                atomic_swap_symlink(runtime_link_path, target_rb)
+                active_resolved = target_rb.resolve()
+            else:
+                payload_swapped = True
+                sync_legacy_payload(target_rb, runtime_link_path)
+                active_resolved = runtime_link_path.resolve()
+
+            if unit_restored:
+                if origin_plist_path is not None and restored_plist_bytes is not None:
+                    plist_swapped = True
+                    atomic_write_bytes(origin_plist_path, restored_plist_bytes, mode=0o600)
+                profile["python_bin"] = _normalize_preserved_path(effective_python_bin)
+                profile_swapped = True
+                atomic_write_json(profile_path, profile, mode=0o600)
+
+        if not skip_launchd and origin_label:
+            with timing.phase("origin_restart_and_drain"):
+                svc_info = svc.restart_origin_and_verify(
+                    label=origin_label,
+                    plist_path=origin_plist_path,
+                    host=origin_host,
+                    port=origin_port,
+                    expected_runtime_dir=active_resolved,
+                    expected_status=expected_http,
+                    use_bootout_bootstrap=True,
+                )
+                post_tunnel_pid = svc.get_pid(tunnel_label)
+                if pre_tunnel_pid is not None and post_tunnel_pid != pre_tunnel_pid:
+                    raise RuntimeError(f"Tunnel PID changed during rollback: pre={pre_tunnel_pid} post={post_tunnel_pid}")
+
+        # P1-06: Verify restored effective interpreter in BOTH profile and plist after swap/restart!
+        expected_py_str = _normalize_preserved_path(effective_python_bin)
+        reloaded_profile = _load_profile_dict(profile_path)
+        if _normalize_preserved_path(reloaded_profile.get("python_bin", "")) != expected_py_str:
+            raise RuntimeError(
+                f"Post-rollback profile python_bin mismatch: expected {expected_py_str!r}, got {reloaded_profile.get('python_bin')!r}"
             )
-            post_tunnel_pid = svc.get_pid(tunnel_label)
-            if pre_tunnel_pid is not None and post_tunnel_pid != pre_tunnel_pid:
-                raise RuntimeError(f"Tunnel PID changed during rollback: pre={pre_tunnel_pid} post={post_tunnel_pid}")
+        if origin_plist_path is not None and origin_plist_path.is_file():
+            reloaded_plist = plistlib.loads(origin_plist_path.read_bytes())
+            plist_py = (reloaded_plist.get("ProgramArguments") or [None])[0]
+            if not isinstance(plist_py, str) or _normalize_preserved_path(plist_py) != expected_py_str:
+                raise RuntimeError(
+                    f"Post-rollback plist ProgramArguments[0] mismatch: expected {expected_py_str!r}, got {plist_py!r}"
+                )
+    except Exception as rb_exc:
+        # Restore pre-rollback state if swap/restart/verification fails mid-rollback
+        try:
+            if payload_swapped:
+                if layout == "immutable_symlink":
+                    atomic_swap_symlink(runtime_link_path, before_resolved)
+                elif legacy_before_backup is not None and legacy_before_backup.is_dir():
+                    sync_legacy_payload(legacy_before_backup, runtime_link_path)
+            if plist_swapped and origin_plist_path is not None and orig_plist_bytes is not None:
+                atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
+            if profile_swapped:
+                atomic_write_bytes(profile_path, orig_profile_bytes, mode=0o600)
+            if not skip_launchd and origin_label:
+                svc.restart_origin_and_verify(
+                    label=origin_label,
+                    plist_path=origin_plist_path,
+                    host=origin_host,
+                    port=origin_port,
+                    expected_runtime_dir=before_resolved,
+                    expected_status=expected_http,
+                    use_bootout_bootstrap=True,
+                )
+        except Exception:
+            pass
+        raise RuntimeError(f"Rollback failed and reverted to prior state: {rb_exc}") from rb_exc
+    finally:
+        if tmp_rb_backup is not None:
+            remove_tree_safe(tmp_rb_backup)
 
     # Clear prior probe attestation since runtime changed
     att = Path(profile["output_dir"]).expanduser().resolve() / ".local-host-probe.json"
@@ -3445,6 +4565,10 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
         "layout": layout,
         "previous_fingerprint": before_fp,
         "active_fingerprint": rb_manifest["content_fingerprint"],
+        "rollback_unit_restored": unit_restored,
+        "plist_restored": plist_swapped,
+        "active_python_bin": _normalize_preserved_path(effective_python_bin),
+        "active_requirements_sha256": rb_req_sha,
         "policy_preserved_untouched": True,
         "service": svc_info,
     }
@@ -3456,6 +4580,10 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
         "layout": layout,
         "previous_fingerprint": before_fp,
         "active_fingerprint": rb_manifest["content_fingerprint"],
+        "rollback_unit_restored": unit_restored,
+        "plist_restored": plist_swapped,
+        "active_python_bin": _normalize_preserved_path(effective_python_bin),
+        "active_requirements_sha256": rb_req_sha,
         "receipt_path": str(receipt_path),
         "service": svc_info,
         "ops": {"ok": ops_res["ok"], "snapshot_seq": ops_res.get("snapshot_seq")},
@@ -3631,6 +4759,7 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
 
             if args.deep and manifest is not None and plist_doc is not None:
                 plist_env = dict(plist_doc.get("EnvironmentVariables") or {})
+                b1: dict[str, Any] | None = None
                 try:
                     with timing.phase("layer_b_probe_b1"):
                         b1 = run_probe_b1(
@@ -3639,7 +4768,11 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                             python_bin=py_path,
                             env_overrides=plist_env,
                         )
-                    add_check("layer_b_probe_b1", True, f"projects={b1['projects_checked']} leaks={b1['redaction_leaks_found']}")
+                    add_check(
+                        "layer_b_probe_b1",
+                        True,
+                        f"projects={b1['projects_checked']} bodies={b1.get('scanned_message_bodies', 0)} leaks={b1['redaction_leaks_found']}",
+                    )
                 except Exception as exc:
                     add_check("layer_b_probe_b1", False, str(exc))
                 try:
@@ -3651,6 +4784,7 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                             reference_dir=profile_path.parent if profile_path else resolved.parent,
                             manifest=manifest,
                             env_overrides=plist_env,
+                            extra_forbidden_roots=[Path(p) for p in ((b1 or {}).get("project_roots") or ())],
                         )
                     add_check("layer_b_probe_b2", True, f"tier={b2['tier']} tools={b2['tool_count']}")
                 except Exception as exc:
@@ -3660,9 +4794,19 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                 if pub_host and not args.skip_external_https:
                     try:
                         ext = probe_external_https(pub_host, timing=timing, opener=opener)
-                        add_check("external_https_401", True, f"{ext['mcp_url']} HTTP {ext['unauthenticated_status']}")
+                        add_check("external_mcp_401", bool(ext.get("mcp_401_ok")), f"{ext['mcp_url']} HTTP {ext['unauthenticated_status']}")
+                        add_check("external_oauth_discovery", bool(ext.get("oauth_discovery_ok")), f"{ext['mcp_url']} RFC 9728 metadata OK")
+                    except ExternalHttpsProbeError as exc:
+                        add_check("external_mcp_401", exc.mcp_401_ok, f"mcp_401_ok={exc.mcp_401_ok}", "Verify Cloudflare Tunnel & origin.")
+                        add_check(
+                            "external_oauth_discovery",
+                            exc.oauth_discovery_ok,
+                            str(exc),
+                            "Verify RFC 9728 /.well-known/oauth-protected-resource metadata & HTTPS_PROXY.",
+                        )
                     except Exception as exc:
-                        add_check("external_https_401", False, str(exc), "Verify Cloudflare Tunnel & HTTPS_PROXY.")
+                        add_check("external_mcp_401", False, str(exc), "Verify Cloudflare Tunnel & HTTPS_PROXY.")
+                        add_check("external_oauth_discovery", False, str(exc), "Verify RFC 9728 OAuth metadata.")
 
     all_ok = all(c["ok"] for c in checks)
     return {
@@ -3670,6 +4814,182 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
         "operation": "doctor",
         "checks": checks,
         "failed_count": sum(1 for c in checks if not c["ok"]),
+        "timing": timing.to_dict(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 5b: verify (Standalone Zero-Mutation Verification, P2-07)
+# ---------------------------------------------------------------------------
+
+def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
+    """Read-only verification of payload v2 auth, plist, live service binding, Split Layer B, and external HTTPS/OAuth."""
+    timing = TimingTracker("verify", scenario="noop")
+    svc = service or ServiceController(dry_run=True)
+    checks: list[dict[str, Any]] = []
+
+    def add_check(name: str, ok: bool, detail: str, hint: str = "") -> None:
+        item = {"check": name, "ok": ok, "detail": detail}
+        if not ok and hint:
+            item["hint"] = hint
+        checks.append(item)
+
+    profile_path = Path(args.profile).expanduser().resolve()
+    profile = _load_profile_dict(profile_path)
+    repo_dir = Path(profile["repo_dir"]).expanduser().resolve()
+    releases_path = Path(args.releases).expanduser().resolve() if args.releases else (repo_dir / "RELEASES.json")
+    runtime_link = Path(_normalize_preserved_path(profile["runtime_dir"]))
+    layout = detect_layout(runtime_link)
+    resolved = runtime_link.resolve()
+    py_path = Path(_normalize_preserved_path(profile["python_bin"]))
+    skip_launchd = bool(getattr(args, "skip_launchd", False))
+
+    matched_ver: str | None = None
+    matched_release_entry: dict[str, Any] | None = None
+    with timing.phase("sync_and_resolve"):
+        st = profile_path.stat()
+        add_check(
+            "profile_permissions",
+            (stat.S_IMODE(st.st_mode) & 0o077) == 0,
+            f"mode={oct(stat.S_IMODE(st.st_mode))}",
+            f"Run: chmod 600 \"{profile_path}\"",
+        )
+        releases_doc = load_releases_file(releases_path)
+        add_check("releases_json", True, str(releases_path))
+        ver = validate_python_312(py_path)
+        add_check("python_version", True, f"{py_path} ({ver[0]}.{ver[1]}.{ver[2]})")
+
+    manifest: dict[str, Any] | None = None
+    plist_doc: dict[str, Any] | None = None
+    with timing.phase("preflight"):
+        try:
+            manifest = verify_payload(
+                resolved,
+                ignore_top=("work",) if layout == "legacy_inplace" else (),
+                verify_tool_schemas_python=py_path,
+            )
+            for k, ent in releases_doc["releases"].items():
+                if ent.get("candidate_fingerprint") == manifest["content_fingerprint"]:
+                    matched_ver = k
+                    matched_release_entry = ent
+                    break
+            if matched_release_entry is not None:
+                _verify_manifest_against_release_entry(manifest, matched_release_entry)
+            add_check("runtime_payload", True, f"layout={layout} fp={manifest['content_fingerprint'][:12]}")
+        except Exception as exc:
+            add_check("runtime_payload", False, str(exc), "Re-run `upgrade --force` or `rollback`.")
+
+        plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
+        if plist_path and plist_path.is_file():
+            try:
+                plist_doc = plistlib.loads(plist_path.read_bytes())
+                plist_info = validate_origin_plist_doc(plist_doc, plist_path)
+                add_check("origin_plist", True, f"-B & ProcessType=Background verified ({plist_path.name})")
+                if layout == "immutable_symlink":
+                    env_w = (plist_doc.get("EnvironmentVariables") or {}).get("PETERS_MCP_WORK_DIR")
+                    add_check(
+                        "work_dir_env",
+                        bool(env_w),
+                        f"PETERS_MCP_WORK_DIR={env_w}",
+                        "Set PETERS_MCP_WORK_DIR via `migrate-layout`.",
+                    )
+                if manifest is not None:
+                    pmode, pdesc = _read_policy_descriptor(plist_info["argv"])
+                    if pmode == "v2" and pdesc is not None:
+                        check_policy_decode(resolved, pdesc, py_path)
+                        add_check("policy_decode", True, f"v2 descriptor verified ({pdesc.name})")
+                    run_candidate_check(resolved, plist_info["argv"], py_path, env_overrides=plist_info["env"])
+                    add_check("candidate_check", True, "--check exited 0")
+            except Exception as exc:
+                add_check("origin_plist_and_check", False, str(exc), "Inspect origin plist & run_release.py --check.")
+        else:
+            add_check("origin_plist", False, f"Missing plist: {plist_path}", "Run `install` first.")
+
+        if not skip_launchd:
+            pid = svc.get_pid(profile.get("origin_label"))
+            http_code = svc.check_http_loopback(
+                profile.get("origin_host", DEFAULT_ORIGIN_HOST),
+                int(profile.get("origin_port", DEFAULT_ORIGIN_PORT)),
+            )
+            expected_http = int(profile.get("expected_http_status", DEFAULT_EXPECTED_HTTP))
+            add_check("origin_service", bool(pid), f"pid={pid}", "Load origin LaunchAgent.")
+            add_check("loopback_http_401", http_code == expected_http, f"http={http_code}", "Check origin stderr log.")
+            if pid:
+                cwd = svc.get_live_cwd(pid)
+                add_check(
+                    "live_cwd_binding",
+                    bool(cwd and cwd.resolve() == resolved),
+                    f"cwd={cwd}",
+                    "Restart origin so live process binds to current runtime target.",
+                )
+
+    probe_b1: dict[str, Any] | None = None
+    probe_b2: dict[str, Any] | None = None
+    ext_res: dict[str, Any] = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
+    if manifest is not None and plist_doc is not None:
+        plist_env = dict(plist_doc.get("EnvironmentVariables") or {})
+        try:
+            with timing.phase("layer_b_probe_b1"):
+                probe_b1 = run_probe_b1(
+                    runtime_dir=resolved,
+                    server_argv=plist_doc["ProgramArguments"],
+                    python_bin=py_path,
+                    env_overrides=plist_env,
+                )
+            add_check(
+                "layer_b_probe_b1",
+                True,
+                f"projects={probe_b1['projects_checked']} bodies={probe_b1.get('scanned_message_bodies', 0)} leaks={probe_b1['redaction_leaks_found']}",
+            )
+        except Exception as exc:
+            add_check("layer_b_probe_b1", False, str(exc))
+
+        try:
+            with timing.phase("layer_b_probe_b2"):
+                probe_b2 = run_probe_b2(
+                    runtime_dir=resolved,
+                    server_argv=plist_doc["ProgramArguments"],
+                    python_bin=py_path,
+                    reference_dir=profile_path.parent,
+                    manifest=manifest,
+                    env_overrides=plist_env,
+                    extra_forbidden_roots=[Path(p) for p in ((probe_b1 or {}).get("project_roots") or ())],
+                )
+            add_check("layer_b_probe_b2", True, f"tier={probe_b2['tier']} tools={probe_b2['tool_count']}")
+        except Exception as exc:
+            add_check("layer_b_probe_b2", False, str(exc))
+
+        pub_host = _read_public_hostname(plist_doc["ProgramArguments"])
+        if pub_host and not args.skip_external_https:
+            try:
+                ext_res = probe_external_https(pub_host, timing=timing, opener=opener)
+                add_check("external_mcp_401", bool(ext_res.get("mcp_401_ok")), f"{ext_res['mcp_url']} HTTP {ext_res['unauthenticated_status']}")
+                add_check("external_oauth_discovery", bool(ext_res.get("oauth_discovery_ok")), f"{ext_res['mcp_url']} RFC 9728 metadata OK")
+            except ExternalHttpsProbeError as exc:
+                ext_res = {
+                    "ok": False,
+                    "mcp_401_ok": exc.mcp_401_ok,
+                    "oauth_discovery_ok": exc.oauth_discovery_ok,
+                    "error": str(exc),
+                }
+                add_check("external_mcp_401", exc.mcp_401_ok, f"mcp_401_ok={exc.mcp_401_ok}", "Verify Cloudflare Tunnel & origin.")
+                add_check("external_oauth_discovery", exc.oauth_discovery_ok, str(exc), "Verify RFC 9728 OAuth metadata & HTTPS_PROXY.")
+            except Exception as exc:
+                ext_res = {"ok": False, "mcp_401_ok": False, "oauth_discovery_ok": False, "error": str(exc)}
+                add_check("external_mcp_401", False, str(exc), "Verify Cloudflare Tunnel & HTTPS_PROXY.")
+                add_check("external_oauth_discovery", False, str(exc), "Verify RFC 9728 OAuth metadata.")
+
+    all_ok = all(c["ok"] for c in checks)
+    return {
+        "ok": all_ok,
+        "operation": "verify",
+        "host_id": profile["host_id"],
+        "layout": layout,
+        "active_version": matched_ver or (manifest.get("release_version") if manifest else None) or "custom",
+        "active_fingerprint": manifest["content_fingerprint"] if manifest else None,
+        "checks": checks,
+        "failed_count": sum(1 for c in checks if not c["ok"]),
+        "layer_b": {"probe_b1": probe_b1, "probe_b2": probe_b2, "external_https": ext_res},
         "timing": timing.to_dict(),
     }
 
@@ -3704,6 +5024,7 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
     base_dir = runtime_path.parent
     private_dir = profile_path.parent
     releases_root = base_dir / "releases"
+    # P1-10: Keep ORIGINAL un-resolved runtime_path / "work" spelling so symlinked ancestors are caught!
     work_dir = runtime_path / "work"
     python_bin = Path(_normalize_preserved_path(profile["python_bin"]))
     origin_plist_path = Path(profile["origin_plist"]).expanduser().resolve() if profile.get("origin_plist") else None
@@ -3711,9 +5032,16 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
         raise RuntimeError(f"Missing origin plist for migrate-layout: {origin_plist_path}")
 
     with timing.phase("preflight"):
-        _clean_regular_ds_store(runtime_path.resolve())
-        current_manifest = verify_payload(runtime_path.resolve(), ignore_top=("work",))
-        if not supports_work_dir_env(runtime_path.resolve(), current_manifest):
+        # P1-10: Refuse symlinked ancestor, symlinked runtime_path, or symlinked work_dir BEFORE ANY mutation!
+        _validate_canonical_non_symlink_work_dir_readonly(work_dir)
+        canonical_runtime = runtime_path.resolve()
+        if canonical_runtime != runtime_path:
+            raise RuntimeError(
+                f"Refusing migrate-layout: runtime_dir is not canonical ({runtime_path} != {canonical_runtime})"
+            )
+        _clean_regular_ds_store(canonical_runtime)
+        current_manifest = verify_payload(canonical_runtime, ignore_top=("work",))
+        if not supports_work_dir_env(canonical_runtime, current_manifest):
             raise RuntimeError(
                 "Refusing migrate-layout: current live runtime does not support PETERS_MCP_WORK_DIR. "
                 "Upgrade to >= v0.6.6 in legacy layout first!"
@@ -3741,16 +5069,19 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
             "version": ver,
             "fingerprint": current_manifest["content_fingerprint"],
             "releases_dir": str(releases_root / f"{ver}-{current_manifest['content_fingerprint'][:12]}"),
-            "work_dir": str(work_dir.resolve()),
+            "work_dir": str(work_dir),
             "timing": timing.to_dict(),
         }
+
+    # P1-10: Canonical O_NOFOLLOW creation/tightening (os.fchmod(fd, 0o700)) BEFORE staging, backups, or --check!
+    work_dir = ensure_canonical_private_work_dir(work_dir)
 
     # Stage current running release (excluding work/) into releases/<ver>-<fp12>
     tmp_copy = Path(tempfile.mkdtemp(prefix="peters-mig-copy-", dir=str(private_dir)))
     os.chmod(tmp_copy, 0o700)
     try:
         with timing.phase("stage_and_verify"):
-            copy_runtime_as_rollback_bundle(runtime_path.resolve(), tmp_copy / "bundle")
+            copy_runtime_as_rollback_bundle(canonical_runtime, tmp_copy / "bundle")
             staged_dir, staged_manifest = stage_immutable_release(tmp_copy / "bundle", releases_root, ver)
     finally:
         remove_tree_safe(tmp_copy)
@@ -3765,8 +5096,8 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
         legacy_state_path,
         {
             "migrated_at_utc": utc_iso(),
-            "legacy_runtime_dir": str(runtime_path.resolve()),
-            "work_dir": str(work_dir.resolve()),
+            "legacy_runtime_dir": str(canonical_runtime),
+            "work_dir": str(work_dir),
             "backup_plist_path": str(backup_plist_path),
             "backup_profile_path": str(backup_profile_path),
             "pre_migration_fingerprint": current_manifest["content_fingerprint"],
@@ -3781,7 +5112,7 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
     new_runtime_str = _normalize_preserved_path(current_link)
     new_plist = dict(plist_doc)
     new_argv = []
-    old_rt_str = str(runtime_path.resolve())
+    old_rt_str = str(canonical_runtime)
     for tok in plist_doc["ProgramArguments"]:
         if tok == str(runtime_path / "run_release.py") or tok == f"{old_rt_str}/run_release.py":
             new_argv.append(f"{new_runtime_str}/run_release.py")
@@ -3791,11 +5122,8 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
     new_plist["WorkingDirectory"] = new_runtime_str
     env_vars = dict(plist_doc.get("EnvironmentVariables") or {})
     env_vars["PYTHONDONTWRITEBYTECODE"] = "1"
-    env_vars["PETERS_MCP_WORK_DIR"] = str(work_dir.resolve())
+    env_vars["PETERS_MCP_WORK_DIR"] = str(work_dir)
     new_plist["EnvironmentVariables"] = env_vars
-
-    # Ensure work_dir exists with strict 0700 BEFORE running --check (cloudflare.py requires 0700 PETERS_MCP_WORK_DIR)
-    ensure_private_dir(work_dir, 0o700)
 
     # Validate --check on staged_dir with PETERS_MCP_WORK_DIR BEFORE mutating runtime/!
     with timing.phase("preflight"):
@@ -4163,6 +5491,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--skip-launchd", action="store_true")
     p_doc.add_argument("--json", action="store_true")
 
+    # verify (P2-07)
+    p_ver = sub.add_parser("verify", help="Read-only payload, service binding, Split Layer B & HTTPS/OAuth verification")
+    p_ver.add_argument("--profile", required=True)
+    p_ver.add_argument("--releases", help="Path to RELEASES.json")
+    p_ver.add_argument("--skip-external-https", action="store_true")
+    p_ver.add_argument("--skip-launchd", action="store_true")
+    p_ver.add_argument("--json", action="store_true")
+
     # migrate-layout
     p_mig = sub.add_parser("migrate-layout", help="Migrate legacy runtime/ to immutable releases/ + symlink swap")
     p_mig.add_argument("--profile", required=True)
@@ -4197,6 +5533,8 @@ def main(argv: list[str] | None = None, *, service: ServiceController | None = N
             result = cmd_status(args, service=service)
         elif args.command == "doctor":
             result = cmd_doctor(args, service=service, opener=opener)
+        elif args.command == "verify":
+            result = cmd_verify(args, service=service, opener=opener)
         elif args.command == "migrate-layout":
             result = cmd_migrate_layout(args, service=service)
         elif args.command == "rollback-legacy":

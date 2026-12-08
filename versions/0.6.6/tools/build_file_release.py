@@ -46,21 +46,33 @@ EXPORT_PROTOCOL_FILES = (
 )
 
 DOMAIN_SPECS = (
-    ('core_auth', ('cloudflare_auth',), ()),
-    ('project_files_read', ('catalog', 'workspaces', 'fs_identity', 'project_guard'), ()),
-    ('candidate_markdown', ('candidates',), ()),
+    ('core_auth', ('cloudflare_auth',), (), ('_version',)),
+    ('project_files_read', ('catalog', 'workspaces', 'fs_identity', 'project_guard'), (), ('_version',)),
+    ('candidate_markdown', ('candidates',), (), ('_version',)),
     ('native_file_save', ('file_config', 'file_tools', 'file_jobs', 'file_receiver',
-                          'file_source', 'file_targets', 'file_discovery', 'private_roots'), ()),
-    ('original_file_export', ('file_export', 'file_export_tools', 'transport_asset'), ()),
+                          'file_source', 'file_targets', 'file_discovery', 'private_roots'), (), ('_version',)),
+    ('original_file_export', ('file_export', 'file_export_tools', 'transport_asset'), (), ('_version',)),
     ('chunked_file_export', ('chunked_export_config', 'native_chunk_receiver',
-                             'file_export', 'file_export_tools'), ('tools/native_receiver_loader.py',)),
-    ('agent_history', ('agent_history_service', 'agent_history', 'agent_history_aggregate'), ()),
-    ('unauthorized_project_isolation', ('catalog', 'workspaces', 'agent_history_policy', 'project_guard'), ()),
-    ('private_exclude_isolation', ('catalog', 'workspaces', 'private_roots', 'project_guard'), ()),
-    ('revocation_and_denied_threads', ('agent_history_policy', 'project_guard', 'catalog'), ()),
-    ('non_public_content_redaction', ('history_redaction', 'history_projection'), ()),
+                             'file_export', 'file_export_tools'), ('tools/native_receiver_loader.py',), ('_version',)),
+    ('agent_history', ('agent_history_service', 'agent_history', 'agent_history_aggregate'), (), ('_version',)),
+    ('unauthorized_project_isolation', ('catalog', 'workspaces', 'agent_history_policy', 'project_guard'), (), ('_version',)),
+    ('private_exclude_isolation', ('catalog', 'workspaces', 'private_roots', 'project_guard'), (), ('_version',)),
+    ('revocation_and_denied_threads', (
+        'agent_history_policy', 'project_guard', 'catalog',
+        'agent_history_service', 'agent_history', 'agent_history_aggregate',
+        'history', 'history_process',
+    ), (), ('_version', 'history_redaction')),
+    ('non_public_content_redaction', (
+        'history_redaction', 'history_projection', 'history_scan',
+        'agent_history_antigravity', 'agent_history_antigravity_native',
+        'agent_history_codeg', 'agent_history_deepseek', 'agent_history',
+    ), (), ('_version',)),
 )
-DOMAIN_KEYS = frozenset(name for name, _, _ in DOMAIN_SPECS)
+DOMAIN_KEYS = frozenset(name for name, _, _, _ in DOMAIN_SPECS)
+DOMAIN_EXCLUDED_PATHS = {
+    name: frozenset(f'peters_mcp/{mod}.py' for mod in excluded)
+    for name, _, _, excluded in DOMAIN_SPECS
+}
 
 SCAN_RULES = (
     ('personal_home', re.compile(r'/(?:Users|home)/[^\s/"\'<>]+')),
@@ -181,6 +193,15 @@ def _json(value):
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _unique_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate_json_key')
+        result[key] = value
+    return result
 
 
 def canonical_tool_schema_digest(instructions, export_protocol_version, tools):
@@ -373,7 +394,8 @@ def compute_domain_closures(files, inventory):
 
     domain_modules = {}
     domain_digests = {}
-    for domain, seeds, extras in DOMAIN_SPECS:
+    for domain, seeds, extras, excluded in DOMAIN_SPECS:
+        excluded_set = frozenset(excluded)
         seed_paths = [f'peters_mcp/{m}.py' for m in seeds] + list(extras)
         if not all(path in row_by_path for path in seed_paths):
             continue
@@ -381,13 +403,13 @@ def compute_domain_closures(files, inventory):
         stack = list(seeds)
         while stack:
             current = stack.pop()
-            if current in visited or current == '_version':
+            if current in visited or current in excluded_set:
                 continue
             if current not in pkg_modules:
                 continue
             visited.add(current)
             for nxt in graph.get(current, ()):
-                if nxt not in visited and nxt != '_version':
+                if nxt not in visited and nxt not in excluded_set:
                     stack.append(nxt)
         paths = sorted({f'peters_mcp/{m}.py' for m in visited} | set(extras))
         domain_modules[domain] = paths
@@ -558,17 +580,19 @@ def build(source, destination, includes, *, snapshot_id, denied_text=()):
                 stream.write(raw)
         with (root / 'manifest.json').open('xb') as stream:
             stream.write(_json(manifest))
-        results[mode] = verify(root, allow_work=False, verify_ast=True)
+        results[mode] = verify(root, allow_work=False, verify_ast=True, verify_tool_schemas=False)
     return results
 
 
-def verify(root, *, allow_work=True, verify_ast=False):
+def verify(root, *, allow_work=True, verify_ast=True, verify_tool_schemas=True):
     root = Path(root).absolute()
     if root.resolve() != root:
         raise BuildError('linked_release_rejected')
     raw, _ = _read(root, 'manifest.json')
     try:
-        manifest = json.loads(raw)
+        manifest = json.loads(raw, object_pairs_hook=_unique_json_pairs)
+        if not isinstance(manifest, dict):
+            raise ValueError()
         rows = manifest['files']
         mode = manifest['bundle_mode']
         if (manifest.get('format_version') != 1 or manifest.get('startup_module') != 'peters_mcp.cloudflare'
@@ -632,8 +656,10 @@ def verify(root, *, allow_work=True, verify_ast=False):
             raise ValueError()
 
         schema_ver = manifest.get('manifest_schema_version')
+        if VERSION_MODULE in verified_contents and schema_ver != MANIFEST_SCHEMA_VERSION:
+            raise ValueError()
         if schema_ver is not None:
-            if schema_ver != MANIFEST_SCHEMA_VERSION:
+            if type(schema_ver) is not int or schema_ver != MANIFEST_SCHEMA_VERSION:
                 raise ValueError()
             row_by_path = {row['path']: row for row in rows}
             if manifest.get('code_fingerprint') != _code_fingerprint(rows):
@@ -655,8 +681,10 @@ def verify(root, *, allow_work=True, verify_ast=False):
             if SERVER_MODULE in row_by_path and set(domain_digests) != DOMAIN_KEYS:
                 raise ValueError()
             for domain, paths in domain_modules.items():
+                excluded_paths = DOMAIN_EXCLUDED_PATHS.get(domain, frozenset())
                 if (domain not in DOMAIN_KEYS or not isinstance(paths, list) or not paths
-                        or paths != sorted(set(paths)) or VERSION_MODULE in paths
+                        or paths != sorted(set(paths))
+                        or any(p in excluded_paths for p in paths)
                         or any(p not in row_by_path for p in paths)):
                     raise ValueError()
                 if domain_digests[domain] != _sha(_json([row_by_path[p] for p in paths])):
@@ -671,6 +699,8 @@ def verify(root, *, allow_work=True, verify_ast=False):
             expected_export_protocol = None
             if all(p in row_by_path for p in EXPORT_PROTOCOL_FILES):
                 expected_export_protocol = _sha(_json([row_by_path[p] for p in EXPORT_PROTOCOL_FILES]))
+            if SERVER_MODULE in row_by_path and expected_export_protocol is None:
+                raise ValueError()
             if manifest.get('export_protocol_digest') != expected_export_protocol:
                 raise ValueError()
             if verify_ast:
@@ -686,6 +716,10 @@ def verify(root, *, allow_work=True, verify_ast=False):
                 if (set(tool_digests) != {'14', '18', '27'}
                         or any(not isinstance(v, str) or not HEX64.fullmatch(v) for v in tool_digests.values())):
                     raise ValueError()
+                if verify_tool_schemas:
+                    expected_tool_digests = compute_tool_schema_digests(verified_contents)
+                    if tool_digests != expected_tool_digests:
+                        raise ValueError()
             elif tool_digests:
                 raise ValueError()
     except (ValueError, KeyError, TypeError, BuildError):
@@ -793,13 +827,20 @@ def main():
     parser.add_argument('--verify', type=Path)
     parser.add_argument('--strict-no-work', action='store_true',
                         help='Reject any top-level work/ directory during --verify.')
+    parser.add_argument('--skip-tool-schema-probe', action='store_true',
+                        help='Skip sandbox MCP tool-schema recomputation during --verify (AST and payload digests still verified).')
     parser.add_argument('--pack', type=Path, help='Pack an existing verified bundle directory into --tarball.')
     parser.add_argument('--tarball', type=Path, help='Write deterministic candidate .tar.gz asset to this path.')
     parser.add_argument('--sha256sums', type=Path, help='Write standard SHA256SUMS file alongside --tarball.')
     args = parser.parse_args()
     try:
         if args.verify:
-            result = verify(args.verify, allow_work=not args.strict_no_work)
+            result = verify(
+                args.verify,
+                allow_work=not args.strict_no_work,
+                verify_ast=True,
+                verify_tool_schemas=not args.skip_tool_schema_probe,
+            )
             print(json.dumps({key: result[key] for key in ('bundle_mode', 'content_fingerprint')}, sort_keys=True))
             return
         if args.pack:

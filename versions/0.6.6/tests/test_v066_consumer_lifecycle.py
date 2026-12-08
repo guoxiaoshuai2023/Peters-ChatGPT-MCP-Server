@@ -245,6 +245,144 @@ class V066DecouplingAndManifestTests(unittest.TestCase):
         self.assertEqual(mutated["domain_code_digests"]["core_auth"], base["domain_code_digests"]["core_auth"])
         self.assertEqual(mutated["domain_code_digests"]["project_files_read"], base["domain_code_digests"]["project_files_read"])
 
+    def test_p1_02_history_deny_and_antigravity_projection_invalidate_security_domains(self):
+        base = self.base_result["candidate"]
+
+        # 1. History deny enforcement mutation (agent_history.py) MUST invalidate revocation_and_denied_threads
+        #    while keeping 3-leaf core_auth and all 5 file capability domains invariant.
+        def mutate_history_deny(src: Path):
+            p = src / "peters_mcp/agent_history.py"
+            txt = p.read_text(encoding="utf-8")
+            marker = "if thread.native_id in source.denied or ancestors & source.denied:"
+            self.assertIn(marker, txt)
+            p.write_text(txt.replace(marker, marker + "  # stricter deny check", 1), encoding="utf-8")
+
+        m_deny = self._build_mutated(mutate_history_deny)
+        self.assertNotEqual(
+            m_deny["domain_code_digests"]["revocation_and_denied_threads"],
+            base["domain_code_digests"]["revocation_and_denied_threads"],
+        )
+        self.assertNotEqual(m_deny["domain_code_digests"]["agent_history"], base["domain_code_digests"]["agent_history"])
+        self.assertNotEqual(m_deny["history_core_digest"], base["history_core_digest"])
+        self.assertEqual(m_deny["domain_code_digests"]["core_auth"], base["domain_code_digests"]["core_auth"])
+        self.assertEqual(m_deny["export_protocol_digest"], base["export_protocol_digest"])
+        for file_dom in FILE_CAPABILITY_DOMAINS:
+            self.assertEqual(m_deny["domain_code_digests"][file_dom], base["domain_code_digests"][file_dom], file_dom)
+
+        # 2. AntiGravity public-role projection mutation (agent_history_antigravity.py) MUST invalidate
+        #    non_public_content_redaction while keeping 3-leaf core_auth and all 5 file capability domains invariant.
+        def mutate_ag_projection(src: Path):
+            p = src / "peters_mcp/agent_history_antigravity.py"
+            txt = p.read_text(encoding="utf-8")
+            marker = "if kind == 'USER_INPUT' and source == 'USER_EXPLICIT':"
+            self.assertIn(marker, txt)
+            p.write_text(txt.replace(marker, marker + "  # stricter role check", 1), encoding="utf-8")
+
+        m_ag = self._build_mutated(mutate_ag_projection)
+        self.assertNotEqual(
+            m_ag["domain_code_digests"]["non_public_content_redaction"],
+            base["domain_code_digests"]["non_public_content_redaction"],
+        )
+        self.assertNotEqual(m_ag["domain_code_digests"]["agent_history"], base["domain_code_digests"]["agent_history"])
+        self.assertNotEqual(m_ag["history_core_digest"], base["history_core_digest"])
+        self.assertEqual(m_ag["domain_code_digests"]["core_auth"], base["domain_code_digests"]["core_auth"])
+        self.assertEqual(m_ag["export_protocol_digest"], base["export_protocol_digest"])
+        for file_dom in FILE_CAPABILITY_DOMAINS:
+            self.assertEqual(m_ag["domain_code_digests"][file_dom], base["domain_code_digests"][file_dom], file_dom)
+
+        # Verify revocation_and_denied_threads includes real deny code but excludes history_redaction.py
+        # so pure redaction patches still isolate cleanly as tier0_patch.
+        self.assertIn("peters_mcp/agent_history.py", base["domain_code_modules"]["revocation_and_denied_threads"])
+        self.assertIn("peters_mcp/history.py", base["domain_code_modules"]["revocation_and_denied_threads"])
+        self.assertNotIn("peters_mcp/history_redaction.py", base["domain_code_modules"]["revocation_and_denied_threads"])
+        self.assertIn("peters_mcp/agent_history_antigravity.py", base["domain_code_modules"]["non_public_content_redaction"])
+        self.assertIn("peters_mcp/agent_history_antigravity_native.py", base["domain_code_modules"]["non_public_content_redaction"])
+        self.assertIn("peters_mcp/agent_history_codeg.py", base["domain_code_modules"]["non_public_content_redaction"])
+        self.assertIn("peters_mcp/agent_history_deepseek.py", base["domain_code_modules"]["non_public_content_redaction"])
+
+    def test_p1_01_default_verify_rejects_forged_v2_metadata_with_unchanged_payload(self):
+        with tempfile.TemporaryDirectory(prefix="v066-p1-01-") as tmp:
+            root = Path(tmp).resolve()
+            built = build(VERSION_ROOT, root / "rel", self.spec["include"], snapshot_id=self.spec["snapshot_id"])
+            cand_dir = root / "rel" / "candidate"
+            rb_manifest = built["rollback"]
+            manifest_path = cand_dir / "manifest.json"
+            orig_bytes = manifest_path.read_bytes()
+            orig_manifest = json.loads(orig_bytes)
+
+            # Default CLI --verify (no opt-in flags) succeeds on clean candidate.
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            ok_proc = subprocess.run(
+                [sys.executable, "-B", str(VERSION_ROOT / "tools/build_file_release.py"), "--verify", str(cand_dir)],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+            def assert_default_verify_fails(mutated_manifest, label):
+                manifest_path.write_text(json.dumps(mutated_manifest, sort_keys=True), encoding="utf-8")
+                try:
+                    with self.subTest(case=label):
+                        with self.assertRaises(BuildError):
+                            verify(cand_dir)
+                finally:
+                    manifest_path.write_bytes(orig_bytes)
+
+            # 1. Forged candidate carrying rollback native_file_save digest (payload bytes unchanged).
+            m1 = json.loads(orig_bytes)
+            m1["domain_code_digests"]["native_file_save"] = rb_manifest["domain_code_digests"]["native_file_save"]
+            assert_default_verify_fails(m1, "rollback_native_file_save_digest")
+
+            # 2. Forged truncated domain_code_modules with recomputed matching digest (must be caught by default AST check).
+            m2 = json.loads(orig_bytes)
+            m2["domain_code_modules"]["project_files_read"] = ["peters_mcp/catalog.py"]
+            row_map = {r["path"]: r for r in m2["files"]}
+            m2["domain_code_digests"]["project_files_read"] = hashlib.sha256(
+                json.dumps([row_map["peters_mcp/catalog.py"]], ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+            ).hexdigest()
+            assert_default_verify_fails(m2, "forged_ast_modules_and_digest")
+
+            # 3. Forged tool_schema_digests["27"] (valid 64-hex, payload bytes unchanged; caught by default schema probe).
+            m3 = json.loads(orig_bytes)
+            m3["tool_schema_digests"]["27"] = "0" * 64
+            assert_default_verify_fails(m3, "forged_tool_schema_27_digest")
+
+            # Also confirm CLI --verify fails on forged tool_schema_digests["27"] with no extra flags!
+            manifest_path.write_text(json.dumps(m3, sort_keys=True), encoding="utf-8")
+            try:
+                bad_proc = subprocess.run(
+                    [sys.executable, "-B", str(VERSION_ROOT / "tools/build_file_release.py"), "--verify", str(cand_dir)],
+                    capture_output=True, text=True, env=env, timeout=30,
+                )
+                self.assertNotEqual(bad_proc.returncode, 0)
+            finally:
+                manifest_path.write_bytes(orig_bytes)
+
+            # 4. Incomplete tool_schema_digests (1-entry map).
+            m4 = json.loads(orig_bytes)
+            m4["tool_schema_digests"] = {"14": orig_manifest["tool_schema_digests"]["14"]}
+            assert_default_verify_fails(m4, "incomplete_tool_schema_map")
+
+            # 5. Missing export_protocol_digest or missing domain key.
+            m5 = json.loads(orig_bytes)
+            m5.pop("export_protocol_digest")
+            assert_default_verify_fails(m5, "missing_export_protocol_digest")
+
+            m6 = json.loads(orig_bytes)
+            m6["domain_code_digests"].pop("core_auth")
+            m6["domain_code_modules"].pop("core_auth")
+            assert_default_verify_fails(m6, "missing_core_auth_domain")
+
+            # 6. Downgrade attack: stripping manifest_schema_version & v2 fields on v0.6.6 bundle.
+            m7 = json.loads(orig_bytes)
+            for k in ("manifest_schema_version", "release_version", "code_fingerprint",
+                      "requirements_sha256", "server_wiring_digest", "history_core_digest",
+                      "export_protocol_digest", "tool_schema_digests", "domain_code_digests",
+                      "domain_code_modules"):
+                m7.pop(k, None)
+            assert_default_verify_fails(m7, "stripped_v2_downgrade")
+
+            self.assertEqual(verify(cand_dir)["content_fingerprint"], self.spec["candidate_fingerprint"])
+
     def test_file_tools_mutation_invalidates_native_file_save_fail_closed(self):
         base = self.base_result["candidate"]
 

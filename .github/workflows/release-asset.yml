@@ -26,38 +26,98 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Resolve release tag & validate RELEASES.json
+      - name: Resolve exact existing release tag & bind commit tree
         id: resolve
         env:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
           import json
           import os
+          import re
+          import subprocess
           from pathlib import Path
 
-          event = os.environ["EVENT_NAME"]
+          def git_out(args: list[str]) -> str:
+              proc = subprocess.run(["git", *args], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise SystemExit(f"Git command failed ({' '.join(args)}): {(proc.stderr or proc.stdout).strip()}")
+              return proc.stdout.strip()
+
+          event = os.environ["EVENT_NAME"].strip()
           tag = os.environ["INPUT_TAG"].strip() if event == "workflow_dispatch" else os.environ["REF_NAME"].strip()
-          if not tag.startswith("v") or len(tag) < 2:
-              raise SystemExit(f"Invalid release tag: {tag!r}")
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit(f"Invalid release tag format (expected vX.Y.Z): {tag!r}")
+
+          # P1-09: Require an EXISTING git tag and bind HEAD directly to that tag's commit tree!
+          tag_commit = git_out(["rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"])
+          if not re.fullmatch(r"[0-9a-f]{40}", tag_commit):
+              raise SystemExit(f"Resolved tag commit for {tag!r} is not a 40-hex SHA: {tag_commit!r}")
+
+          if event == "push":
+              ref = os.environ.get("GITHUB_REF", "").strip()
+              if ref != f"refs/tags/{tag}":
+                  raise SystemExit(f"Push event GITHUB_REF={ref!r} does not match refs/tags/{tag}")
+              head_commit = git_out(["rev-parse", "HEAD"])
+              if head_commit != tag_commit:
+                  raise SystemExit(f"HEAD ({head_commit}) does not match refs/tags/{tag} ({tag_commit})")
+          else:
+              # Detach directly onto the exact tag commit BEFORE reading RELEASES.json or BUILD_SPEC.json!
+              git_out(["checkout", "--detach", tag_commit])
+              head_commit = git_out(["rev-parse", "HEAD"])
+              if head_commit != tag_commit:
+                  raise SystemExit(f"Post-checkout HEAD ({head_commit}) != tag commit ({tag_commit})")
+
           version = tag[1:]
           releases_doc = json.loads(Path("RELEASES.json").read_text(encoding="utf-8"))
           entry = (releases_doc.get("releases") or {}).get(version)
           if not isinstance(entry, dict):
-              raise SystemExit(f"Version {version!r} not found in RELEASES.json")
-          if entry.get("tag") and entry["tag"] != tag:
-              raise SystemExit(f"RELEASES.json tag={entry['tag']!r} does not match {tag!r}")
-          version_dir = entry["version_dir"]
-          if not (Path(version_dir) / "BUILD_SPEC.json").is_file():
-              raise SystemExit(f"Missing BUILD_SPEC.json in {version_dir}")
-          print(f"Resolved tag={tag} version={version} version_dir={version_dir}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"tag={tag}\n")
-              fh.write(f"version={version}\n")
-              fh.write(f"version_dir={version_dir}\n")
+              raise SystemExit(f"Version {version!r} not found in RELEASES.json at tag {tag} ({tag_commit})")
+          if entry.get("tag") != tag:
+              raise SystemExit(f"RELEASES.json tag={entry.get('tag')!r} does not match requested tag {tag!r}")
+          if entry.get("git_main_commit") is not None and entry["git_main_commit"] != tag_commit:
+              raise SystemExit(
+                  f"RELEASES.json git_main_commit={entry['git_main_commit']!r} != tag commit {tag_commit!r}"
+              )
+          version_dir = entry.get("version_dir")
+          if not isinstance(version_dir, str) or not version_dir.startswith("versions/"):
+              raise SystemExit(f"Invalid version_dir in RELEASES.json: {version_dir!r}")
+          spec_path = Path(version_dir) / "BUILD_SPEC.json"
+          if not spec_path.is_file():
+              raise SystemExit(f"Missing BUILD_SPEC.json in {version_dir} at tag {tag}")
+          spec = json.loads(spec_path.read_text(encoding="utf-8"))
+          for field in ("snapshot_id", "source_content_fingerprint", "candidate_fingerprint", "rollback_fingerprint"):
+              if entry.get(field) != spec.get(field):
+                  raise SystemExit(f"RELEASES.json {field} mismatch vs {spec_path} at tag {tag}")
+          if entry.get("payload_file_count") != len(spec.get("include", [])) + 2:
+              raise SystemExit(f"RELEASES.json payload_file_count mismatch vs {spec_path} at tag {tag}")
+          for v2_field in (
+              "manifest_schema_version",
+              "code_fingerprint",
+              "requirements_sha256",
+              "server_wiring_digest",
+              "history_core_digest",
+              "export_protocol_digest",
+              "tool_schema_digests",
+              "domain_code_digests",
+          ):
+              if v2_field in entry and v2_field in spec and entry[v2_field] != spec[v2_field]:
+                  raise SystemExit(f"RELEASES.json {v2_field} mismatch vs {spec_path} at tag {tag}")
+
+          print(f"Resolved exact tag={tag} commit={tag_commit} version={version} version_dir={version_dir}")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"tag={tag}\n")
+                  fh.write(f"tag_commit={tag_commit}\n")
+                  fh.write(f"version={version}\n")
+                  fh.write(f"version_dir={version_dir}\n")
           PY
 
       - name: Set up Python 3.12 (with pip wheel cache)
@@ -75,6 +135,7 @@ jobs:
       - name: Build deterministic candidate tarball, manifest, and SHA256SUMS
         env:
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          TAG_COMMIT: ${{ steps.resolve.outputs.tag_commit }}
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
           VERSION_DIR: ${{ steps.resolve.outputs.version_dir }}
         run: |
@@ -92,7 +153,15 @@ jobs:
           from pathlib import Path
 
           tag = os.environ["RELEASE_TAG"]
+          expected_commit = os.environ["TAG_COMMIT"]
           version = os.environ["RELEASE_VERSION"]
+          head_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          tag_commit = subprocess.check_output(
+              ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"], text=True
+          ).strip()
+          if head_commit != expected_commit or tag_commit != expected_commit:
+              raise SystemExit(f"Commit binding drift: HEAD={head_commit} tag={tag_commit} expected={expected_commit}")
+
           src = Path(os.environ["VERSION_DIR"]).resolve()
           spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
           releases = json.loads(Path("RELEASES.json").read_text(encoding="utf-8"))
@@ -117,6 +186,7 @@ jobs:
           builder = src / "tools" / "build_file_release.py"
           help_text = subprocess.check_output([sys.executable, "-B", str(builder), "--help"], text=True)
           supports_tarball = "--tarball" in help_text
+          verify_extra = ["--strict-no-work"] if "--strict-no-work" in help_text else []
 
           with tempfile.TemporaryDirectory(prefix=f"release-build-{version}-") as tmp:
               out = Path(tmp).resolve() / "release"
@@ -136,7 +206,7 @@ jobs:
 
               cand_dir = out / "candidate"
               verified = json.loads(subprocess.check_output(
-                  [sys.executable, "-B", str(builder), "--verify", str(cand_dir)],
+                  [sys.executable, "-B", str(builder), "--verify", str(cand_dir), *verify_extra],
                   text=True,
               ))
               assert verified["bundle_mode"] == "candidate"
@@ -145,6 +215,20 @@ jobs:
               manifest_bytes = (cand_dir / "manifest.json").read_bytes()
               manifest_doc = json.loads(manifest_bytes)
               assert manifest_doc["source_content_fingerprint"] == rel_entry["source_content_fingerprint"]
+              if manifest_doc.get("manifest_schema_version") == 2:
+                  for v2_key in (
+                      "code_fingerprint",
+                      "requirements_sha256",
+                      "server_wiring_digest",
+                      "history_core_digest",
+                      "export_protocol_digest",
+                      "tool_schema_digests",
+                      "domain_code_digests",
+                  ):
+                      if v2_key in spec:
+                          assert manifest_doc.get(v2_key) == spec[v2_key], (v2_key, "BUILD_SPEC mismatch")
+                      if v2_key in rel_entry:
+                          assert manifest_doc.get(v2_key) == rel_entry[v2_key], (v2_key, "RELEASES mismatch")
               manifest_out.write_bytes(manifest_bytes)
 
               # Deterministic fallback packer for frozen versions (<= v0.6.5) lacking --tarball
@@ -174,7 +258,7 @@ jobs:
               with tarfile.open(tarball_path, mode="r:gz") as tf:
                   tf.extractall(extract_dir, filter="data")
               rt_verified = json.loads(subprocess.check_output(
-                  [sys.executable, "-B", str(builder), "--verify", str(extract_dir)],
+                  [sys.executable, "-B", str(builder), "--verify", str(extract_dir), *verify_extra],
                   text=True,
               ))
               assert rt_verified["content_fingerprint"] == rel_entry["candidate_fingerprint"], rt_verified
@@ -191,6 +275,7 @@ jobs:
           print(json.dumps({
               "ok": True,
               "tag": tag,
+              "tag_commit": expected_commit,
               "version": version,
               "candidate_fingerprint": rel_entry["candidate_fingerprint"],
               "tarball_name": tarball_name,
@@ -200,26 +285,114 @@ jobs:
           }, indent=2))
           PY
 
-      - name: Attach verified assets to GitHub Release
+      - name: Attach verified assets to GitHub Release (verify existing tag; refuse differing overwrites)
         if: github.event_name == 'push' || inputs.publish_release == true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          TAG_COMMIT: ${{ steps.resolve.outputs.tag_commit }}
           RELEASE_VERSION: ${{ steps.resolve.outputs.version }}
-        shell: bash
         run: |
-          set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              "dist-release/peters-mcp-${RELEASE_TAG}-candidate.tar.gz" \
-              "dist-release/peters-mcp-${RELEASE_TAG}-manifest.json" \
-              "dist-release/SHA256SUMS" \
-              --clobber
-          else
-            gh release create "$RELEASE_TAG" \
-              "dist-release/peters-mcp-${RELEASE_TAG}-candidate.tar.gz" \
-              "dist-release/peters-mcp-${RELEASE_TAG}-manifest.json" \
-              "dist-release/SHA256SUMS" \
-              --title "Peters ChatGPT MCP Server ${RELEASE_TAG}" \
-              --notes "Deterministic verified release candidate bundle for ${RELEASE_TAG} (verified against RELEASES.json candidate_fingerprint)."
-          fi
+          PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          def sha256_file(path: Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def run_checked(cmd: list[str]) -> str:
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise SystemExit(f"Command failed ({' '.join(cmd)}): {(proc.stderr or proc.stdout).strip()}")
+              return proc.stdout
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          tag_commit = os.environ["TAG_COMMIT"].strip()
+          head_commit = run_checked(["git", "rev-parse", "HEAD"]).strip()
+          local_tag_commit = run_checked(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"]).strip()
+          if head_commit != tag_commit or local_tag_commit != tag_commit:
+              raise SystemExit(
+                  f"Refusing publish: local commit mismatch HEAD={head_commit} tag={local_tag_commit} expected={tag_commit}"
+              )
+
+          # Verify the exact tag ALREADY exists on origin and resolves to the exact same commit!
+          ls_out = run_checked(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"])
+          remote_refs: dict[str, str] = {}
+          for line in ls_out.splitlines():
+              parts = line.split("\t", 1)
+              if len(parts) == 2:
+                  remote_refs[parts[1].strip()] = parts[0].strip()
+          remote_commit = remote_refs.get(f"refs/tags/{tag}^{{}}") or remote_refs.get(f"refs/tags/{tag}")
+          if remote_commit != tag_commit:
+              raise SystemExit(
+                  f"Refusing publish: remote origin tag refs/tags/{tag} resolves to {remote_commit!r}, expected {tag_commit!r}"
+              )
+
+          dist_dir = Path("dist-release").resolve()
+          assets = [
+              dist_dir / f"peters-mcp-{tag}-candidate.tar.gz",
+              dist_dir / f"peters-mcp-{tag}-manifest.json",
+              dist_dir / "SHA256SUMS",
+          ]
+          for asset in assets:
+              if not asset.is_file() or asset.is_symlink():
+                  raise SystemExit(f"Missing verified release asset: {asset}")
+
+          view = subprocess.run(
+              ["gh", "release", "view", tag, "--json", "tagName,targetCommitish,assets"],
+              capture_output=True,
+              text=True,
+          )
+          if view.returncode == 0:
+              rel_info = json.loads(view.stdout)
+              if rel_info.get("tagName") != tag:
+                  raise SystemExit(f"Existing GitHub Release tagName={rel_info.get('tagName')!r} != {tag!r}")
+              existing_names = {
+                  a["name"]
+                  for a in (rel_info.get("assets") or [])
+                  if isinstance(a, dict) and isinstance(a.get("name"), str)
+              }
+              missing_assets: list[Path] = []
+              with tempfile.TemporaryDirectory(prefix=f"verify-release-{tag}-") as tmp:
+                  tmp_dir = Path(tmp)
+                  for asset in assets:
+                      if asset.name not in existing_names:
+                          missing_assets.append(asset)
+                          continue
+                      dl_dir = tmp_dir / asset.name
+                      dl_dir.mkdir(mode=0o700)
+                      run_checked(["gh", "release", "download", tag, "--pattern", asset.name, "--dir", str(dl_dir)])
+                      remote_file = dl_dir / asset.name
+                      if not remote_file.is_file():
+                          raise SystemExit(f"Failed to download existing release asset {asset.name} for verification")
+                      local_sha = sha256_file(asset)
+                      remote_sha = sha256_file(remote_file)
+                      if local_sha != remote_sha:
+                          raise SystemExit(
+                              f"Refusing to overwrite differing existing release asset {asset.name} on {tag}: "
+                              f"remote_sha256={remote_sha} != local_sha256={local_sha}"
+                          )
+                      print(f"IDEMPOTENT_ASSET_MATCH: {asset.name} sha256={local_sha}")
+              if missing_assets:
+                  # Upload ONLY missing assets (never overwrite existing assets).
+                  run_checked(["gh", "release", "upload", tag, *(str(p) for p in missing_assets)])
+                  print(f"UPLOADED_MISSING_ASSETS: {[p.name for p in missing_assets]}")
+              else:
+                  print(f"RELEASE_ALREADY_COMPLETE_AND_IDENTICAL: {tag}")
+          else:
+              # Require existing remote tag via --verify-tag (never auto-create tags!).
+              run_checked([
+                  "gh", "release", "create", tag,
+                  *(str(p) for p in assets),
+                  "--verify-tag",
+                  "--title", f"Peters ChatGPT MCP Server {tag}",
+                  "--notes",
+                  f"Deterministic verified release candidate bundle for {tag} "
+                  f"(commit {tag_commit[:12]}, verified against RELEASES.json candidate_fingerprint).",
+              ])
+              print(f"CREATED_VERIFIED_RELEASE: {tag} ({tag_commit[:12]})")
+          PY

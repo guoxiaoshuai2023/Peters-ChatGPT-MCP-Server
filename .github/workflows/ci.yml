@@ -46,6 +46,14 @@ jobs:
           def semver_key(name: str) -> tuple[int, ...]:
               return tuple(int(p) for p in name.split("."))
 
+          def git_out(args: list[str]) -> str:
+              proc = subprocess.run(["git", *args], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"FROZEN_DIR_DIFF_GUARD_ERROR: git {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}"
+                  )
+              return proc.stdout
+
           ver_dirs = sorted(
               (
                   p for p in Path("versions").iterdir()
@@ -56,42 +64,87 @@ jobs:
           if not ver_dirs:
               raise SystemExit("No versions/<x.y.z>/BUILD_SPEC.json found")
           active_dir = ver_dirs[-1]
-          all_older_dirs = {
-              p.as_posix()
+          all_older_head_dirs = {
+              p.as_posix().rstrip("/")
               for p in Path("versions").iterdir()
               if p.is_dir() and p != active_dir
           }
 
-          event = os.environ.get("GITHUB_EVENT_NAME", "")
-          base_ref = os.environ.get("GITHUB_BASE_REF", "")
-          before_sha = os.environ.get("GITHUB_EVENT_BEFORE", "")
+          event = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+          base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+          before_sha = os.environ.get("GITHUB_EVENT_BEFORE", "").strip()
 
-          diff_range = None
-          if event == "pull_request" and base_ref:
-              diff_range = f"origin/{base_ref}...HEAD"
-          elif event == "push" and before_sha and before_sha != "0" * 40:
-              diff_range = f"{before_sha}...HEAD"
+          # P2-06: Resolve base commit explicitly (never swallow unreadable base refs!).
+          base_commit: str | None = None
+          if event == "pull_request":
+              if not base_ref:
+                  raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: pull_request event missing GITHUB_BASE_REF")
+              base_commit = git_out(["merge-base", f"origin/{base_ref}", "HEAD"]).strip()
+          elif event == "push":
+              if not before_sha:
+                  raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: push event missing GITHUB_EVENT_BEFORE")
+              if before_sha != "0" * 40:
+                  base_commit = git_out(["rev-parse", "--verify", "--quiet", f"{before_sha}^{{commit}}"]).strip()
 
-          frozen_dirs = set(all_older_dirs)
-          if diff_range:
-              base_ref_expr = diff_range.split("...", 1)[0]
-              try:
-                  base_rel_raw = subprocess.check_output(
-                      ["git", "show", f"{base_ref_expr}:RELEASES.json"],
-                      text=True,
-                      stderr=subprocess.DEVNULL,
-                  )
-                  base_rel = json.loads(base_rel_raw)
+          diff_range = f"{base_commit}..HEAD" if base_commit else None
+          frozen_dirs = set(all_older_head_dirs)
+
+          if base_commit:
+              # Derive ALL frozen version directories directly from the BASE Git tree (covers complete
+              # deletion and rename of pre-registry versions/0.4* directories absent from HEAD!).
+              base_version_dirs: set[str] = set()
+              if git_out(["ls-tree", "-d", "--name-only", base_commit, "versions"]).strip():
+                  for line in git_out(["ls-tree", "-d", "--name-only", base_commit, "versions/"]).splitlines():
+                      rel_dir = line.strip().rstrip("/")
+                      if rel_dir.startswith("versions/"):
+                          base_version_dirs.add(rel_dir)
+
+              base_registered_dirs: set[str] = set()
+              if git_out(["ls-tree", "--name-only", base_commit, "RELEASES.json"]).strip():
+                  try:
+                      base_rel = json.loads(git_out(["show", f"{base_commit}:RELEASES.json"]))
+                  except json.JSONDecodeError as exc:
+                      raise SystemExit(
+                          f"FROZEN_DIR_DIFF_GUARD_ERROR: invalid RELEASES.json at base {base_commit}: {exc}"
+                      ) from exc
                   for entry in (base_rel.get("releases") or {}).values():
                       vdir = entry.get("version_dir")
                       if isinstance(vdir, str) and vdir.startswith("versions/"):
-                          frozen_dirs.add(vdir.rstrip("/"))
-              except Exception:
-                  pass
-              out = subprocess.check_output(["git", "diff", "--name-only", diff_range], text=True)
-              changed_files = [line.strip() for line in out.splitlines() if line.strip()]
+                          base_registered_dirs.add(vdir.rstrip("/"))
+
+              frozen_dirs |= base_registered_dirs
+              frozen_dirs |= {d for d in base_version_dirs if d != active_dir.as_posix().rstrip("/")}
+
+              # Use --no-renames -z so deletions, additions, modifications, and renames are all caught cleanly.
+              raw_diff = subprocess.run(
+                  ["git", "diff", "--name-status", "--no-renames", "-z", diff_range],
+                  capture_output=True,
+              )
+              if raw_diff.returncode != 0:
+                  raise SystemExit(
+                      f"FROZEN_DIR_DIFF_GUARD_ERROR: git diff failed: {raw_diff.stderr.decode('utf-8', 'replace').strip()}"
+                  )
+              tokens = [t for t in raw_diff.stdout.decode("utf-8", "surrogateescape").split("\x00") if t]
+              changed_entries: list[tuple[str, str]] = []
+              idx = 0
+              while idx < len(tokens):
+                  status = tokens[idx]
+                  idx += 1
+                  if status.startswith(("R", "C")):
+                      if idx + 1 >= len(tokens):
+                          raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: malformed rename diff record")
+                      changed_entries.append((status, tokens[idx]))
+                      changed_entries.append((status, tokens[idx + 1]))
+                      idx += 2
+                  else:
+                      if idx >= len(tokens):
+                          raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: malformed diff record")
+                      changed_entries.append((status, tokens[idx]))
+                      idx += 1
+
               frozen_violations = [
-                  rel for rel in changed_files
+                  f"{status} {rel}"
+                  for status, rel in changed_entries
                   if any(rel == fd or rel.startswith(fd + "/") for fd in frozen_dirs)
               ]
               if frozen_violations:
@@ -99,7 +152,10 @@ jobs:
                   for v in frozen_violations[:25]:
                       print(f"  - {v}")
                   raise SystemExit(1)
-              print(f"FROZEN_DIR_DIFF_GUARD: OK ({len(frozen_dirs)} frozen dirs untouched across {len(changed_files)} changed files)")
+              print(
+                  f"FROZEN_DIR_DIFF_GUARD: OK ({len(frozen_dirs)} frozen dirs untouched across "
+                  f"{len(changed_entries)} diff entries vs base {base_commit[:12]})"
+              )
           else:
               print(f"FROZEN_DIR_DIFF_GUARD: SKIPPED_NO_BASE ({len(frozen_dirs)} frozen dirs, active={active_dir.as_posix()})")
 

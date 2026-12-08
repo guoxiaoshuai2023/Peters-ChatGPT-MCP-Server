@@ -7,7 +7,7 @@
 > **统一真实验收规范**：[`ACCEPTANCE_SPEC.md`](ACCEPTANCE_SPEC.md)
 > **Gemini 接入与能力矩阵指南**：[`GEMINI_CLIENT.md`](GEMINI_CLIENT.md)（已完成正式 `v0.6.4` 27 工具主机上的 Gemini Web 与 Gemini for Mac 核心读写、受控候选交付、`2026-07-28` 二进制门控及 ChatGPT 完整 27 工具共用入口验收；复用同一套 Cloudflare Managed OAuth 远程入口、精确单条 Google 回调 URI 与权限策略，按方案 A 锁定 Gemini 正式范围并保留二进制文件能力为未来可重评需求）
 > **独立只读运维工具**：[`ops/mcp_ops.py`](ops/mcp_ops.py)（对运行包、LaunchAgent 与现网策略**严格只读**，不修改 `versions/` 冻结快照，不新增后台服务或公网端口）
-> **零 Agent 通用生命周期 CLI**：[`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py)（面向任意 macOS 机器的一键首次安装 `install`、原子升级 `upgrade`、诊断 `doctor`、不可变布局迁移 `migrate-layout` 与自动/手动安全回滚 `rollback`，无需 AI Agent 编排）
+> **零 Agent 通用生命周期 CLI**：[`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py)（面向任意 macOS 机器的一键首次安装 `install`、原子升级 `upgrade`、只读核验 `verify`、诊断 `doctor`、状态 `status`、不可变布局迁移 `migrate-layout` 与自动/手动安全回滚 `rollback` / `rollback-legacy`，共 8 个子命令，无需 AI Agent 编排）
 > **消费端 >=100× 部署优化方案**：[`docs/DEPLOYMENT_OPTIMIZATION_PLAN.md`](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md)
 
 ---
@@ -89,7 +89,7 @@ PYTHONDONTWRITEBYTECODE=1 python3.12 -B tools/mcp_lifecycle.py install \
   --host-role consumer
 ```
 
-`install` 会自动完成：Python `>= 3.12` 检查、基于 `requirements.lock` 创建隔离 `.venv`、在所有授权项目根目录之外初始化 `0700` 私有策略目录、部署不可变 `releases/<ver>-<fp12>/` 与 `runtime/current` 软链及独立 `runtime/work/`（`PETERS_MCP_WORK_DIR`）、生成 `0600` `host-profile.local.json` 与 `ProcessType=Background` `-B` LaunchAgent plist、执行无锁竞争 Split Layer B 自检（Probe B1 + Probe B2），并输出本地机械耗时与外部等待耗时的分项统计及 Cloudflare Tunnel / ChatGPT / Gemini 接入指引。
+`install` 会先检测本机是否已初始化（已初始化主机在修改任何配置文件或软链前 fail-closed 拒绝重复覆盖），再自动完成：Python `>= 3.12` 检查、基于 `requirements.lock`（支持 `--wheel-dir` 离线包目录）在源码构建/Schema 探测前先创建隔离 `.venv`、在所有授权项目根目录之外初始化 `0700` 私有策略目录、部署不可变 `releases/<ver>-<fp12>/` 与 `runtime/current` 软链及独立 `runtime/work/`（`PETERS_MCP_WORK_DIR`）、生成 `0600` `host-profile.local.json` 与 `ProcessType=Background` `-B` LaunchAgent plist、执行无锁竞争 Split Layer B 自检（Probe B1 + Probe B2），并输出本地机械耗时与外部等待耗时的分项统计及 Cloudflare Tunnel / ChatGPT / Gemini 接入指引。
 
 ### 3.2 单命令幂等原子升级（`upgrade`，自动分层与失败自动回滚）
 
@@ -103,20 +103,22 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" upgrade \
   --profile "$BASE/private/host-profile.local.json" --yes
 ```
 
-- **双通道零新增设施拉包**：优先从 GitHub Release 下载预构建的确定性 `~383 KiB` `candidate.tar.gz` 并逐字节核验 `RELEASES.json` `candidate_fingerprint`；网络/代理不可达或传入 `--offline` 时自动无缝回退至本机源码构建并核对同一指纹。
-- **自动分层与最小验收**：
-  - **Tier 0（隔离内部修补）**：依赖/Schema/核心发现均未变，Layer B + 公网 HTTPS `401`/OAuth 探针通过后消费主机自动进入 `consumer_verified`（`0` 条阻塞 Web 验收）；
-  - **Tier 1（核心逻辑变更）**：Layer B 自动核验全项目/全工具后仅输出 **1 条 `release_canary`** 代表性待验目标；
-  - **Tier 2（`requirements.lock` / `tool_schema_digests` / 认证 / 导出协议 / plist 变更）**：自动预建隔离 `.venv-<req_sha12>`（复用同一 Python 3.12 framework 以保持 macOS TCC 权限），以 origin-only `bootout`+`bootstrap` 重载，并提示针对变更面执行定向 Web 复验。
-- **自动回滚保护**：切流后若旧 PID 排空、HTTP `401`、活进程 `lsof` 绑定、隧道 PID 不变性、`host_security_boundary_digest` 不变性、公网 HTTPS `401` 或 Split Layer B 任一项失败，CLI 立即自动切回 `previous`（在 `ThrottleInterval` 窗口内自动使用 origin-only `bootout`+`bootstrap` 规避 10 秒限流）、恢复 HTTP `401`、记录 `0600` 回滚回执、刷新降级看板并返回非零退出码。
+- **双通道零新增设施拉包与完整元信息鉴权**：标准模式下先将干净的 `main` 精确同步至 `origin/main`（要求同步后 `HEAD == origin/main`，否则 fail-closed 拒绝并提示 `--skip-git-sync`）；优先从 GitHub Release 以有界分块流式读取预构建的确定性 `candidate.tar.gz`（并在解压前限制总字节与条目数），网络/代理不可达或传入 `--offline` 时自动无缝回退至本机源码构建；无论哪种来源均执行 `manifest.json` 载荷与 v2 域/Schema 摘要实盘验真。
+- **自动分层与跨多跳基线最小验收**：
+  - 有效升级级别始终相对最近一次独立 `passed_real` 基线结转（后续 Tier 0 不会清除既有未履约的 Tier 1/2 金丝雀义务）；
+  - **Tier 0（隔离内部修补）**：依赖/Schema/核心发现与安全边界均未变，仅当 Layer B（含公网 MCP `401` 与 OAuth 发现双项通过；若传 `--skip-external-https` 则不宣称自动核验）全部通过后，消费主机进入 `consumer_verified`（`0` 条阻塞 Web 验收）；
+  - **Tier 1（核心逻辑变更）**：Layer B 自动核验后仅输出 **1 条 `release_canary`** 代表性待验目标；
+  - **Tier 2（`requirements.lock` / `tool_schema_digests` / `core_auth` / `export_protocol_digest` / plist 变更）**：自动预建隔离 `.venv-<req_sha12>`（复用同一 Python 3.12 framework 以保持 macOS TCC 权限），以 origin-only `bootout`+`bootstrap` 重载，并持久化回滚单元（含代码包 + `.venv` 解释器 + plist 启动参数）以支持一键整体回滚。
+- **全事务自动与手动回滚保护**：`upgrade` 在第一次磁盘写操作前建立事务回滚保护，任何写失败、旧 PID 排空、HTTP `401`、活进程 `lsof` 绑定、隧道 PID 不变性、`host_security_boundary_digest` 不变性、公网 HTTPS `401`/OAuth 或 Split Layer B 失败均立即整体恢复至上一已知健康状态（含 `previous` 指针、解释器、plist、profile 与 origin 服务，在 `ThrottleInterval` 窗口内自动使用 origin-only `bootout`+`bootstrap`），记录 `0600` 回滚回执、清理陈旧 `.local-host-probe.json`、刷新降级看板并返回非零退出码；手动 `rollback` 同样整体恢复代码包 + 解释器/venv + plist 并完成 `--check` 与 origin 复验。
 - **既有主机过渡布局迁移（`v0.6.5 → v0.6.6 → v0.6.7+`）**：
   - 既有主机从 `v0.6.5` 升至 `v0.6.6` 时保持原可写 `runtime/` 布局（100% 兼容冻结 `v0.6.5` 回滚）；
-  - `v0.6.6` 稳定运行后，一次性执行 `tools/mcp_lifecycle.py migrate-layout --profile ...` 启用 `releases/<ver>-<fp12>/`（`0500`/`0400`）+ `runtime/current` & `runtime/previous` 原子软链与 `PETERS_MCP_WORK_DIR=$BASE/runtime/work`，此后所有 `v0.6.7+` 升级与回滚均享受 `<1 ms` 原子软链切换（如需紧急跨界回退至 `<= v0.6.5`，可使用 `tools/mcp_lifecycle.py rollback-legacy`）。
+  - `v0.6.6` 稳定运行后，一次性执行 `tools/mcp_lifecycle.py migrate-layout --profile ...`（先以 `O_NOFOLLOW`/`lstat` 校验原始 `work_dir` 与全部祖先非软链、同属主后通过描述符 `os.fchmod(fd, 0o700)` 收紧权限，且全过程具备失败自动回滚）启用 `releases/<ver>-<fp12>/`（`0500`/`0400`）+ `runtime/current` & `runtime/previous` 原子软链与 `PETERS_MCP_WORK_DIR=$BASE/runtime/work`，此后所有 `v0.6.7+` 升级与回滚均享受 `<1 ms` 原子软链切换（如需紧急跨界回退至 `<= v0.6.5`，可使用 `tools/mcp_lifecycle.py rollback-legacy`）。
 
-### 3.3 状态查看、全面体检与手动安全回滚
+### 3.3 状态查看、只读核验、全面体检与手动安全回滚
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" status --profile "$BASE/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" verify --profile "$BASE/private/host-profile.local.json"
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" doctor --profile "$BASE/private/host-profile.local.json"
 PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/tools/mcp_lifecycle.py" rollback --profile "$BASE/private/host-profile.local.json" --yes
 ```
@@ -227,7 +229,8 @@ PYTHONDONTWRITEBYTECODE=1 "$PY" -B "$REPO/<target_version_dir>/tools/release_cut
    PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tools/tests -v
    PYTHONDONTWRITEBYTECODE=1 python3.12 -B ops/mcp_ops.py validate-releases
 
-   # 2) 当前稳定运行包全量合成回归测试
+   # 2) 当前稳定运行包全量合成回归测试（注意：5 个 bare-metal 微时序/RSS 模块应在普通前台父进程下运行，
+   #    其中 test_v055_background_qos_and_timeout_recovery 内部自行以 taskpolicy -b 启动后台子进程）
    cd versions/0.6.5 && PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m unittest discover -s tests -v
    ```
 2. **日常故障定位顺序**：先看 `dashboard.html`（区分未授权 / 无样本 / 需重验 / 健康或同步异常 / 绿灯退化）-> 再用 `ops/mcp_ops.py inspect --profile ... --no-write` 检查活进程 PID、HTTP `401`、plist 漂移与 `lint` -> 必要时查看本机私有 `remote-audit.jsonl` 与 LaunchAgent `stderr.log`。隔离复现一律在 `/private/tmp` 克隆策略副本 + `/usr/sbin/taskpolicy -b`，绝不直接拿辅助进程打开在线服务正在锁定的 `serving-v2/scratch`。

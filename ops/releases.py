@@ -7,22 +7,17 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .common import COMMIT_SHA_RE, SHA256_RE, parse_utc, read_json_strict, utc_now
-
-CANONICAL_MANIFEST_DOMAINS = (
-    "core_auth",
-    "project_files_read",
-    "candidate_markdown",
-    "native_file_save",
-    "original_file_export",
-    "chunked_file_export",
-    "agent_history",
-    "unauthorized_project_isolation",
-    "private_exclude_isolation",
-    "revocation_and_denied_threads",
-    "non_public_content_redaction",
+from .common import (
+    CANONICAL_MANIFEST_DOMAINS,
+    CANONICAL_MANIFEST_DOMAINS_SET,
+    COMMIT_SHA_RE,
+    EXPORT_PROTOCOL_PATHS,
+    REQUIRED_TOOL_SCHEMA_TIERS,
+    SHA256_RE,
+    parse_utc,
+    read_json_strict,
+    utc_now,
 )
-CANONICAL_MANIFEST_DOMAINS_SET = frozenset(CANONICAL_MANIFEST_DOMAINS)
 
 TIER2_DOMAINS = frozenset({
     "core_auth",
@@ -36,14 +31,6 @@ TIER1_DOMAINS = frozenset({
     "unauthorized_project_isolation",
     "private_exclude_isolation",
     "revocation_and_denied_threads",
-})
-EXPORT_PROTOCOL_PATHS = frozenset({
-    "peters_mcp/file_export.py",
-    "peters_mcp/file_export_tools.py",
-    "peters_mcp/chunked_export_config.py",
-    "peters_mcp/native_chunk_receiver.py",
-    "peters_mcp/transport_asset.py",
-    "tools/native_receiver_loader.py",
 })
 TIER2_UNMAPPED_ENTRYPOINTS = frozenset({
     "peters_mcp/cloudflare.py",
@@ -87,37 +74,49 @@ def _validate_optional_v2_manifest_fields(entry: dict[str, Any], label: str) -> 
                 for k, v in val.items()
             ):
                 raise ValueError(f"Invalid {map_key} in {label}")
+            if map_key == "tool_schema_digests" and set(val.keys()) != REQUIRED_TOOL_SCHEMA_TIERS:
+                raise ValueError(
+                    f"tool_schema_digests in {label} must contain exact tiers {sorted(REQUIRED_TOOL_SCHEMA_TIERS)}, got {sorted(val.keys())}"
+                )
             if map_key == "domain_code_digests" and set(val.keys()) != CANONICAL_MANIFEST_DOMAINS_SET:
                 raise ValueError(
                     f"domain_code_digests in {label} must contain exact 11 canonical domains, got {sorted(val.keys())}"
                 )
     dom_mods = entry.get("domain_code_modules")
     if dom_mods is not None:
-        if not isinstance(dom_mods, dict) or any(
-            not isinstance(k, str) or not isinstance(v, list) or any(not isinstance(p, str) for p in v)
-            for k, v in dom_mods.items()
+        if not isinstance(dom_mods, dict) or set(dom_mods.keys()) != CANONICAL_MANIFEST_DOMAINS_SET or any(
+            not isinstance(v, list) or any(not isinstance(p, str) for p in v)
+            for v in dom_mods.values()
         ):
             raise ValueError(f"Invalid domain_code_modules in {label}")
+    if msv is not None and msv >= 2:
+        if not has_complete_v2_digests(entry):
+            raise ValueError(f"Incomplete manifest_schema_version={msv} metadata in {label}")
 
 
 def has_complete_v2_digests(manifest: dict[str, Any] | None) -> bool:
-    """Return True iff manifest/runtime dict carries all required v2 cryptographic digests."""
+    """Return True iff manifest/runtime dict carries ALL required v2 digests with exact canonical key sets (P1-01)."""
     if not isinstance(manifest, dict):
         return False
-    for key in ("requirements_sha256", "server_wiring_digest", "history_core_digest"):
+    for key in OPTIONAL_V2_SHA_FIELDS:
         val = manifest.get(key)
         if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
             return False
     schemas = manifest.get("tool_schema_digests")
-    if not isinstance(schemas, dict) or not schemas or any(
-        not isinstance(k, str) or not isinstance(v, str) or not SHA256_RE.fullmatch(v)
-        for k, v in schemas.items()
+    if (
+        not isinstance(schemas, dict)
+        or set(schemas.keys()) != REQUIRED_TOOL_SCHEMA_TIERS
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in schemas.values())
     ):
         return False
     domains = manifest.get("domain_code_digests")
-    if not isinstance(domains, dict) or not CANONICAL_MANIFEST_DOMAINS_SET.issubset(domains.keys()):
+    if (
+        not isinstance(domains, dict)
+        or set(domains.keys()) != CANONICAL_MANIFEST_DOMAINS_SET
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in domains.values())
+    ):
         return False
-    return all(isinstance(domains[d], str) and bool(SHA256_RE.fullmatch(domains[d])) for d in CANONICAL_MANIFEST_DOMAINS)
+    return True
 
 
 def classify_upgrade_tier(
@@ -343,6 +342,24 @@ def check_host_release(
     verified_clean = runtime.get("verified_clean") is True
     live_fp = runtime.get("content_fingerprint") if (binding_ok and verified_clean) else None
     live_match = match_release_by_fingerprint(releases_doc, live_fp)
+    if live_match is not None and has_complete_v2_digests(live_match):
+        if any(
+            runtime.get(field) != live_match.get(field)
+            for field in (
+                "manifest_schema_version",
+                "code_fingerprint",
+                "requirements_sha256",
+                "server_wiring_digest",
+                "history_core_digest",
+                "export_protocol_digest",
+                "tool_schema_digests",
+                "domain_code_digests",
+            )
+        ):
+            binding_ok = False
+            verified_clean = False
+            live_fp = None
+            live_match = None
     live_version = (
         live_match["version"]
         if live_match

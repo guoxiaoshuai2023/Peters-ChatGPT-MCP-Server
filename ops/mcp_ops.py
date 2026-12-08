@@ -51,6 +51,7 @@ from ops.common import (
     parse_utc,
     paths_overlap,
     read_json_strict,
+    sha256_canonical,
     utc_iso,
     validate_host_id,
     verify_self_sha256,
@@ -443,6 +444,24 @@ def refresh_host_ops(
             raise RuntimeError(
                 f"Refusing refresh_host_ops: supplied snapshot host_id={snapshot.get('host_id')!r} != {profile['host_id']!r}"
             )
+        if paths_overlap(output_dir, state_dir):
+            raise RuntimeError(f"Refusing refresh_host_ops: output_dir {output_dir} overlaps state_dir {state_dir}")
+        if paths_overlap(state_dir, runtime_dir) or paths_overlap(output_dir, runtime_dir):
+            raise RuntimeError("Refusing refresh_host_ops: state_dir/output_dir overlaps runtime_dir")
+
+        # P1-08: Always verify the ACTUAL write destinations before any write!
+        # Only reuse cached boundary_check without re-verifying when worktree_scopes are supplied
+        # OR when snapshot.boundary_check cryptographically binds the EXACT resolved (state_dir, output_dir, runtime_dir).
+        bchk_supplied = snapshot.get("boundary_check") or {}
+        destinations_cryptographically_bound = bool(
+            (snapshot.get("runtime") or {}).get("runtime_binding_verified") is True
+            and bchk_supplied.get("scope_verified") is True
+            and bchk_supplied.get("state_dir_outside_all_worktrees") is True
+            and bchk_supplied.get("output_dir_protected_from_mcp") is True
+            and bchk_supplied.get("verified_state_dir_sha256") == sha256_canonical(str(state_dir))
+            and bchk_supplied.get("verified_output_dir_sha256") == sha256_canonical(str(output_dir))
+            and bchk_supplied.get("verified_runtime_dir_sha256") == sha256_canonical(str(runtime_dir))
+        )
         if worktree_scopes is not None:
             verify_profile_write_boundaries(
                 profile,
@@ -453,6 +472,16 @@ def refresh_host_ops(
                 verified_snapshot=snapshot,
                 verified_worktree_scopes=worktree_scopes,
             )
+        elif not destinations_cryptographically_bound:
+            verify_profile_write_boundaries(
+                profile,
+                state_dir_override=state_dir,
+                output_dir_override=output_dir,
+                check_state_dir=True,
+                check_output_dir=True,
+                direct_argv=direct_argv,
+                skip_live_service_checks=skip_live_service_checks,
+            )
         snap = snapshot
 
     bchk = snap.get("boundary_check") or {}
@@ -460,7 +489,7 @@ def refresh_host_ops(
         raise RuntimeError(
             f"Refusing refresh_host_ops: snapshot boundary_check not verified for state_dir {state_dir}"
         )
-    if bchk.get("output_dir_protected_from_mcp") is False:
+    if snapshot is None and bchk.get("output_dir_protected_from_mcp") is not True:
         raise RuntimeError(
             f"Refusing to render local outputs into unverified/exposed output_dir {output_dir}: {bchk.get('output_dir_issues')}"
         )
@@ -581,6 +610,7 @@ def _extract_digests_from_snapshot(snap: dict[str, Any], spec: dict[str, Any]) -
         "server_wiring_digest": rt.get("server_wiring_digest"),
         "core_auth_digest": dom_digests.get("core_auth"),
         "export_protocol_digest": rt.get("export_protocol_digest"),
+        "history_core_digest": rt.get("history_core_digest"),
     }
 
 
@@ -641,6 +671,7 @@ def _prepare_acceptance_record(
     explicit_wiring = spec.get("verified_server_wiring_digest") or spec.get("server_wiring_digest")
     explicit_auth = spec.get("verified_core_auth_digest") or spec.get("core_auth_digest")
     explicit_exp_proto = spec.get("verified_export_protocol_digest") or spec.get("export_protocol_digest")
+    explicit_hist_core = spec.get("verified_history_core_digest") or spec.get("history_core_digest")
 
     has_sha_pin = bool(exp_sha)
     has_triple_pin = bool(exp_seq is not None and exp_rt and exp_scope)
@@ -655,6 +686,7 @@ def _prepare_acceptance_record(
     wiring_fp: str | None = None
     auth_fp: str | None = None
     exp_proto_fp: str | None = None
+    hist_core_fp: str | None = None
     canary_tier = spec.get("canary_tier")
     canary_domains = spec.get("canary_domains")
     bound_seq: int | None = None
@@ -694,6 +726,7 @@ def _prepare_acceptance_record(
             wiring_fp = t_entry.get("expected_server_wiring_digest")
             auth_fp = t_entry.get("expected_core_auth_digest")
             exp_proto_fp = t_entry.get("expected_export_protocol_digest")
+            hist_core_fp = t_entry.get("expected_history_core_digest")
             if canary_tier is None:
                 canary_tier = t_entry.get("canary_tier")
             if canary_domains is None:
@@ -736,6 +769,7 @@ def _prepare_acceptance_record(
             wiring_fp = digs["server_wiring_digest"]
             auth_fp = digs["core_auth_digest"]
             exp_proto_fp = digs["export_protocol_digest"]
+            hist_core_fp = digs["history_core_digest"]
             bound_seq = snap.get("snapshot_seq")
             bound_sha = snap.get("self_sha256")
             bound_captured_at = snap.get("captured_at_utc")
@@ -769,6 +803,7 @@ def _prepare_acceptance_record(
             wiring_fp = digs["server_wiring_digest"]
             auth_fp = digs["core_auth_digest"]
             exp_proto_fp = digs["export_protocol_digest"]
+            hist_core_fp = digs["history_core_digest"]
             bound_seq = snap.get("snapshot_seq")
             bound_sha = snap.get("self_sha256")
             bound_captured_at = snap.get("captured_at_utc")
@@ -791,6 +826,7 @@ def _prepare_acceptance_record(
         _assert_binding_match(source_name, "server_wiring_digest", wiring_fp, explicit_wiring)
         _assert_binding_match(source_name, "core_auth_digest", auth_fp, explicit_auth)
         _assert_binding_match(source_name, "export_protocol_digest", exp_proto_fp, explicit_exp_proto)
+        _assert_binding_match(source_name, "history_core_digest", hist_core_fp, explicit_hist_core)
 
         if bound_captured_at is not None:
             cap_dt = parse_utc(bound_captured_at)
@@ -820,6 +856,7 @@ def _prepare_acceptance_record(
         wiring_fp = explicit_wiring
         auth_fp = explicit_auth
         exp_proto_fp = explicit_exp_proto
+        hist_core_fp = explicit_hist_core
         contract_ver = explicit_contract or exp_contract or ACCEPTANCE_CONTRACT_VERSION
         _assert_binding_match("explicit args", "runtime_fingerprint", rt_fp, exp_rt)
         _assert_binding_match("explicit args", "policy_digest", pol_fp, exp_pol)
@@ -869,6 +906,8 @@ def _prepare_acceptance_record(
         rec["verified_core_auth_digest"] = auth_fp
     if exp_proto_fp is not None:
         rec["verified_export_protocol_digest"] = exp_proto_fp
+    if hist_core_fp is not None:
+        rec["verified_history_core_digest"] = hist_core_fp
     if canary_tier is not None:
         rec["canary_tier"] = canary_tier
     if canary_domains is not None:
@@ -949,6 +988,7 @@ def _cmd_record(args: argparse.Namespace) -> dict[str, Any]:
         "server_wiring_digest": args.server_wiring_digest,
         "core_auth_digest": args.core_auth_digest,
         "export_protocol_digest": args.export_protocol_digest,
+        "history_core_digest": args.history_core_digest,
         "canary_tier": args.canary_tier,
         "canary_domains": args.canary_domain,
         "tested_projects": args.tested_project,
@@ -1335,6 +1375,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--server-wiring-digest")
     p_rec.add_argument("--core-auth-digest")
     p_rec.add_argument("--export-protocol-digest")
+    p_rec.add_argument("--history-core-digest")
     p_rec.add_argument("--canary-tier", choices=("tier0_patch", "tier1_core", "tier2_major"))
     p_rec.add_argument("--canary-domain", action="append")
     p_rec.add_argument("--tested-project", action="append")

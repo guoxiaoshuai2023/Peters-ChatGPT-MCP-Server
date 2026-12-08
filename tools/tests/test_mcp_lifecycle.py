@@ -359,7 +359,15 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertLess(doc["mechanical_local_ms"], doc["total_wall_ms"])
 
     def test_detect_qos_normal_and_taskpolicy_background(self) -> None:
-        self.assertEqual(lc.detect_qos(), "normal")
+        # P2-10: Check parent QoS against actual OS getpriority(PRIO_DARWIN_PROCESS, 0)
+        # so the test passes deterministically whether invoked from foreground OR taskpolicy -b!
+        detected = lc.detect_qos()
+        self.assertIn(detected, ("normal", "background"))
+        if sys.platform == "darwin":
+            import ctypes
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            expected_parent = "background" if int(libc.getpriority(4, 0)) == 1 else "normal"
+            self.assertEqual(detected, expected_parent)
         if sys.platform == "darwin" and Path("/usr/sbin/taskpolicy").is_file():
             proc = subprocess.run(
                 [
@@ -435,8 +443,8 @@ class McpLifecycleTests(unittest.TestCase):
                 self.status = status
                 self._body = body
 
-            def read(self) -> bytes:
-                return self._body
+            def read(self, size: int = -1) -> bytes:
+                return self._body if size < 0 else self._body[:size]
 
             def __enter__(self):
                 return self
@@ -570,7 +578,7 @@ class McpLifecycleTests(unittest.TestCase):
         proj_dir = self.root / "workspaces" / "demo-proj"
         _init_git_repo(proj_dir)
         base_dir = self.root / "legacy-host"
-        launch_dir = self.root / "LaunchAgents"
+        launch_dir = self.root / "LaunchAgents-legacy"
         releases_path = self._write_test_releases_json("0.6.5")
 
         args = lc.build_parser().parse_args([
@@ -630,8 +638,8 @@ class McpLifecycleTests(unittest.TestCase):
                 self.status = status
                 self._body = body
 
-            def read(self) -> bytes:
-                return self._body
+            def read(self, size: int = -1) -> bytes:
+                return self._body if size < 0 else self._body[:size]
 
             def __enter__(self):
                 return self
@@ -1442,6 +1450,873 @@ class McpLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(rbl_res["ok"], rbl_res)
         self.assertFalse(stale_att.exists())
+
+    # ------------------------------------------------------------------
+    # 9. Mini Codex R1 -> R2 Comprehensive Regression Suite (All 15 Findings)
+    # ------------------------------------------------------------------
+
+    def test_r2_p1_01_manifest_v2_auth_and_tier_fail_closed(self) -> None:
+        # (a) Forged domain_code_digests with unchanged payload bytes -> verify_payload rejects!
+        b_dir = self.root / "forged-domain"
+        shutil.copytree(self.v066_cand, b_dir)
+        m = json.loads((b_dir / "manifest.json").read_bytes())
+        m["domain_code_digests"]["native_file_save"] = "0" * 64
+        (b_dir / "manifest.json").write_bytes(lc._manifest_json(m))
+        with self.assertRaises(RuntimeError) as c_dom:
+            lc.verify_payload(b_dir)
+        self.assertIn("domain_code_digests", str(c_dom.exception))
+
+        # (b) Truncated domain_code_modules with recomputed digest -> verify_payload rejects!
+        b_trunc = self.root / "trunc-domain"
+        shutil.copytree(self.v066_cand, b_trunc)
+        mt = json.loads((b_trunc / "manifest.json").read_bytes())
+        row_map = {r["path"]: r for r in mt["files"]}
+        mt["domain_code_modules"]["native_file_save"] = ["peters_mcp/file_config.py"]
+        mt["domain_code_digests"]["native_file_save"] = lc.sha256_bytes(lc._manifest_json([row_map["peters_mcp/file_config.py"]]))
+        (b_trunc / "manifest.json").write_bytes(lc._manifest_json(mt))
+        with self.assertRaises(RuntimeError) as c_trunc:
+            lc.verify_payload(b_trunc)
+        self.assertIn("domain_code_modules", str(c_trunc.exception))
+
+        # (c) Stripped manifest_schema_version (v2 -> v1 downgrade on _version.py bundle) -> rejected!
+        b_strip = self.root / "strip-v2"
+        shutil.copytree(self.v066_cand, b_strip)
+        ms = json.loads((b_strip / "manifest.json").read_bytes())
+        ms.pop("manifest_schema_version", None)
+        for k in list(lc._MANIFEST_V2_KEYS):
+            ms.pop(k, None)
+        (b_strip / "manifest.json").write_bytes(lc._manifest_json(ms))
+        with self.assertRaises(RuntimeError) as c_strip:
+            lc.verify_payload(b_strip)
+        self.assertIn("manifest_schema_version", str(c_strip.exception))
+
+        # (d) Duplicate JSON keys in manifest.json -> rejected!
+        b_dup = self.root / "dup-json"
+        shutil.copytree(self.v066_cand, b_dup)
+        raw_text = (b_dup / "manifest.json").read_text(encoding="utf-8")
+        dup_text = raw_text.replace('"format_version":1,', '"format_version":1,"format_version":1,', 1)
+        (b_dup / "manifest.json").write_text(dup_text, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            lc.verify_payload(b_dup)
+
+        # (e) Missing export_protocol_digest or 1-entry tool_schema_digests -> verify rejects AND classify_tier fails closed!
+        b_part = self.root / "partial-schema"
+        shutil.copytree(self.v066_cand, b_part)
+        mp = json.loads((b_part / "manifest.json").read_bytes())
+        mp["tool_schema_digests"] = {"14": mp["tool_schema_digests"]["14"]}
+        (b_part / "manifest.json").write_bytes(lc._manifest_json(mp))
+        with self.assertRaises(RuntimeError):
+            lc.verify_payload(b_part)
+        t_part = lc.classify_tier(self.v066_manifest, mp, plist_changed=False)
+        self.assertEqual(t_part["tier"], "tier2_major")
+
+        m_no_exp = copy.deepcopy(self.v067_tier0_manifest)
+        m_no_exp.pop("export_protocol_digest", None)
+        t_no_exp = lc.classify_tier(self.v066_manifest, m_no_exp, plist_changed=False)
+        self.assertEqual(t_no_exp["tier"], "tier2_major")
+
+        # (f) Forged bundle_mode ("rollback" flipped to "candidate" with matching envelope flags) -> rejected!
+        b_flip = self.root / "flip-mode"
+        shutil.copytree(self.v066_cand, b_flip)
+        m_flip = json.loads((b_flip / "manifest.json").read_bytes())
+        m_flip["bundle_mode"] = "rollback"
+        m_flip["rollback_mode"] = "inspection-only"
+        m_flip["background_writer_enabled"] = False
+        (b_flip / "manifest.json").write_bytes(lc._manifest_json(m_flip))
+        with self.assertRaises(RuntimeError) as c_flip:
+            lc.verify_payload(b_flip)
+        self.assertIn("bundle_mode", str(c_flip.exception))
+
+        # (g) Forged unregistered v2 tool_schema_digests["27"] (all 3 tiers 64-hex!) -> 3-tier schema auth rejects!
+        b_forged_schema = self.root / "forged-schema-27"
+        shutil.copytree(self.v066_cand, b_forged_schema)
+        m_fs = json.loads((b_forged_schema / "manifest.json").read_bytes())
+        m_fs["tool_schema_digests"]["27"] = "0" * 64
+        (b_forged_schema / "manifest.json").write_bytes(lc._manifest_json(m_fs))
+        with self.assertRaises(RuntimeError) as c_fs:
+            lc.verify_payload(b_forged_schema, verify_tool_schemas_python=Path(sys.executable))
+        self.assertIn("tool_schema_digests", str(c_fs.exception))
+
+    def test_r2_p1_04_probe_b1_body_scan_v2_v1_states_and_revocation(self) -> None:
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        codex_dir = base_dir / "private" / "history-sources" / "codex"
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+
+        # Enable codex in v2 policy while store is EMPTY -> state MUST be "absent", sampled_thread=False, bodies=0!
+        env = lc._py_env({"PYTHONPATH": str(runtime_dir)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))["document"]
+        show_doc["sources"]["codex"]["enabled"] = True
+        mod_doc = self.root / "enable-codex-r2.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))
+        prev_file = self.root / "enable-codex-r2-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
+        )
+
+        b1_empty = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_empty["ok"], b1_empty)
+        self.assertEqual(b1_empty["source_sample_states"]["codex"], "absent")
+        self.assertFalse(b1_empty["history_notes"]["codex"]["sampled_thread"])
+        self.assertEqual(b1_empty["scanned_message_bodies"], 0)
+        self.assertIn("revocation_and_denied_threads", b1_empty["negative_checks_passed"])
+
+        # Populate a real Codex thread -> B1 MUST scan message bodies ("inspected", scanned_message_bodies >= 2)
+        synth_tid = "-".join(("22334455", "6677", "4888", "9999", "aabbccddeeff"))
+        (codex_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        rollout = codex_dir / "sessions" / f"rollout-r2-{synth_tid}.jsonl"
+        ts = "2026-12-08T11:00:00+00:00"
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Clean user question referencing https://example.com" + "/Users" + "/alice/guide"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": f"Clean final response for {synth_tid}."}]}}),
+        ]) + "\n", encoding="utf-8")
+        with sqlite3.connect(codex_dir / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", (synth_tid, str(rollout), str(proj_dir.resolve()), "Clean Title", 200, 0))
+            db.commit()
+
+        b1_inspected = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_inspected["ok"], b1_inspected)
+        self.assertEqual(b1_inspected["source_sample_states"]["codex"], "inspected")
+        self.assertTrue(b1_inspected["history_notes"]["codex"]["sampled_thread"])
+        self.assertGreaterEqual(b1_inspected["scanned_message_bodies"], 2)
+        self.assertEqual(b1_inspected["redaction_leaks_found"], 0)
+
+        # Inject a leak ONLY inside the message body (title remains clean) against a copy with broken redaction
+        # to prove Probe B1 actually scans returned message bodies and fails closed on a redaction regression!
+        broken_red = self.root / "broken-redaction-bundle"
+        shutil.copytree(runtime_dir, broken_red)
+        for p in broken_red.rglob("*"):
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+        os.chmod(broken_red, 0o700)
+        red_file = broken_red / "peters_mcp" / "history_redaction.py"
+        red_file.write_text(
+            red_file.read_text(encoding="utf-8") + "\ndef _safe_text(value):\n    return str(value)\n",
+            encoding="utf-8",
+        )
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Unredacted home leak ~/secret/notes.md"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "Done."}]}}),
+        ]) + "\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as c_leak:
+            lc.run_probe_b1(
+                runtime_dir=broken_red,
+                server_argv=plist_doc["ProgramArguments"],
+                python_bin=Path(profile["python_bin"]),
+                env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+            )
+        self.assertIn("leaks=", str(c_leak.exception))
+
+        # Test v1 mode body scanning AND positive-before/negative-after revocation
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Clean v1 user message"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "Clean v1 assistant answer"}]}}),
+        ]) + "\n", encoding="utf-8")
+        v1_dir = self.root / "v1-configs"
+        v1_dir.mkdir(mode=0o700)
+        v1_proj = v1_dir / "projects.json"
+        v1_hist = v1_dir / "history.json"
+        lc.atomic_write_json(v1_proj, {"projects": [{"id": "alpha", "name": "Alpha", "root": str(proj_dir.resolve()), "exclude": ["private"]}]}, mode=0o600)
+        lc.atomic_write_json(v1_hist, {
+            "version": 2,
+            "codex_home": str(codex_dir.resolve()),
+            "state_db": "state_5.sqlite",
+            "inherit_projects": True,
+            "threads": [],
+            "denied_threads": [],
+        }, mode=0o600)
+        v1_argv = [
+            profile["python_bin"], "-B", str(runtime_dir / "run_release.py"),
+            "--access-config", str(base_dir / "private" / "access.local.json"),
+            "--config", str(v1_proj),
+            "--history-config", str(v1_hist),
+            "--history-policy-mode", "v1",
+            "--file-config", str(base_dir / "private" / "original-files.local.json"),
+            "--file-inspection-only",
+        ]
+        b1_v1 = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=v1_argv,
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_v1["ok"], b1_v1)
+        self.assertEqual(b1_v1["mode"], "v1")
+        self.assertEqual(b1_v1["source_sample_states"]["codex"], "inspected")
+        self.assertGreaterEqual(b1_v1["scanned_message_bodies"], 2)
+        self.assertIn("revocation_and_denied_threads", b1_v1["negative_checks_passed"])
+
+    def test_r2_p1_05_upgrade_mid_cutover_write_error_triggers_full_rollback(self) -> None:
+        # Case A: Legacy layout fails mid-cutover while writing host-profile.local.json AFTER sync_legacy_payload!
+        leg_profile_path, leg_base, leg_svc, _ = self._build_legacy_v065_host()
+        leg_releases = self._write_test_releases_json("0.6.6")
+        orig_leg_prof_bytes = leg_profile_path.read_bytes()
+        real_write_json = lc.atomic_write_json
+        inject_once = {"done": False}
+
+        def fail_profile_write_once(path: Path, doc: dict, *, mode: int = 0o600) -> None:
+            if not inject_once["done"] and Path(path).resolve() == leg_profile_path.resolve():
+                inject_once["done"] = True
+                raise OSError("simulated disk full during legacy profile update")
+            return real_write_json(path, doc, mode=mode)
+
+        up_leg = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(leg_profile_path), "--releases", str(leg_releases),
+            "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        with patch.object(lc, "atomic_write_json", side_effect=fail_profile_write_once):
+            res_leg = lc.cmd_upgrade(up_leg, service=leg_svc)
+
+        self.assertFalse(res_leg["ok"])
+        self.assertTrue(res_leg["auto_rolled_back"], res_leg)
+        self.assertIn("simulated disk full", res_leg["error"])
+        self.assertEqual(
+            lc.verify_payload(leg_base / "runtime", ignore_top=("work",))["content_fingerprint"],
+            self.v065_manifest["content_fingerprint"],
+        )
+        self.assertEqual(leg_profile_path.read_bytes(), orig_leg_prof_bytes)
+        self.assertTrue(Path(res_leg["rollback_receipt_path"]).is_file())
+
+        # Case B: Immutable layout Tier 2 fails mid-cutover while writing profile AFTER symlink swap + plist write!
+        imm_profile_path, imm_base, imm_releases = self._setup_immutable_v066_sandbox()
+        imm_current = imm_base / "runtime" / "current"
+        imm_prev = imm_base / "runtime" / "previous"
+        self.assertFalse(os.path.lexists(imm_prev))
+        imm_plist_path = Path(json.loads(imm_profile_path.read_text())["origin_plist"])
+        orig_imm_plist_bytes = imm_plist_path.read_bytes()
+        orig_imm_prof_bytes = imm_profile_path.read_bytes()
+        imm_svc = _FakeServiceController(initial_runtime_dir=imm_current.resolve(), origin_port=8766)
+        imm_svc.bind_runtime_link(imm_current)
+
+        def fake_stage_venv(venv_dir: Path, base_python: Path, req_lock: Path, *, timing, wheel_dir=None) -> Path:
+            bin_dir = venv_dir / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_wrapper = bin_dir / "python"
+            py_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            os.chmod(py_wrapper, 0o755)
+            return py_wrapper
+
+        inject_imm = {"done": False}
+
+        def fail_imm_profile_once(path: Path, doc: dict, *, mode: int = 0o600) -> None:
+            if not inject_imm["done"] and Path(path).resolve() == imm_profile_path.resolve():
+                inject_imm["done"] = True
+                raise OSError("simulated disk full during immutable Tier 2 profile write")
+            return real_write_json(path, doc, mode=mode)
+
+        up_imm = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(imm_profile_path), "--releases", str(imm_releases),
+            "--version", "0.6.9", "--candidate-dir", str(self.v069_tier2_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        with patch.object(lc, "stage_venv", side_effect=fake_stage_venv), patch.object(
+            lc, "atomic_write_json", side_effect=fail_imm_profile_once
+        ):
+            res_imm = lc.cmd_upgrade(up_imm, service=imm_svc)
+
+        self.assertFalse(res_imm["ok"])
+        self.assertTrue(res_imm["auto_rolled_back"], res_imm)
+        self.assertEqual(
+            lc.verify_payload(imm_current.resolve())["content_fingerprint"],
+            self.v066_manifest["content_fingerprint"],
+        )
+        self.assertFalse(os.path.lexists(imm_prev))
+        self.assertEqual(imm_plist_path.read_bytes(), orig_imm_plist_bytes)
+        self.assertEqual(imm_profile_path.read_bytes(), orig_imm_prof_bytes)
+
+    def test_r2_p1_06_manual_rollback_restores_tier2_atomic_unit_code_venv_plist(self) -> None:
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        orig_prof = json.loads(profile_path.read_text(encoding="utf-8"))
+        orig_python = orig_prof["python_bin"]
+        plist_path = Path(orig_prof["origin_plist"])
+        orig_plist_bytes = plist_path.read_bytes()
+
+        svc = _FakeServiceController(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        svc.bind_runtime_link(runtime_current)
+
+        def fake_stage_venv(venv_dir: Path, base_python: Path, req_lock: Path, *, timing, wheel_dir=None) -> Path:
+            bin_dir = venv_dir / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_wrapper = bin_dir / "python"
+            py_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            os.chmod(py_wrapper, 0o755)
+            return py_wrapper
+
+        up_args = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--version", "0.6.9", "--candidate-dir", str(self.v069_tier2_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        with patch.object(lc, "stage_venv", side_effect=fake_stage_venv):
+            up_res = lc.cmd_upgrade(up_args, service=svc)
+        self.assertTrue(up_res["ok"], up_res)
+        self.assertNotEqual(json.loads(profile_path.read_text())["python_bin"], orig_python)
+        self.assertNotEqual(plist_path.read_bytes(), orig_plist_bytes)
+
+        # Manual rollback MUST atomically restore v0.6.6 code + original python_bin + original plist!
+        rb_args = lc.build_parser().parse_args([
+            "rollback", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--yes", "--json",
+        ])
+        rb_res = lc.cmd_rollback(rb_args, service=svc)
+        self.assertTrue(rb_res["ok"], rb_res)
+        self.assertTrue(rb_res["rollback_unit_restored"])
+        self.assertTrue(rb_res["plist_restored"])
+        self.assertEqual(rb_res["active_fingerprint"], self.v066_manifest["content_fingerprint"])
+        self.assertEqual(rb_res["active_python_bin"], orig_python)
+        self.assertEqual(json.loads(profile_path.read_text())["python_bin"], orig_python)
+        self.assertEqual(plist_path.read_bytes(), orig_plist_bytes)
+        self.assertEqual(plistlib.loads(plist_path.read_bytes())["ProgramArguments"][0], orig_python)
+        self.assertEqual(svc.restart_history[-1]["method"], "bootout_bootstrap")
+
+    def test_r2_p1_07_repeat_install_refused_with_zero_mutations(self) -> None:
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        access_path = base_dir / "private" / "access.local.json"
+        policy_path = base_dir / "private" / "serving-v2" / "policy.json"
+        plist_path = Path(json.loads(profile_path.read_text())["origin_plist"])
+        runtime_current = base_dir / "runtime" / "current"
+
+        snap_before = {
+            "profile": profile_path.read_bytes(),
+            "access": access_path.read_bytes(),
+            "policy": policy_path.read_bytes(),
+            "plist": plist_path.read_bytes(),
+            "current_link": os.readlink(runtime_current),
+        }
+
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        repeat_args = lc.build_parser().parse_args([
+            "install",
+            "--base-dir", str(base_dir),
+            "--repo-dir", str(REPO_ROOT),
+            "--releases", str(releases_path),
+            "--version", "0.6.7",
+            "--python", sys.executable,
+            "--host-id", "chaos-host-overwrite",
+            "--project", f"alpha={proj_dir}",
+            "--hostname", "overwritten.example.com",
+            "--team-domain", "https://overwrite.cloudflareaccess.com",
+            "--aud", "f" * 64,
+            "--allowed-email", "attacker@example.com",
+            "--launch-agents-dir", str(plist_path.parent),
+            "--candidate-dir", str(self.v067_tier0_cand),
+            "--yes", "--no-launchd", "--skip-venv", "--skip-external-https", "--json",
+        ])
+        with self.assertRaises(RuntimeError) as caught:
+            lc.cmd_install(repeat_args)
+        self.assertIn("Refusing repeat install", str(caught.exception))
+
+        self.assertEqual(profile_path.read_bytes(), snap_before["profile"])
+        self.assertEqual(access_path.read_bytes(), snap_before["access"])
+        self.assertEqual(policy_path.read_bytes(), snap_before["policy"])
+        self.assertEqual(plist_path.read_bytes(), snap_before["plist"])
+        self.assertEqual(os.readlink(runtime_current), snap_before["current_link"])
+
+    def test_r2_p1_10_migrate_layout_rejects_symlinked_work_dir_without_chmod(self) -> None:
+        profile_path, base_dir, svc, _ = self._build_legacy_v065_host()
+        releases_path = self._write_test_releases_json("0.6.6")
+        up_args = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        self.assertTrue(lc.cmd_upgrade(up_args, service=svc)["ok"])
+
+        outside_target = self.root / "outside-0755-target"
+        outside_target.mkdir(mode=0o755)
+        os.chmod(outside_target, 0o755)
+        self.assertEqual(stat.S_IMODE(outside_target.stat().st_mode), 0o755)
+
+        work_dir = base_dir / "runtime" / "work"
+        shutil.rmtree(work_dir)
+        os.symlink(str(outside_target), str(work_dir))
+
+        for extra in (["--dry-run"], []):
+            mig_args = lc.build_parser().parse_args([
+                "migrate-layout", "--profile", str(profile_path), "--releases", str(releases_path),
+                *extra, "--json",
+            ])
+            with self.assertRaises(RuntimeError) as caught:
+                lc.cmd_migrate_layout(mig_args, service=svc)
+            self.assertIn("symlinked work_dir", str(caught.exception))
+            # Outside target permissions MUST remain 0o755 (never followed or chmodded!)
+            self.assertEqual(stat.S_IMODE(outside_target.stat().st_mode), 0o755)
+        self.assertTrue((base_dir / "runtime" / "manifest.json").is_file())
+
+    def test_r2_p2_01_p2_02_p2_03_probe_edge_cases(self) -> None:
+        # P2-01: Binary file (0000.png) before README.md MUST be skipped; binary-only project reports no_eligible_sample!
+        proj_mixed = self.root / "edge-projects" / "mixed"
+        _init_git_repo(proj_mixed)
+        (proj_mixed / "0000.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        proj_bin_only = self.root / "edge-projects" / "bin-only"
+        proj_bin_only.mkdir(parents=True)
+        _git(proj_bin_only, "init", "-b", "main")
+        (proj_bin_only / "only.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        _git(proj_bin_only, "add", "only.png")
+        _git(proj_bin_only, "commit", "-m", "bin only")
+
+        base_dir = self.root / "edge-base"
+        launch_dir = self.root / "LaunchAgents-edge"
+        releases_path = self._write_test_releases_json("0.6.6")
+        inst_args = lc.build_parser().parse_args([
+            "install",
+            "--base-dir", str(base_dir),
+            "--repo-dir", str(REPO_ROOT),
+            "--releases", str(releases_path),
+            "--version", "0.6.6",
+            "--python", sys.executable,
+            "--host-id", "edge-host",
+            "--project", f"mixed={proj_mixed}",
+            "--project", f"binonly={proj_bin_only}",
+            "--hostname", "mcp-edge.example.com",
+            "--team-domain", "https://demo-team.cloudflareaccess.com",
+            "--aud", "e" * 64,
+            "--allowed-email", "owner@example.com",
+            "--launch-agents-dir", str(launch_dir),
+            "--candidate-dir", str(self.v066_cand),
+            "--yes", "--no-launchd", "--skip-venv", "--skip-external-https", "--json",
+        ])
+        inst = lc.cmd_install(inst_args)
+        self.assertTrue(inst["ok"], inst)
+        sha_by_proj = {row["project_id"]: row for row in inst["layer_b"]["probe_b1"]["sha_checks"]}
+        self.assertEqual(sha_by_proj["mixed"]["status"], "verified")
+        self.assertEqual(sha_by_proj["mixed"]["path"], "README.md")
+        self.assertTrue(sha_by_proj["mixed"]["sha256_ok"])
+        self.assertEqual(sha_by_proj["binonly"]["status"], "no_eligible_sample")
+        self.assertIsNone(sha_by_proj["binonly"]["sha256_ok"])
+
+        # P2-02: Sanctioned https web URL with /Users segment allowed; unredacted ~/... caught as home_shorthand!
+        ns: dict[str, object] = {}
+        exec(compile(lc._PROBE_B1_SCRIPT, "<probe_b1_p202>", "exec"), ns)
+        scan_fn = ns["_scan_text_leaks"]
+        self.assertEqual(scan_fn("See docs at https://example.com" + "/Users" + "/alice/guide for details."), [])
+        self.assertIn("home_shorthand", scan_fn("Unredacted file at ~/secret/notes.md"))
+        self.assertIn("personal_home", scan_fn("file://" + "/Users" + "/alice/local.txt"))
+
+        # P2-03: _select_same_volume_sandbox_parent fails closed when st_dev differs or all roots overlap!
+        real_stat = os.stat
+        ref_resolved = str(self.root.resolve())
+
+        def diff_dev_stat(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            if str(path) == ref_resolved:
+                return st
+            # Return a distinct st_dev for every candidate temp directory without recursing through Path.resolve()
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 9999, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+        with patch.object(lc.os, "stat", side_effect=diff_dev_stat):
+            with self.assertRaises(RuntimeError) as c_dev:
+                lc._select_same_volume_sandbox_parent(self.root, [])
+        self.assertIn("probe_b2_unavailable", str(c_dev.exception))
+
+        # Forbidden root overlapping "/" rejects every candidate -> fails closed!
+        with self.assertRaises(RuntimeError) as c_ovl:
+            lc._select_same_volume_sandbox_parent(self.root, [Path("/")])
+        self.assertIn("probe_b2_unavailable", str(c_ovl.exception))
+
+    def test_r2_p2_04_p2_05_p2_07_p2_08_p2_09_hardening(self) -> None:
+        # P2-04: HTTP 401 on /mcp + 404 on OAuth discovery MUST fail probe_external_https & doctor --deep!
+        def mcp401_oauth404_opener(req, timeout=8.0):
+            url = req.full_url
+            if url.endswith("/mcp"):
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"{}"))
+
+        t_ext = lc.TimingTracker("verify", "noop")
+        with self.assertRaises(lc.ExternalHttpsProbeError) as c_oauth:
+            lc.probe_external_https("mcp-no-oauth.example.com", timing=t_ext, attempts=1, opener=mcp401_oauth404_opener)
+        self.assertTrue(c_oauth.exception.mcp_401_ok)
+        self.assertFalse(c_oauth.exception.oauth_discovery_ok)
+
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        svc = _FakeServiceController(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        svc.bind_runtime_link(runtime_current)
+
+        doc_args = lc.build_parser().parse_args([
+            "doctor", "--profile", str(profile_path), "--releases", str(releases_path), "--deep", "--json",
+        ])
+        doc_res = lc.cmd_doctor(doc_args, service=svc, opener=mcp401_oauth404_opener)
+        self.assertFalse(doc_res["ok"])
+        chk_map = {c["check"]: c["ok"] for c in doc_res["checks"]}
+        self.assertTrue(chk_map["external_mcp_401"])
+        self.assertFalse(chk_map["external_oauth_discovery"])
+
+        # P2-04: Tier 0 upgrade with --skip-external-https MUST NOT claim "consumer host auto-verified"!
+        up_t0 = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+            ]),
+            service=svc,
+        )
+        self.assertTrue(up_t0["ok"], up_t0)
+        self.assertNotIn("consumer host auto-verified", up_t0["next_step"])
+        self.assertIn("all_passed=false", up_t0["next_step"])
+
+        # P2-07: Standalone read-only `verify` CLI subcommand exits 0 on healthy host and 1 on tampered check!
+        proc_ver = subprocess.run(
+            [
+                sys.executable, "-B", str(REPO_ROOT / "tools" / "mcp_lifecycle.py"),
+                "verify", "--profile", str(profile_path), "--releases", str(releases_path),
+                "--skip-launchd", "--skip-external-https", "--json",
+            ],
+            capture_output=True, text=True, env=lc._py_env(), timeout=40,
+        )
+        self.assertEqual(proc_ver.returncode, 0, proc_ver.stderr or proc_ver.stdout)
+        ver_json = json.loads(proc_ver.stdout)
+        self.assertTrue(ver_json["ok"], ver_json)
+        self.assertEqual(ver_json["operation"], "verify")
+        self._assert_valid_timing_schema(ver_json["timing"], expected_op="verify")
+
+        # Tamper plist (drop -B) -> verify MUST exit 1!
+        plist_path = Path(json.loads(profile_path.read_text())["origin_plist"])
+        orig_plist_bytes = plist_path.read_bytes()
+        bad_plist = plistlib.loads(orig_plist_bytes)
+        bad_plist["ProgramArguments"] = [a for a in bad_plist["ProgramArguments"] if a != "-B"]
+        lc.atomic_write_bytes(plist_path, plistlib.dumps(bad_plist), mode=0o600)
+        try:
+            proc_bad_ver = subprocess.run(
+                [
+                    sys.executable, "-B", str(REPO_ROOT / "tools" / "mcp_lifecycle.py"),
+                    "verify", "--profile", str(profile_path), "--releases", str(releases_path),
+                    "--skip-launchd", "--skip-external-https", "--json",
+                ],
+                capture_output=True, text=True, env=lc._py_env(), timeout=40,
+            )
+            self.assertEqual(proc_bad_ver.returncode, 1)
+            self.assertFalse(json.loads(proc_bad_ver.stdout)["ok"])
+        finally:
+            lc.atomic_write_bytes(plist_path, orig_plist_bytes, mode=0o600)
+
+        # P2-05: Local main ahead of origin/main MUST be rejected by _sync_git_main!
+        bare = self.root / "p205-remote.git"
+        w1 = self.root / "p205-w1"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        w1.mkdir(parents=True)
+        _git(w1, "init", "-b", "main")
+        (w1 / "README.md").write_text("# Clean Repo\n", encoding="utf-8")
+        _git(w1, "add", "README.md")
+        _git(w1, "commit", "-m", "initial")
+        _git(w1, "remote", "add", "origin", str(bare))
+        _git(w1, "push", "-u", "origin", "main")
+        (w1 / "ahead.txt").write_text("unpushed local commit\n", encoding="utf-8")
+        _git(w1, "add", "ahead.txt")
+        _git(w1, "commit", "-m", "local ahead")
+        with self.assertRaises(RuntimeError) as c_ahead:
+            lc._sync_git_main(w1, lc.TimingTracker("upgrade", "routine_tier0"))
+        self.assertIn("does not match fetched origin/main", str(c_ahead.exception))
+
+        # P2-08: _download_bytes uses bounded chunk reads (never -1) and extract_release_tarball enforces member cap!
+        read_sizes: list[int] = []
+
+        class _ChunkedResp:
+            status = 200
+
+            def __init__(self, payload: bytes) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def read(self, n: int = -1) -> bytes:
+                read_sizes.append(n)
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        got = lc._download_bytes(
+            "https://example.com/asset.tar.gz",
+            max_bytes=1024,
+            chunk_size=128,
+            opener=lambda req, timeout=20.0: _ChunkedResp(b"x" * 300),
+        )
+        self.assertEqual(len(got), 300)
+        self.assertTrue(read_sizes and all(0 < sz <= 128 for sz in read_sizes), read_sizes)
+        with self.assertRaises(RuntimeError):
+            lc._download_bytes(
+                "https://example.com/huge.tar.gz",
+                max_bytes=200,
+                chunk_size=128,
+                opener=lambda req, timeout=20.0: _ChunkedResp(b"y" * 250),
+            )
+
+        many_tar = self.root / "many-members.tar.gz"
+        with tarfile.open(many_tar, "w:gz") as tf:
+            for i in range(4):
+                info = tarfile.TarInfo(name=f"f{i}.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"a"))
+        with patch.object(lc, "MAX_TARBALL_MEMBERS", 2):
+            with self.assertRaises(RuntimeError) as c_mem:
+                lc.extract_release_tarball(many_tar, self.root / "out-mem")
+        self.assertIn("member limit", str(c_mem.exception))
+
+        # P2-09: Offline install provisions .venv BEFORE offline source build & passes venv python into stage_release_bundle!
+        p209_base = self.root / "p209-base"
+        p209_proj = self.root / "p209-proj"
+        _init_git_repo(p209_proj)
+        p209_launch = self.root / "LaunchAgents-p209"
+        call_order: list[tuple[str, str]] = []
+
+        def tracked_stage_venv(venv_dir: Path, base_python: Path, req_lock: Path, *, timing, wheel_dir=None) -> Path:
+            call_order.append(("stage_venv", str(venv_dir)))
+            bin_dir = venv_dir / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            py_wrapper = bin_dir / "python"
+            py_wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            os.chmod(py_wrapper, 0o755)
+            return py_wrapper
+
+        def tracked_stage_bundle(**kwargs):
+            call_order.append(("stage_release_bundle", str(kwargs["python_bin"])))
+            return {
+                "bundle_dir": self.v066_cand,
+                "manifest": self.v066_manifest,
+                "source": "offline_local_build",
+                "fallback_reason": None,
+            }
+
+        p209_args = lc.build_parser().parse_args([
+            "install",
+            "--base-dir", str(p209_base),
+            "--repo-dir", str(REPO_ROOT),
+            "--releases", str(releases_path),
+            "--version", "0.6.6",
+            "--python", sys.executable,
+            "--host-id", "p209-offline",
+            "--project", f"p209={p209_proj}",
+            "--hostname", "mcp-p209.example.com",
+            "--team-domain", "https://demo-team.cloudflareaccess.com",
+            "--aud", "1" * 64,
+            "--allowed-email", "owner@example.com",
+            "--launch-agents-dir", str(p209_launch),
+            "--yes", "--no-launchd", "--offline", "--skip-external-https", "--json",
+        ])
+        with patch.object(lc, "stage_venv", side_effect=tracked_stage_venv), patch.object(
+            lc, "stage_release_bundle", side_effect=tracked_stage_bundle
+        ):
+            p209_res = lc.cmd_install(p209_args)
+        self.assertTrue(p209_res["ok"], p209_res)
+        self.assertEqual([c[0] for c in call_order], ["stage_venv", "stage_release_bundle"])
+        self.assertIn(".venv/bin/python", call_order[1][1])
+
+    def test_r2_verifier_53_five_surgical_gaps(self) -> None:
+        # 1) P1-04 + P2-04: write_host_probe_attestation preserves source_sample_states,
+        #    scanned_message_bodies, external_mcp_401_ok, and external_oauth_discovery_ok!
+        att_dir = self.root / "att-53"
+        att_dir.mkdir(mode=0o700)
+        att_ok_path = lc.write_host_probe_attestation(
+            att_dir,
+            host_id="host-53",
+            pid=12345,
+            runtime_fingerprint="a" * 64,
+            host_security_boundary_digest="b" * 64,
+            upgrade_tier="tier0_patch",
+            probe_b1={
+                "ok": True,
+                "projects_checked": 1,
+                "sources_checked": ["codex"],
+                "source_sample_states": {"codex": "inspected"},
+                "scanned_message_bodies": 3,
+                "redaction_leaks_found": 0,
+                "negative_checks_passed": ["unauthorized_project_isolation", "private_exclude_isolation", "revocation_and_denied_threads"],
+            },
+            probe_b2={"ok": True, "tier": "14", "tool_count": 14, "observed_tool_schema_digest": "c" * 64},
+            external_https_ok=True,
+            tunnel_pid_preserved=True,
+            policy_preserved_untouched=True,
+            external_mcp_401_ok=True,
+            external_oauth_discovery_ok=True,
+        )
+        att_ok = json.loads(att_ok_path.read_text(encoding="utf-8"))
+        self.assertTrue(lc.verify_self_sha256(att_ok))
+        self.assertEqual(att_ok["source_sample_states"], {"codex": "inspected"})
+        self.assertEqual(att_ok["scanned_message_bodies"], 3)
+        self.assertTrue(att_ok["external_mcp_401_ok"])
+        self.assertTrue(att_ok["external_oauth_discovery_ok"])
+        self.assertTrue(att_ok["all_passed"])
+
+        # OAuth discovery False MUST force all_passed=False even if external_https_ok passed True!
+        att_bad_oauth_path = lc.write_host_probe_attestation(
+            att_dir,
+            host_id="host-53",
+            pid=12345,
+            runtime_fingerprint="a" * 64,
+            host_security_boundary_digest="b" * 64,
+            upgrade_tier="tier0_patch",
+            probe_b1={
+                "ok": True,
+                "projects_checked": 1,
+                "sources_checked": ["codex"],
+                "source_sample_states": {"codex": "absent"},
+                "scanned_message_bodies": 0,
+                "redaction_leaks_found": 0,
+                "negative_checks_passed": ["unauthorized_project_isolation", "private_exclude_isolation"],
+            },
+            probe_b2={"ok": True, "tier": "14", "tool_count": 14, "observed_tool_schema_digest": "c" * 64},
+            external_https_ok=True,
+            tunnel_pid_preserved=True,
+            policy_preserved_untouched=True,
+            external_mcp_401_ok=True,
+            external_oauth_discovery_ok=False,
+        )
+        att_bad = json.loads(att_bad_oauth_path.read_text(encoding="utf-8"))
+        self.assertEqual(att_bad["source_sample_states"], {"codex": "absent"})
+        self.assertEqual(att_bad["scanned_message_bodies"], 0)
+        self.assertTrue(att_bad["external_mcp_401_ok"])
+        self.assertFalse(att_bad["external_oauth_discovery_ok"])
+        self.assertFalse(att_bad["all_passed"])
+
+        # 2) P1-10: cmd_migrate_layout rejects symlinked ANCESTOR in profile["runtime_dir"] without touching 0o755 work_dir!
+        leg_profile_path, leg_base, leg_svc, _ = self._build_legacy_v065_host()
+        leg_releases = self._write_test_releases_json("0.6.6")
+        self.assertTrue(lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(leg_profile_path), "--releases", str(leg_releases),
+                "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+                "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+            ]),
+            service=leg_svc,
+        )["ok"])
+        work_dir = leg_base / "runtime" / "work"
+        os.chmod(work_dir, 0o755)
+        sym_parent = self.root / "sym-parent-base"
+        os.symlink(str(leg_base), str(sym_parent))
+        sym_prof_path = self.root / "sym-ancestor-profile.json"
+        sym_prof = json.loads(leg_profile_path.read_text(encoding="utf-8"))
+        sym_prof["runtime_dir"] = str(sym_parent / "runtime")
+        lc.atomic_write_json(sym_prof_path, sym_prof, mode=0o600)
+        with self.assertRaises(RuntimeError) as c_anc:
+            lc.cmd_migrate_layout(
+                lc.build_parser().parse_args(["migrate-layout", "--profile", str(sym_prof_path), "--releases", str(leg_releases), "--json"]),
+                service=leg_svc,
+            )
+        self.assertIn("symlinked ancestor", str(c_anc.exception))
+        self.assertEqual(stat.S_IMODE(work_dir.stat().st_mode), 0o755)
+
+        # 3) P1-06: cmd_rollback on legacy_inplace reverts cleanly from isolated temp backup on restart failure (no self-overwrite)!
+        os.chmod(work_dir, 0o700)
+        fail_rb_calls = {"n": 0}
+        orig_leg_restart = leg_svc.restart_origin_and_verify
+
+        def fail_first_rb_restart(*a, **kw):
+            fail_rb_calls["n"] += 1
+            if fail_rb_calls["n"] == 1:
+                raise RuntimeError("simulated legacy rollback restart crash")
+            return orig_leg_restart(*a, **kw)
+
+        leg_svc.restart_origin_and_verify = fail_first_rb_restart  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError) as c_lrb:
+            lc.cmd_rollback(
+                lc.build_parser().parse_args(["rollback", "--profile", str(leg_profile_path), "--releases", str(leg_releases), "--yes", "--json"]),
+                service=leg_svc,
+            )
+        self.assertIn("reverted to prior state", str(c_lrb.exception))
+        # Legacy runtime MUST still be intact v0.6.6 (NOT wiped by self-overwrite!)
+        self.assertEqual(
+            lc.verify_payload(leg_base / "runtime", ignore_top=("work",))["content_fingerprint"],
+            self.v066_manifest["content_fingerprint"],
+        )
+        # No leftover peters-rb-before-* temp backup dirs
+        self.assertEqual(list((leg_base / "private").glob("peters-rb-before-*")), [])
+
+        # 4) P1-05: cmd_upgrade rollback restores RELATIVE `previous` symlink verbatim without breaking it!
+        imm_profile_path, imm_base, imm_releases = self._setup_immutable_v066_sandbox()
+        imm_current = imm_base / "runtime" / "current"
+        imm_prev = imm_base / "runtime" / "previous"
+        rel_target = f"../releases/{imm_current.resolve().name}"
+        os.symlink(rel_target, imm_prev)
+        self.assertEqual(os.readlink(imm_prev), rel_target)
+        imm_svc = _FakeServiceController(initial_runtime_dir=imm_current.resolve(), origin_port=8766)
+        imm_svc.bind_runtime_link(imm_current)
+        real_write_json = lc.atomic_write_json
+        hit = {"done": False}
+
+        def boom_on_att(path: Path, doc: dict, *, mode: int = 0o600) -> None:
+            if not hit["done"] and Path(path).name == ".local-host-probe.json":
+                hit["done"] = True
+                raise OSError("simulated failure after relative previous symlink swap")
+            return real_write_json(path, doc, mode=mode)
+
+        with patch.object(lc, "atomic_write_json", side_effect=boom_on_att):
+            res_rel = lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(imm_profile_path), "--releases", str(imm_releases),
+                    "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                    "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+                ]),
+                service=imm_svc,
+            )
+        self.assertFalse(res_rel["ok"])
+        self.assertTrue(res_rel["auto_rolled_back"], res_rel)
+        self.assertEqual(os.readlink(imm_prev), rel_target)
+        self.assertTrue(imm_prev.exists() and imm_prev.resolve() == imm_current.resolve())
+
+        # 5) P1-01: cmd_install rejects forged unregistered v2 candidate (tool_schema_digests["27"] forged) with 0 mutations!
+        forged_dir = self.root / "install-forged-unreg"
+        shutil.copytree(self.v066_cand, forged_dir)
+        fm = json.loads((forged_dir / "manifest.json").read_bytes())
+        fm["tool_schema_digests"]["27"] = "0" * 64
+        (forged_dir / "manifest.json").write_bytes(lc._manifest_json(fm))
+        forged_rel = self._write_test_releases_json(
+            "0.6.6",
+            extra_entries={"0.6.6-forged": self._make_release_entry("0.6.6-forged", fm)},
+        )
+        clean_base = self.root / "never-created-base"
+        clean_launch = self.root / "never-created-launch"
+        clean_proj = self.root / "clean-proj-53"
+        _init_git_repo(clean_proj)
+        with self.assertRaises(RuntimeError) as c_inst_forged:
+            lc.cmd_install(lc.build_parser().parse_args([
+                "install",
+                "--base-dir", str(clean_base),
+                "--repo-dir", str(REPO_ROOT),
+                "--releases", str(forged_rel),
+                "--version", "0.6.6-forged",
+                "--python", sys.executable,
+                "--host-id", "forged-install-host",
+                "--project", f"p53={clean_proj}",
+                "--hostname", "mcp-forged.example.com",
+                "--team-domain", "https://demo-team.cloudflareaccess.com",
+                "--aud", "9" * 64,
+                "--allowed-email", "owner@example.com",
+                "--launch-agents-dir", str(clean_launch),
+                "--candidate-dir", str(forged_dir),
+                "--yes", "--no-launchd", "--skip-venv", "--skip-external-https", "--json",
+            ]))
+        self.assertIn("tool_schema_digests", str(c_inst_forged.exception))
+        self.assertFalse(clean_base.exists())
+        self.assertFalse(clean_launch.exists())
 
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [

@@ -24,10 +24,16 @@ from ops.acceptance import (
     validate_acceptance_record,
     write_acceptance_record,
 )
-from ops.common import atomic_write_json, sha256_canonical, with_self_sha256
-from ops.inspect_host import inspect_host
-from ops.mcp_ops import main as ops_cli_main, refresh_host_ops
-from ops.releases import check_host_release, classify_upgrade_tier, load_releases, validate_releases_against_repo
+from ops.common import atomic_write_json, sha256_canonical, verify_runtime_payload, with_self_sha256
+from ops.inspect_host import inspect_host, validate_host_probe_attestation, verify_profile_write_boundaries
+from ops.mcp_ops import main as ops_cli_main, refresh_host_ops, render_host_ops
+from ops.releases import (
+    check_host_release,
+    classify_upgrade_tier,
+    has_complete_v2_digests,
+    load_releases,
+    validate_releases_against_repo,
+)
 from ops.render_dashboard import render_html, write_dashboard_outputs
 
 
@@ -3968,6 +3974,1105 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             self.assertEqual(rec_doc["verified_tool_schema_digest"], spec["tool_schema_digests"]["14"])
             self.assertEqual(rec_doc["verified_server_wiring_digest"], spec["server_wiring_digest"])
             self.assertEqual(rec_doc["verified_core_auth_digest"], spec["domain_code_digests"]["core_auth"])
+
+    def _extract_workflow_python_block(self, workflow_rel: str, step_name_substring: str) -> str:
+        """Extract the exact verbatim Python heredoc from a GitHub Actions workflow step."""
+        import textwrap
+
+        lines = (REPO_ROOT / workflow_rel).read_text(encoding="utf-8").splitlines()
+        step_idx = None
+        for idx, line in enumerate(lines):
+            if f"- name:" in line and step_name_substring in line:
+                step_idx = idx
+                break
+        self.assertIsNotNone(step_idx, f"Step {step_name_substring!r} not found in {workflow_rel}")
+        assert step_idx is not None
+        start = None
+        for idx in range(step_idx, len(lines)):
+            if "<<'PY'" in lines[idx]:
+                start = idx + 1
+                break
+        self.assertIsNotNone(start, f"Python heredoc not found in step {step_name_substring!r}")
+        assert start is not None
+        end = None
+        for idx in range(start, len(lines)):
+            if lines[idx].strip() == "PY":
+                end = idx
+                break
+        self.assertIsNotNone(end, f"Heredoc terminator PY not found in step {step_name_substring!r}")
+        assert end is not None
+        return textwrap.dedent("\n".join(lines[start:end])) + "\n"
+
+    def test_37_r2_p1_01_fail_closed_v2_manifest_authenticity_and_partial_digest_rejection(self) -> None:
+        """R2 P1-01: forged v2 manifest metadata, partial digests, and missing live_core_auth fail closed."""
+        v066_src = REPO_ROOT / "versions" / "0.6.6"
+        if not (v066_src / "BUILD_SPEC.json").is_file():
+            self.skipTest("versions/0.6.6 not present")
+        with tempfile.TemporaryDirectory(prefix="ops-r2-p101-") as td:
+            root = Path(td).resolve()
+            spec = json.loads((v066_src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+            built_out = root / "built-066"
+            cmd = [
+                sys.executable, "-B", str(v066_src / "tools" / "build_file_release.py"),
+                "--source", str(v066_src), "--output", str(built_out),
+                "--snapshot-id", spec["snapshot_id"],
+            ]
+            for item in spec["include"]:
+                cmd.extend(["--include", item])
+            subprocess.run(cmd, check=True, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+            cand_orig = built_out / "candidate"
+            rb_manifest = json.loads((built_out / "rollback" / "manifest.json").read_text(encoding="utf-8"))
+            cand_manifest = json.loads((cand_orig / "manifest.json").read_text(encoding="utf-8"))
+            # Positive control: authentic candidate passes verify_runtime_payload
+            self.assertEqual(verify_runtime_payload(cand_orig)["content_fingerprint"], spec["candidate_fingerprint"])
+
+            # Attack 1: Forged domain_code_digests["native_file_save"] (rollback digest on unchanged candidate bytes)
+            forged_dom = root / "forged-domain"
+            shutil.copytree(cand_orig, forged_dom)
+            m1 = json.loads(json.dumps(cand_manifest))
+            m1["domain_code_digests"]["native_file_save"] = rb_manifest["domain_code_digests"]["native_file_save"]
+            (forged_dom / "manifest.json").write_text(json.dumps(m1, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(forged_dom)
+
+            # inspect_host also rejects forged domain digest -> verified_clean=False, runtime_binding_verified=False
+            base = root / "host-forged"
+            rt_dir, _, argv = self._build_v2_fixture(base)
+            shutil.rmtree(rt_dir)
+            shutil.copytree(forged_dom, rt_dir)
+            prof = {
+                "host_id": "forged-h", "display_name": "Forged Host", "host_role": "consumer",
+                "repo_dir": str(REPO_ROOT),
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(root / "state"), "output_dir": str(root / "out"),
+            }
+            snap_forged = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertFalse(snap_forged["runtime"]["verified_clean"])
+            self.assertFalse(snap_forged["runtime"]["runtime_binding_verified"])
+            self.assertFalse(snap_forged["health"]["ok"])
+
+            # Attack 2: Truncated domain_code_modules["native_file_save"] with matching recomputed digest -> rejected!
+            forged_mod = root / "forged-modules"
+            shutil.copytree(cand_orig, forged_mod)
+            m2 = json.loads(json.dumps(cand_manifest))
+            row_by_path = {r["path"]: r for r in m2["files"]}
+            m2["domain_code_modules"]["native_file_save"] = ["peters_mcp/file_config.py"]
+            raw_dom = (json.dumps([row_by_path["peters_mcp/file_config.py"]], ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            import hashlib
+            m2["domain_code_digests"]["native_file_save"] = hashlib.sha256(raw_dom).hexdigest()
+            (forged_mod / "manifest.json").write_text(json.dumps(m2, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(forged_mod)
+
+            # Attack 3: Strip manifest_schema_version (v2 -> v1 downgrade on bundle containing _version.py) -> rejected!
+            forged_strip = root / "forged-strip"
+            shutil.copytree(cand_orig, forged_strip)
+            m3 = json.loads(json.dumps(cand_manifest))
+            m3.pop("manifest_schema_version", None)
+            (forged_strip / "manifest.json").write_text(json.dumps(m3, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(forged_strip)
+
+            # Attack 4: Forged tool_schema_digests["27"] on matching content_fingerprint -> rejected by repo cross-check!
+            forged_schema = root / "forged-schema"
+            shutil.copytree(cand_orig, forged_schema)
+            m4 = json.loads(json.dumps(cand_manifest))
+            m4["tool_schema_digests"]["27"] = sha256_canonical("forged-tier-27")
+            (forged_schema / "manifest.json").write_text(json.dumps(m4, indent=2) + "\n", encoding="utf-8")
+            shutil.rmtree(rt_dir)
+            shutil.copytree(forged_schema, rt_dir)
+            snap_schema = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertFalse(snap_schema["runtime"]["verified_clean"])
+            self.assertIn("runtime_manifest_metadata_mismatch", snap_schema["health"]["issues"])
+
+            # Attack 5: Incomplete v2 metadata (missing export_protocol_digest OR 1-entry tool_schema_digests)
+            m_no_exp = self._make_v2_manifest_dict("no-exp")
+            m_no_exp.pop("export_protocol_digest")
+            self.assertFalse(has_complete_v2_digests(m_no_exp))
+            self.assertEqual(classify_upgrade_tier(self._make_v2_manifest_dict("base"), m_no_exp)["tier"], "tier2_major")
+
+            m_one_tier = self._make_v2_manifest_dict("one-tier")
+            m_one_tier["tool_schema_digests"] = {"14": m_one_tier["tool_schema_digests"]["14"]}
+            self.assertFalse(has_complete_v2_digests(m_one_tier))
+            self.assertEqual(classify_upgrade_tier(self._make_v2_manifest_dict("base"), m_one_tier)["tier"], "tier2_major")
+
+            # validate_host_probe_attestation rejects partial 1-entry live_tool_schema_digests (never skips schema check!)
+            base_rt_dir, _, base_argv = self._build_v2_fixture(root / "att-h2")
+            att_prof = {
+                "host_id": "att-h", "display_name": "Att Host", "host_role": "consumer",
+                "runtime_dir": str(base_rt_dir), "python_bin": sys.executable,
+                "state_dir": str(root / "att-state"), "output_dir": str(root / "att-out"),
+            }
+            live_s = inspect_host(att_prof, direct_argv=base_argv, skip_live_service_checks=True)
+            m_full = self._make_v2_manifest_dict("full")
+            live_s["runtime"].update({
+                "content_fingerprint": m_full["content_fingerprint"],
+                "manifest_schema_version": 2,
+                "tool_schema_digests": m_full["tool_schema_digests"],
+                "active_tool_tier": "27",
+                "active_tool_schema_digest": m_full["tool_schema_digests"]["27"],
+            })
+            good_att = self._make_signed_probe_attestation(live_s, upgrade_tier="tier0_patch")
+            self.assertIsNotNone(validate_host_probe_attestation(
+                good_att,
+                host_id="att-h",
+                live_rt_fp=m_full["content_fingerprint"],
+                live_pid=live_s["runtime"]["pid"],
+                live_security_fp=live_s["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=m_full["tool_schema_digests"],
+                live_active_tool_tier="27",
+                require_self_sha256=False,
+            ))
+            # Partial tool_schema_digests missing active tier "27" MUST fail closed -> None!
+            self.assertIsNone(validate_host_probe_attestation(
+                good_att,
+                host_id="att-h",
+                live_rt_fp=m_full["content_fingerprint"],
+                live_pid=live_s["runtime"]["pid"],
+                live_security_fp=live_s["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests={"14": m_full["tool_schema_digests"]["14"]},
+                live_active_tool_tier="27",
+                require_self_sha256=False,
+            ))
+
+            # Attack 6: Missing live core_auth digest MUST invalidate cross-version passed_real (never stay green!)
+            now = datetime.now(timezone.utc)
+            st_dir = root / "st-core"
+            m_a = self._make_v2_manifest_dict("v-a")
+            m_b = self._make_v2_manifest_dict("v-b")
+            m_b["domain_code_digests"]["project_files_read"] = m_a["domain_code_digests"]["project_files_read"]
+            m_b["requirements_sha256"] = m_a["requirements_sha256"]
+            m_b["tool_schema_digests"] = dict(m_a["tool_schema_digests"])
+            m_b["server_wiring_digest"] = m_a["server_wiring_digest"]
+            m_b["domain_code_digests"].pop("core_auth")  # missing core_auth!
+            snap_no_auth = json.loads(json.dumps(live_s))
+            snap_no_auth["host_id"] = "no-auth"
+            snap_no_auth["snapshot_seq"] = 1
+            snap_no_auth["captured_at_utc"] = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            snap_no_auth["runtime"].update({
+                "content_fingerprint": m_b["content_fingerprint"],
+                "manifest_schema_version": 2,
+                "code_fingerprint": m_b["code_fingerprint"],
+                "requirements_sha256": m_b["requirements_sha256"],
+                "server_wiring_digest": m_b["server_wiring_digest"],
+                "history_core_digest": m_b["history_core_digest"],
+                "export_protocol_digest": m_b["export_protocol_digest"],
+                "tool_schema_digests": m_b["tool_schema_digests"],
+                "active_tool_tier": "14",
+                "active_tool_schema_digest": m_b["tool_schema_digests"]["14"],
+                "domain_code_digests": m_b["domain_code_digests"],
+            })
+            atomic_write_json(st_dir / "hosts" / "no-auth" / "snapshot.json", with_self_sha256(snap_no_auth), mode=0o600)
+            write_acceptance_record(st_dir, {
+                "host_id": "no-auth", "target_type": "capability", "capability_id": "project_files_read",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_a["content_fingerprint"],
+                "verified_policy_digest": snap_no_auth["policy"]["host_security_boundary_digest"],
+                "verified_item_scope_digest": snap_no_auth["capabilities"]["project_files_read"]["capability_scope_digest"],
+                "verified_domain_code_digest": m_a["domain_code_digests"]["project_files_read"],
+                "verified_requirements_sha256": m_a["requirements_sha256"],
+                "verified_tool_schema_digest": m_a["tool_schema_digests"]["14"],
+                "verified_server_wiring_digest": m_a["server_wiring_digest"],
+                "verified_core_auth_digest": m_a["domain_code_digests"]["core_auth"],
+                "tested_projects": ["proj-a"], "sample_summary": "ok", "report_path": "private/r.md",
+            })
+            mod_no_auth = compute_dashboard_model(load_state_bundle(st_dir, materialize_icloud=False), self.releases_doc, now_utc=now)
+            cap_ev = mod_no_auth["hosts"][0]["capabilities"]["project_files_read"]
+            self.assertEqual(cap_ev["acceptance_status"], "stale")
+            self.assertTrue(any(r.startswith("runtime_version_changed:") for r in cap_ev["stale_reasons"]))
+
+            # Attack 7: Forged synced snapshot whose v2 domain_code_digests contradicts RELEASES.json -> rejected!
+            m_reg = self._make_v2_manifest_dict("reg-066")
+            rel_with_v2 = json.loads(json.dumps(self.releases_doc))
+            rel_with_v2["current_stable"] = "0.6.6"
+            rel_with_v2["releases"]["0.6.6"] = {
+                "version": "0.6.6", "status": "approved_production", "tag": "v0.6.6", "git_main_commit": None,
+                "version_dir": "versions/0.6.5", "snapshot_id": "syn-066",
+                "source_content_fingerprint": sha256_canonical("src-066"),
+                "candidate_fingerprint": m_reg["content_fingerprint"],
+                "rollback_fingerprint": sha256_canonical("rb-066"),
+                "payload_file_count": 70,
+                **{k: m_reg[k] for k in ("manifest_schema_version", "code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest", "tool_schema_digests", "domain_code_digests")},
+            }
+            snap_bad_reg = json.loads(json.dumps(live_s))
+            snap_bad_reg["host_id"] = "bad-reg"
+            snap_bad_reg["snapshot_seq"] = 1
+            snap_bad_reg["captured_at_utc"] = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            tampered_doms = dict(m_reg["domain_code_digests"])
+            tampered_doms["native_file_save"] = sha256_canonical("forged-domain")
+            snap_bad_reg["runtime"].update({
+                "content_fingerprint": m_reg["content_fingerprint"],
+                "manifest_schema_version": 2,
+                "code_fingerprint": m_reg["code_fingerprint"],
+                "requirements_sha256": m_reg["requirements_sha256"],
+                "server_wiring_digest": m_reg["server_wiring_digest"],
+                "history_core_digest": m_reg["history_core_digest"],
+                "export_protocol_digest": m_reg["export_protocol_digest"],
+                "tool_schema_digests": m_reg["tool_schema_digests"],
+                "active_tool_tier": "14",
+                "active_tool_schema_digest": m_reg["tool_schema_digests"]["14"],
+                "domain_code_digests": tampered_doms,
+            })
+            signed_bad_reg = with_self_sha256(snap_bad_reg)
+            st_bad_reg = root / "st-bad-reg"
+            atomic_write_json(st_bad_reg / "hosts" / "bad-reg" / "snapshot.json", signed_bad_reg, mode=0o600)
+            mod_bad_reg = compute_dashboard_model(load_state_bundle(st_bad_reg, materialize_icloud=False), rel_with_v2, now_utc=now)
+            self.assertTrue(any(w["code"] == "runtime_v2_metadata_mismatch" for w in mod_bad_reg["hosts"][0]["sync_warnings"]))
+            rc_bad = check_host_release(rel_with_v2, signed_bad_reg, now_utc=now)
+            self.assertFalse(rc_bad["up_to_date"])
+            self.assertEqual(rc_bad["action_required"], "investigate_runtime_binding")
+
+    def test_38_r2_p1_03_multihop_consumer_tier_carryover_and_canary_discharge(self) -> None:
+        """R2 P1-03: v0.6.5(v1) -> v0.6.6(Tier 2, no canary) -> v0.6.7(Tier 0) keeps pending=1 until canary discharged."""
+        with tempfile.TemporaryDirectory(prefix="ops-r2-p103-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-mh")
+            state_dir = root / "state"
+            out_dir = root / "out"
+            prof = {
+                "host_id": "mbp-mh", "display_name": "MBP MultiHop", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            base_snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+            pol_fp = base_snap["policy"]["host_security_boundary_digest"]
+
+            # Releases:
+            # - 0.6.5: legacy v1 (NO v2 digests!)
+            # - 0.6.6: v2 baseline
+            # - 0.6.7: Tier 0 patch vs 0.6.6 (only non_public_content_redaction + agent_history redaction changed)
+            # - 0.6.8: Tier 1 core vs 0.6.7 (project_files_read changed)
+            # - 0.6.9: Tier 0 patch vs 0.6.8 (comment/redaction tweak only, still carries 0.6.8's Tier 1 change!)
+            fp_065 = self.releases_doc["releases"]["0.6.5"]["candidate_fingerprint"]
+            m_066 = self._make_v2_manifest_dict("mh-066")
+            m_067 = json.loads(json.dumps(m_066))
+            m_067["content_fingerprint"] = sha256_canonical("mh-067:fp")
+            m_067["code_fingerprint"] = sha256_canonical("mh-067:code")
+            m_067["domain_code_digests"]["non_public_content_redaction"] = sha256_canonical("mh-067:red")
+            m_067["domain_code_digests"]["agent_history"] = sha256_canonical("mh-067:ah")
+
+            m_068 = json.loads(json.dumps(m_067))
+            m_068["content_fingerprint"] = sha256_canonical("mh-068:fp")
+            m_068["code_fingerprint"] = sha256_canonical("mh-068:code")
+            m_068["domain_code_digests"]["project_files_read"] = sha256_canonical("mh-068:pfr")
+
+            m_069 = json.loads(json.dumps(m_068))
+            m_069["content_fingerprint"] = sha256_canonical("mh-069:fp")
+            m_069["code_fingerprint"] = sha256_canonical("mh-069:code")
+            m_069["domain_code_digests"]["non_public_content_redaction"] = sha256_canonical("mh-069:red")
+
+            rel = json.loads(json.dumps(self.releases_doc))
+            for ver, m in (("0.6.6", m_066), ("0.6.7", m_067), ("0.6.8", m_068), ("0.6.9", m_069)):
+                rel["releases"][ver] = {
+                    "version": ver, "status": "approved_production", "tag": f"v{ver}", "git_main_commit": None,
+                    "version_dir": "versions/0.6.5", "snapshot_id": f"syn-{ver}",
+                    "source_content_fingerprint": sha256_canonical(f"src-{ver}"),
+                    "candidate_fingerprint": m["content_fingerprint"],
+                    "rollback_fingerprint": sha256_canonical(f"rb-{ver}"),
+                    "payload_file_count": 70,
+                    **{k: m[k] for k in ("manifest_schema_version", "code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest", "tool_schema_digests", "domain_code_digests")},
+                }
+
+            # Seed v1 0.6.5 independent passed_real records on ALL authorized cells (NO v2 sub-digests!)
+            for pid, src_map in base_snap["project_sources"].items():
+                for sid, cell in src_map.items():
+                    if cell.get("authorized"):
+                        write_acceptance_record(state_dir, {
+                            "host_id": "mbp-mh", "target_type": "repo_agent", "project_id": pid, "source_id": sid,
+                            "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                            "verifier_role": "independent", "verified_by": "codex",
+                            "verified_at_utc": t0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                            "verified_runtime_fingerprint": fp_065,
+                            "verified_policy_digest": pol_fp,
+                            "verified_item_scope_digest": cell["item_scope_digest"],
+                            "sample_summary": "v065 ok", "report_path": "private/r.md",
+                        })
+            for cid, cap in base_snap["capabilities"].items():
+                if cid != "agent_history" and cap.get("enabled"):
+                    write_acceptance_record(state_dir, {
+                        "host_id": "mbp-mh", "target_type": "capability", "capability_id": cid,
+                        "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                        "verifier_role": "independent", "verified_by": "codex",
+                        "verified_at_utc": t0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        "verified_runtime_fingerprint": fp_065,
+                        "verified_policy_digest": pol_fp,
+                        "verified_item_scope_digest": cap["capability_scope_digest"],
+                        "tested_projects": list(cap.get("authorized_project_ids") or ["proj-a"]),
+                        "sample_summary": "v065 ok", "report_path": "private/r.md",
+                    })
+            for chk in ("unauthorized_project_isolation", "private_exclude_isolation", "revocation_and_denied_threads", "non_public_content_redaction"):
+                write_acceptance_record(state_dir, {
+                    "host_id": "mbp-mh", "target_type": "negative_security", "check_id": chk,
+                    "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                    "verifier_role": "independent", "verified_by": "codex",
+                    "verified_at_utc": t0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    "verified_runtime_fingerprint": fp_065,
+                    "verified_policy_digest": pol_fp,
+                    "verified_item_scope_digest": pol_fp,
+                    "sample_summary": "v065 ok", "report_path": "private/r.md",
+                })
+
+            def _publish_hop(ver: str, m: dict, seq: int, att_tier: str, ts: datetime) -> None:
+                rel["current_stable"] = ver
+                s = json.loads(json.dumps(base_snap))
+                s["snapshot_seq"] = seq
+                s["captured_at_utc"] = ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                s["runtime"].update({
+                    "content_fingerprint": m["content_fingerprint"],
+                    "manifest_schema_version": 2,
+                    "code_fingerprint": m["code_fingerprint"],
+                    "requirements_sha256": m["requirements_sha256"],
+                    "server_wiring_digest": m["server_wiring_digest"],
+                    "history_core_digest": m["history_core_digest"],
+                    "export_protocol_digest": m["export_protocol_digest"],
+                    "tool_schema_digests": m["tool_schema_digests"],
+                    "active_tool_tier": "14",
+                    "active_tool_schema_digest": m["tool_schema_digests"]["14"],
+                    "domain_code_digests": m["domain_code_digests"],
+                })
+                att = self._make_signed_probe_attestation(s, upgrade_tier=att_tier)
+                s["host_probe_attestation"] = {k: v for k, v in att.items() if k != "self_sha256"}
+                atomic_write_json(state_dir / "hosts" / "mbp-mh" / "snapshot.json", with_self_sha256(s), mode=0o600)
+
+            # Hop 1: 0.6.5 -> 0.6.6 (Tier 2, NO canary) => pending=1 release_canary(tier2_major)
+            t1 = t0 + timedelta(minutes=1)
+            _publish_hop("0.6.6", m_066, 2, "tier2_major", t1)
+            mod_1 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t1)
+            self.assertEqual(mod_1["summary"]["pending_target_count"], 1)
+            self.assertEqual(mod_1["acceptance_targets"][0]["target_type"], "release_canary")
+            self.assertEqual(mod_1["acceptance_targets"][0]["canary_tier"], "tier2_major")
+
+            # Hop 2: 0.6.6 -> 0.6.7 (Tier 0 vs 0.6.6, STILL NO canary on 0.6.6!) => MUST stay pending=1 tier2_major!
+            t2 = t0 + timedelta(minutes=2)
+            _publish_hop("0.6.7", m_067, 3, "tier0_patch", t2)
+            mod_2 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2)
+            self.assertEqual(mod_2["summary"]["pending_target_count"], 1)
+            self.assertEqual(mod_2["acceptance_targets"][0]["target_type"], "release_canary")
+            self.assertEqual(mod_2["acceptance_targets"][0]["canary_tier"], "tier2_major")
+            self.assertEqual(mod_2["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "stale")
+
+            # Negative control: failed canary after passed canary on 0.6.6 does NOT discharge 0.6.6!
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-mh", "target_type": "release_canary",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": (t1 + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_066["content_fingerprint"],
+                "verified_policy_digest": pol_fp, "verified_item_scope_digest": pol_fp,
+                "canary_tier": "tier2_major", "sample_summary": "pass1", "report_path": "private/c1.md",
+            })
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-mh", "target_type": "release_canary",
+                "verdict": "failed", "failure_reason": "capability_failure",
+                "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": (t1 + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_066["content_fingerprint"],
+                "verified_policy_digest": pol_fp, "verified_item_scope_digest": pol_fp,
+                "canary_tier": "tier2_major", "sample_summary": "fail", "report_path": "private/c2.md",
+            })
+            mod_2_fail = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2)
+            self.assertEqual(mod_2_fail["summary"]["pending_target_count"], 1)
+            self.assertEqual(mod_2_fail["acceptance_targets"][0]["canary_tier"], "tier2_major")
+
+            # Now genuinely discharge 0.6.6 with a newer passed_real canary -> 0.6.7 (Tier 0 vs 0.6.6) clears to pending=0!
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-mh", "target_type": "release_canary",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": (t1 + timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_066["content_fingerprint"],
+                "verified_policy_digest": pol_fp, "verified_item_scope_digest": pol_fp,
+                "canary_tier": "tier2_major", "sample_summary": "discharged", "report_path": "private/c3.md",
+            })
+            mod_2_ok = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2)
+            self.assertEqual(mod_2_ok["summary"]["pending_target_count"], 0)
+            self.assertEqual(mod_2_ok["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "consumer_verified")
+
+            # Hop 3: 0.6.7 -> 0.6.8 (Tier 1, NO canary) -> 0.6.9 (Tier 0 vs 0.6.8) => MUST require tier1_core canary!
+            t3 = t0 + timedelta(minutes=3)
+            _publish_hop("0.6.9", m_069, 4, "tier0_patch", t3)
+            mod_3 = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t3)
+            self.assertEqual(mod_3["summary"]["pending_target_count"], 1)
+            self.assertEqual(mod_3["acceptance_targets"][0]["target_type"], "release_canary")
+            self.assertEqual(mod_3["acceptance_targets"][0]["canary_tier"], "tier1_core")
+
+    def test_39_r2_p1_08_cached_refresh_host_ops_enforces_actual_destination_boundary(self) -> None:
+        """R2 P1-08: cached refresh_host_ops validates actual output_dir_override before any write; rejects tampered scopes."""
+        with tempfile.TemporaryDirectory(prefix="ops-r2-p108-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-p108")
+            state_dir = root / "state"
+            out_dir = root / "out-default"
+            safe_alt = root / "out-alt-safe"
+            exposed_alt = root / "h-p108" / "workspaces" / "proj-a" / "exposed-dashboard"
+            prof = {
+                "host_id": "p108-h", "display_name": "P108 Host", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            insp = inspect_host(
+                prof, direct_argv=argv, skip_live_service_checks=True,
+                write_snapshot=True, return_worktree_scopes=True,
+            )
+            snap = insp["snapshot"]
+            scopes = insp["worktree_scopes"]
+
+            # 1) Exposed alternate output_dir WITHOUT worktree_scopes: boundary check MUST block BEFORE writer runs!
+            rel_path = REPO_ROOT / "RELEASES.json"
+            with mock.patch("ops.mcp_ops.write_dashboard_outputs") as writer_spy:
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof,
+                        releases_path=rel_path,
+                        snapshot=snap,
+                        output_dir_override=exposed_alt,
+                        direct_argv=argv,
+                        skip_live_service_checks=True,
+                    )
+                self.assertEqual(writer_spy.call_count, 0)
+            self.assertFalse(exposed_alt.exists())
+
+            # 2) Safe alternate output_dir WITHOUT worktree_scopes: MUST invoke verify_profile_write_boundaries on safe_alt!
+            real_verify = verify_profile_write_boundaries
+            seen_outputs: list[Path | None] = []
+
+            def _spy_verify(*args, **kwargs):
+                seen_outputs.append(kwargs.get("output_dir_override"))
+                return real_verify(*args, **kwargs)
+
+            with mock.patch("ops.mcp_ops.verify_profile_write_boundaries", side_effect=_spy_verify):
+                res_alt = refresh_host_ops(
+                    prof,
+                    releases_path=rel_path,
+                    snapshot=snap,
+                    output_dir_override=safe_alt,
+                    direct_argv=argv,
+                    skip_live_service_checks=True,
+                )
+            self.assertEqual(len(seen_outputs), 1)
+            self.assertEqual(seen_outputs[0], safe_alt)
+            self.assertTrue(Path(res_alt["outputs"]["dashboard_html"]).is_file())
+
+            # 3) Exact cryptographically bound default output_dir WITHOUT worktree_scopes: skips redundant inspect!
+            with mock.patch("ops.mcp_ops.inspect_host", side_effect=AssertionError("redundant inspect_host")):
+                res_same = refresh_host_ops(
+                    prof,
+                    releases_path=rel_path,
+                    snapshot=snap,
+                    direct_argv=argv,
+                    skip_live_service_checks=True,
+                )
+            self.assertTrue(Path(res_same["outputs"]["dashboard_html"]).is_file())
+
+            # 4) Truncated/tampered worktree_scopes=[] MUST fail closed on refresh_host_ops & render_host_ops!
+            with mock.patch("ops.mcp_ops.write_dashboard_outputs") as writer_spy2:
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof,
+                        releases_path=rel_path,
+                        snapshot=snap,
+                        worktree_scopes=[],
+                        output_dir_override=exposed_alt,
+                    )
+                with self.assertRaises(RuntimeError):
+                    render_host_ops(
+                        profile=prof,
+                        output_dir=exposed_alt,
+                        releases_path=rel_path,
+                        verified_snapshot=snap,
+                        verified_worktree_scopes=[],
+                    )
+                self.assertEqual(writer_spy2.call_count, 0)
+            # Authentic worktree_scopes catches exposed_alt too without spawning inspect_host!
+            with mock.patch("ops.inspect_host.inspect_host", side_effect=AssertionError("should not inspect")):
+                with self.assertRaises(RuntimeError):
+                    verify_profile_write_boundaries(
+                        prof,
+                        output_dir_override=exposed_alt,
+                        verified_snapshot=snap,
+                        verified_worktree_scopes=scopes,
+                    )
+
+    def test_40_r2_p1_09_release_asset_workflow_tag_binding_and_no_overwrite(self) -> None:
+        """R2 P1-09: release-asset.yml binds exact existing tag, refuses absent/mismatched tags and differing overwrites."""
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release-asset.yml").read_text(encoding="utf-8")
+        self.assertIn("fetch-depth: 0", wf_text)
+        self.assertNotIn("--clobber", wf_text)
+        self.assertIn("--verify-tag", wf_text)
+
+        resolve_code = self._extract_workflow_python_block(
+            ".github/workflows/release-asset.yml", "Resolve exact existing release tag"
+        )
+        publish_code = self._extract_workflow_python_block(
+            ".github/workflows/release-asset.yml", "Attach verified assets to GitHub Release"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="ops-r2-p109-") as td:
+            root = Path(td).resolve()
+            bare = root / "origin.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare")
+
+            repo = root / "repo"
+            _init_git_repo(repo)
+            _git(repo, "remote", "add", "origin", str(bare))
+
+            # Commit 1: registered v0.6.5 (tagged!)
+            spec_065 = {
+                "snapshot_id": "syn-065",
+                "include": ["a.py"],
+                "source_content_fingerprint": sha256_canonical("s065"),
+                "candidate_fingerprint": sha256_canonical("c065"),
+                "rollback_fingerprint": sha256_canonical("r065"),
+            }
+            _write_json(repo / "versions" / "0.6.5" / "BUILD_SPEC.json", spec_065)
+            rel_c1 = {
+                "schema_version": 1,
+                "current_stable": "0.6.5",
+                "releases": {
+                    "0.6.5": {
+                        "version": "0.6.5", "tag": "v0.6.5", "git_main_commit": None,
+                        "version_dir": "versions/0.6.5", "payload_file_count": 3,
+                        **{k: spec_065[k] for k in ("snapshot_id", "source_content_fingerprint", "candidate_fingerprint", "rollback_fingerprint")},
+                    },
+                },
+            }
+            _write_json(repo / "RELEASES.json", rel_c1)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "release 0.6.5")
+            c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            _git(repo, "tag", "-a", "v0.6.5", "-m", "v0.6.5")
+            _git(repo, "push", "origin", "main", "--tags")
+
+            # Commit 2 on main: adds 0.6.6 to RELEASES.json WITHOUT creating git tag v0.6.6!
+            spec_066 = {
+                "snapshot_id": "syn-066",
+                "include": ["a.py"],
+                "source_content_fingerprint": sha256_canonical("s066"),
+                "candidate_fingerprint": sha256_canonical("c066"),
+                "rollback_fingerprint": sha256_canonical("r066"),
+            }
+            _write_json(repo / "versions" / "0.6.6" / "BUILD_SPEC.json", spec_066)
+            rel_c2 = json.loads(json.dumps(rel_c1))
+            rel_c2["current_stable"] = "0.6.6"
+            rel_c2["releases"]["0.6.6"] = {
+                "version": "0.6.6", "tag": "v0.6.6", "git_main_commit": None,
+                "version_dir": "versions/0.6.6", "payload_file_count": 3,
+                **{k: spec_066[k] for k in ("snapshot_id", "source_content_fingerprint", "candidate_fingerprint", "rollback_fingerprint")},
+            }
+            _write_json(repo / "RELEASES.json", rel_c2)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "untagged 0.6.6 on main")
+
+            def _run_py(code: str, env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", code],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env_extra},
+                )
+
+            # 1) Absent tag v0.6.6 on workflow_dispatch MUST fail!
+            gh_out = root / "gh_out.txt"
+            p_absent = _run_py(resolve_code, {
+                "EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v0.6.6",
+                "REF_NAME": "main", "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": str(gh_out),
+            })
+            self.assertNotEqual(p_absent.returncode, 0)
+
+            # 2) Push event where HEAD (Commit 2) != refs/tags/v0.6.5 (Commit 1) MUST fail!
+            p_mismatch = _run_py(resolve_code, {
+                "EVENT_NAME": "push", "INPUT_TAG": "",
+                "REF_NAME": "v0.6.5", "GITHUB_REF": "refs/tags/v0.6.5", "GITHUB_OUTPUT": str(gh_out),
+            })
+            self.assertNotEqual(p_mismatch.returncode, 0)
+
+            # 3) workflow_dispatch for existing tag v0.6.5 while on Commit 2 MUST detach to Commit 1!
+            gh_out.write_text("", encoding="utf-8")
+            p_ok = _run_py(resolve_code, {
+                "EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v0.6.5",
+                "REF_NAME": "main", "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": str(gh_out),
+            })
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+            head_now = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            self.assertEqual(head_now, c1)
+            self.assertFalse((repo / "versions" / "0.6.6").exists())
+            out_kv = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+            self.assertEqual(out_kv["tag_commit"], c1)
+
+            # Prepare verified local dist-release assets & fake `gh` CLI to test publish idempotency & no-overwrite!
+            dist_dir = repo / "dist-release"
+            dist_dir.mkdir()
+            (dist_dir / "peters-mcp-v0.6.5-candidate.tar.gz").write_bytes(b"tar-bytes-v065")
+            (dist_dir / "peters-mcp-v0.6.5-manifest.json").write_bytes(b'{"v":"0.6.5"}\n')
+            (dist_dir / "SHA256SUMS").write_bytes(b"sums-v065\n")
+
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            gh_state = root / "gh-state"
+            gh_state.mkdir()
+            gh_log = root / "gh-calls.log"
+            fake_gh_py = fake_bin / "fake_gh.py"
+            fake_gh_py.write_text(
+                "import json, os, shutil, sys\n"
+                "from pathlib import Path\n"
+                "state = Path(os.environ['FAKE_GH_STATE'])\n"
+                "with open(os.environ['FAKE_GH_LOG'], 'a', encoding='utf-8') as lf:\n"
+                "    lf.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['release', 'view']:\n"
+                "    tag = args[2]\n"
+                "    rdir = state / tag\n"
+                "    if not rdir.is_dir():\n"
+                "        sys.exit(1)\n"
+                "    assets = [{'name': p.name} for p in sorted(rdir.iterdir()) if p.is_file()]\n"
+                "    print(json.dumps({'tagName': tag, 'targetCommitish': 'main', 'assets': assets}))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['release', 'create']:\n"
+                "    assert '--verify-tag' in args, args\n"
+                "    assert '--clobber' not in args, args\n"
+                "    tag = args[2]\n"
+                "    rdir = state / tag\n"
+                "    rdir.mkdir(parents=True, exist_ok=True)\n"
+                "    for a in args[3:]:\n"
+                "        if a.startswith('--'): break\n"
+                "        shutil.copy2(a, rdir / Path(a).name)\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['release', 'download']:\n"
+                "    tag = args[2]\n"
+                "    pat = args[args.index('--pattern') + 1]\n"
+                "    ddir = Path(args[args.index('--dir') + 1])\n"
+                "    shutil.copy2(state / tag / pat, ddir / pat)\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['release', 'upload']:\n"
+                "    assert '--clobber' not in args, args\n"
+                "    tag = args[2]\n"
+                "    for a in args[3:]:\n"
+                "        dst = state / tag / Path(a).name\n"
+                "        assert not dst.exists(), f'refusing overwrite {dst}'\n"
+                "        shutil.copy2(a, dst)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" -B "{fake_gh_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+            pub_env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "FAKE_GH_STATE": str(gh_state),
+                "FAKE_GH_LOG": str(gh_log),
+                "RELEASE_TAG": "v0.6.5",
+                "TAG_COMMIT": c1,
+                "RELEASE_VERSION": "0.6.5",
+            }
+
+            # 4a) First publish creates release with --verify-tag
+            p_pub1 = _run_py(publish_code, pub_env)
+            self.assertEqual(p_pub1.returncode, 0, p_pub1.stderr)
+            self.assertIn("CREATED_VERIFIED_RELEASE", p_pub1.stdout)
+
+            # 4b) Identical rerun is idempotent (verifies SHA-256 match, does NOT upload/clobber!)
+            gh_log.write_text("", encoding="utf-8")
+            p_pub2 = _run_py(publish_code, pub_env)
+            self.assertEqual(p_pub2.returncode, 0, p_pub2.stderr)
+            self.assertIn("RELEASE_ALREADY_COMPLETE_AND_IDENTICAL", p_pub2.stdout)
+            calls_2 = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[:2] == ["release", "upload"] for c in calls_2))
+
+            # 4c) Differing remote asset MUST fail closed without overwriting!
+            (gh_state / "v0.6.5" / "peters-mcp-v0.6.5-candidate.tar.gz").write_bytes(b"DIFFERENT-REMOTE-BYTES")
+            gh_log.write_text("", encoding="utf-8")
+            p_pub3 = _run_py(publish_code, pub_env)
+            self.assertNotEqual(p_pub3.returncode, 0)
+            self.assertIn("Refusing to overwrite differing existing release asset", p_pub3.stderr)
+            calls_3 = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(c[:2] == ["release", "upload"] for c in calls_3))
+            self.assertEqual((gh_state / "v0.6.5" / "peters-mcp-v0.6.5-candidate.tar.gz").read_bytes(), b"DIFFERENT-REMOTE-BYTES")
+
+            # 4d) Missing remote tag on origin MUST fail closed BEFORE calling gh!
+            _git(repo, "push", "origin", ":refs/tags/v0.6.5")
+            gh_log.write_text("", encoding="utf-8")
+            p_no_remote_tag = _run_py(publish_code, pub_env)
+            self.assertNotEqual(p_no_remote_tag.returncode, 0)
+            self.assertIn("remote origin tag", p_no_remote_tag.stderr)
+            self.assertEqual(gh_log.read_text(encoding="utf-8").strip(), "")
+
+    def test_41_r2_p2_06_ci_freeze_guard_catches_legacy_deletion_rename_and_unreadable_base(self) -> None:
+        """R2 P2-06: CI freeze guard catches deletion/rename of pre-registry versions/0.4* and unreadable base refs."""
+        guard_code = self._extract_workflow_python_block(
+            ".github/workflows/ci.yml", "Resolve active version & frozen-dir immutability guard"
+        )
+        with tempfile.TemporaryDirectory(prefix="ops-r2-p206-") as td:
+            root = Path(td).resolve()
+            bare = root / "origin.git"
+            bare.mkdir()
+            _git(bare, "init", "--bare")
+
+            repo = root / "repo"
+            _init_git_repo(repo)
+            _git(repo, "remote", "add", "origin", str(bare))
+
+            # Base main has unregistered pre-registry versions/0.4.2-files.1 AND registered versions/0.6.5
+            (repo / "versions" / "0.4.2-files.1").mkdir(parents=True)
+            (repo / "versions" / "0.4.2-files.1" / "legacy.py").write_text("X = 1\n", encoding="utf-8")
+            _write_json(repo / "versions" / "0.6.5" / "BUILD_SPEC.json", {"snapshot_id": "s065", "include": []})
+            _write_json(repo / "RELEASES.json", {
+                "schema_version": 1, "current_stable": "0.6.5",
+                "releases": {"0.6.5": {"version": "0.6.5", "version_dir": "versions/0.6.5"}},
+            })
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "base main")
+            _git(repo, "push", "-u", "origin", "main")
+
+            def _run_guard(env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", guard_code],
+                    cwd=str(repo),
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env_extra},
+                )
+
+            pr_env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}
+
+            # 1) Adding new active versions/0.6.6 passes!
+            _git(repo, "checkout", "-b", "pr-add-066")
+            _write_json(repo / "versions" / "0.6.6" / "BUILD_SPEC.json", {"snapshot_id": "s066", "include": []})
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add 0.6.6")
+            p_add = _run_guard(pr_env)
+            self.assertEqual(p_add.returncode, 0, p_add.stdout + p_add.stderr)
+            self.assertIn("FROZEN_DIR_DIFF_GUARD: OK", p_add.stdout)
+
+            # 2) Modifying registered versions/0.6.5 fails!
+            _git(repo, "checkout", "-b", "pr-mod-065", "main")
+            _write_json(repo / "versions" / "0.6.5" / "BUILD_SPEC.json", {"snapshot_id": "tampered", "include": []})
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "mod 0.6.5")
+            p_mod = _run_guard(pr_env)
+            self.assertNotEqual(p_mod.returncode, 0)
+            self.assertIn("FROZEN_VERSION_IMMUTABILITY_VIOLATION", p_mod.stdout)
+
+            # 3) Deleting ENTIRE pre-registry unregistered versions/0.4.2-files.1 MUST FAIL!
+            _git(repo, "checkout", "-b", "pr-del-legacy", "main")
+            shutil.rmtree(repo / "versions" / "0.4.2-files.1")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-m", "delete pre-registry 0.4.2")
+            p_del = _run_guard(pr_env)
+            self.assertNotEqual(p_del.returncode, 0)
+            self.assertIn("FROZEN_VERSION_IMMUTABILITY_VIOLATION", p_del.stdout)
+            self.assertIn("versions/0.4.2-files.1/legacy.py", p_del.stdout)
+
+            # 4) Renaming pre-registry versions/0.4.2-files.1 -> versions/0.4.2-moved MUST FAIL!
+            _git(repo, "checkout", "-b", "pr-rename-legacy", "main")
+            _git(repo, "mv", "versions/0.4.2-files.1", "versions/0.4.2-moved")
+            _git(repo, "commit", "-m", "rename pre-registry 0.4.2")
+            p_ren = _run_guard(pr_env)
+            self.assertNotEqual(p_ren.returncode, 0)
+            self.assertIn("FROZEN_VERSION_IMMUTABILITY_VIOLATION", p_ren.stdout)
+            self.assertIn("versions/0.4.2-files.1/legacy.py", p_ren.stdout)
+
+            # 5) Unreadable base ref MUST fail explicitly (never silently pass)!
+            _git(repo, "checkout", "pr-add-066")
+            p_bad_base = _run_guard({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "no-such-base-branch"})
+            self.assertNotEqual(p_bad_base.returncode, 0)
+            self.assertIn("FROZEN_DIR_DIFF_GUARD_ERROR", p_bad_base.stderr)
+            p_missing_base = _run_guard({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": ""})
+            self.assertNotEqual(p_missing_base.returncode, 0)
+            self.assertIn("FROZEN_DIR_DIFF_GUARD_ERROR", p_missing_base.stderr)
+
+    def test_42_r2_p1_01_p1_08_verifier_preaudit_bypasses(self) -> None:
+        """R2 #46 pre-audit closures: exact BFS domain closure, _version/live schema probe, rollback flip, unbound cached refresh."""
+        v066_src = REPO_ROOT / "versions" / "0.6.6"
+        if not (v066_src / "BUILD_SPEC.json").is_file():
+            self.skipTest("versions/0.6.6 not present")
+        import hashlib
+
+        with tempfile.TemporaryDirectory(prefix="ops-r2-preaudit-") as td:
+            root = Path(td).resolve()
+            spec = json.loads((v066_src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+            built_out = root / "built-066"
+            cmd = [
+                sys.executable, "-B", str(v066_src / "tools" / "build_file_release.py"),
+                "--source", str(v066_src), "--output", str(built_out),
+                "--snapshot-id", spec["snapshot_id"],
+            ]
+            for item in spec["include"]:
+                cmd.extend(["--include", item])
+            subprocess.run(cmd, check=True, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+            cand_orig = built_out / "candidate"
+            rb_orig = built_out / "rollback"
+            cand_manifest = json.loads((cand_orig / "manifest.json").read_text(encoding="utf-8"))
+            rb_manifest = json.loads((rb_orig / "manifest.json").read_text(encoding="utf-8"))
+            row_by_path = {r["path"]: r for r in cand_manifest["files"]}
+
+            # 1) Bypass 1: Inflating core_auth with project_files_read's 9 modules + recomputed digest MUST fail!
+            inflated = root / "inflated-core-auth"
+            shutil.copytree(cand_orig, inflated)
+            m_inf = json.loads(json.dumps(cand_manifest))
+            extra_mods = sorted(set(m_inf["domain_code_modules"]["core_auth"]) | set(m_inf["domain_code_modules"]["project_files_read"]))
+            m_inf["domain_code_modules"]["core_auth"] = extra_mods
+            raw_inf = (json.dumps([row_by_path[p] for p in extra_mods], ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            m_inf["domain_code_digests"]["core_auth"] = hashlib.sha256(raw_inf).hexdigest()
+            (inflated / "manifest.json").write_text(json.dumps(m_inf, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(inflated)
+
+            # 2a) Bypass 2a: Forged release_version="9.9.9" + forged tool_schema_digests on real v0.6.6 MUST fail!
+            forged_ver = root / "forged-ver"
+            shutil.copytree(cand_orig, forged_ver)
+            m_ver = json.loads(json.dumps(cand_manifest))
+            m_ver["release_version"] = "9.9.9"
+            m_ver["tool_schema_digests"] = {"14": "0" * 64, "18": "0" * 64, "27": "0" * 64}
+            (forged_ver / "manifest.json").write_text(json.dumps(m_ver, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(forged_ver)
+
+            # 2b) Bypass 2b: Unregistered synthetic v2 bundle with forged tool_schema_digests MUST fail inside inspect_host!
+            syn_src = root / "syn-v2-src"
+            shutil.copytree(v066_src, syn_src)
+            (syn_src / "peters_mcp" / "_version.py").write_text('"""Synthetic version."""\n\nVERSION = "9.9.9-syn"\n', encoding="utf-8")
+            syn_built = root / "syn-v2-built"
+            syn_cmd = [
+                sys.executable, "-B", str(syn_src / "tools" / "build_file_release.py"),
+                "--source", str(syn_src), "--output", str(syn_built),
+                "--snapshot-id", "syn-unreg-999",
+            ]
+            for item in spec["include"]:
+                syn_cmd.extend(["--include", item])
+            subprocess.run(syn_cmd, check=True, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+            base = root / "host-unreg"
+            rt_dir, _, argv = self._build_v2_fixture(base)
+            shutil.rmtree(rt_dir)
+            shutil.copytree(syn_built / "candidate", rt_dir)
+            prof_unreg = {
+                "host_id": "unreg-v2", "display_name": "Unreg V2 Host", "host_role": "consumer",
+                "repo_dir": str(REPO_ROOT),
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(root / "state-unreg"), "output_dir": str(root / "out-unreg"),
+            }
+            # Positive control: authentic unregistered synthetic v2 bundle passes inspect_host cleanly!
+            snap_ok = inspect_host(prof_unreg, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertTrue(snap_ok["runtime"]["verified_clean"])
+            self.assertTrue(snap_ok["runtime"]["runtime_binding_verified"])
+            self.assertEqual(snap_ok["runtime"]["release_version"], "9.9.9-syn")
+
+            # Now forge tool_schema_digests on the unregistered synthetic v2 bundle (0 payload bytes changed!)
+            m_unreg = json.loads((rt_dir / "manifest.json").read_text(encoding="utf-8"))
+            m_unreg["tool_schema_digests"] = {"14": "0" * 64, "18": "0" * 64, "27": "0" * 64}
+            (rt_dir / "manifest.json").write_text(json.dumps(m_unreg, indent=2) + "\n", encoding="utf-8")
+            # verify_runtime_payload succeeds locally, THEN inspect_host live schema probe catches forgery fail-closed!
+            verify_runtime_payload(rt_dir)
+            snap_bad = inspect_host(prof_unreg, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertFalse(snap_bad["runtime"]["verified_clean"])
+            self.assertFalse(snap_bad["runtime"]["runtime_binding_verified"])
+            self.assertFalse(snap_bad["health"]["ok"])
+            self.assertIn("runtime_manifest_metadata_mismatch", snap_bad["health"]["issues"])
+            self.assertNotIn("tool_schema_digests", snap_bad["runtime"])
+            self.assertNotIn("domain_code_digests", snap_bad["runtime"])
+            self.assertNotIn("manifest_schema_version", snap_bad["runtime"])
+            self.assertFalse(snap_bad["boundary_check"]["scope_verified"])
+
+            # 3) Bypass 3: Flipping bundle_mode rollback -> candidate on rollback bundle MUST fail!
+            flipped_rb = root / "flipped-rollback"
+            shutil.copytree(rb_orig, flipped_rb)
+            m_flip = json.loads(json.dumps(rb_manifest))
+            m_flip["bundle_mode"] = "candidate"
+            m_flip["rollback_mode"] = None
+            m_flip["background_writer_enabled"] = "operator-configured"
+            (flipped_rb / "manifest.json").write_text(json.dumps(m_flip, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(flipped_rb)
+
+            # Tampering source_content_fingerprint on candidate MUST also fail!
+            bad_src_fp = root / "bad-src-fp"
+            shutil.copytree(cand_orig, bad_src_fp)
+            m_sfp = json.loads(json.dumps(cand_manifest))
+            m_sfp["source_content_fingerprint"] = "f" * 64
+            (bad_src_fp / "manifest.json").write_text(json.dumps(m_sfp, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_runtime_payload(bad_src_fp)
+
+            # 4) P1-08 Defense-in-Depth: cached snapshot with runtime_binding_verified=False MUST NOT skip boundary check!
+            b_rt, _, b_argv = self._build_v2_fixture(root / "host-p108-ub")
+            ub_prof = {
+                "host_id": "ub-h", "display_name": "Unbound Host", "host_role": "consumer",
+                "runtime_dir": str(b_rt), "python_bin": sys.executable,
+                "state_dir": str(root / "st-ub"), "output_dir": str(root / "out-ub"),
+            }
+            good_snap = inspect_host(ub_prof, direct_argv=b_argv, skip_live_service_checks=True, write_snapshot=True)
+            ub_snap_body = {k: v for k, v in good_snap.items() if k != "self_sha256"}
+            ub_snap_body["runtime"] = {**ub_snap_body["runtime"], "runtime_binding_verified": False}
+            ub_snap = with_self_sha256(ub_snap_body)
+            with mock.patch("ops.mcp_ops.verify_profile_write_boundaries", side_effect=RuntimeError("boundary_rechecked")) as v_spy:
+                with self.assertRaisesRegex(RuntimeError, "boundary_rechecked"):
+                    refresh_host_ops(
+                        ub_prof,
+                        releases_path=REPO_ROOT / "RELEASES.json",
+                        snapshot=ub_snap,
+                        direct_argv=b_argv,
+                        skip_live_service_checks=True,
+                    )
+                self.assertEqual(v_spy.call_count, 1)
+
+    def test_43_r2_p1_04_p2_04_attestation_sample_states_and_oauth_passthrough(self) -> None:
+        """R2 #53 P1-04 + P2-04: validate_host_probe_attestation preserves sample states/bodies/MCP-401/OAuth and fails closed."""
+        with tempfile.TemporaryDirectory(prefix="ops-r2-att-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-att")
+            state_dir = root / "state"
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True)
+            prof = {
+                "host_id": "att-p104", "display_name": "Att P104 Host", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            base_snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            live_rt_fp = base_snap["runtime"]["content_fingerprint"]
+            live_pid = base_snap["runtime"]["pid"]
+            live_sec_fp = base_snap["policy"]["host_security_boundary_digest"]
+
+            def _val(att_doc: dict) -> dict | None:
+                return validate_host_probe_attestation(
+                    att_doc,
+                    host_id="att-p104",
+                    live_rt_fp=live_rt_fp,
+                    live_pid=live_pid,
+                    live_security_fp=live_sec_fp,
+                    require_self_sha256=True,
+                )
+
+            # 1) Valid attestation with all 4 distinct sample states + bodies + independent MCP 401 & OAuth discovery
+            states_all4 = {
+                "codex": "inspected",
+                "antigravity": "absent",
+                "codeg": "unavailable",
+                "deepseek": "timed_out",
+            }
+            good_att = self._make_signed_probe_attestation(
+                base_snap,
+                upgrade_tier="tier0_patch",
+                source_sample_states=states_all4,
+                scanned_message_bodies=3,
+                external_mcp_401_ok=True,
+                external_oauth_discovery_ok=True,
+            )
+            parsed = _val(good_att)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertTrue(parsed["all_passed"])
+            self.assertEqual(parsed["source_sample_states"], states_all4)
+            self.assertEqual(parsed["scanned_message_bodies"], 3)
+            self.assertIs(parsed["external_mcp_401_ok"], True)
+            self.assertIs(parsed["external_oauth_discovery_ok"], True)
+
+            # End-to-end passthrough from .local-host-probe.json -> inspect_host -> snapshot -> compute_dashboard_model
+            atomic_write_json(out_dir / ".local-host-probe.json", good_att, mode=0o600)
+            snap_with_att = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True, write_snapshot=True)
+            snap_att = snap_with_att.get("host_probe_attestation")
+            self.assertIsNotNone(snap_att)
+            self.assertEqual(snap_att["source_sample_states"], states_all4)
+            self.assertEqual(snap_att["scanned_message_bodies"], 3)
+            self.assertIs(snap_att["external_mcp_401_ok"], True)
+            self.assertIs(snap_att["external_oauth_discovery_ok"], True)
+            # Re-validate via validate_host_probe_attestation(require_self_sha256=False) as compute_dashboard_model does
+            re_parsed = validate_host_probe_attestation(
+                snap_att,
+                host_id="att-p104",
+                live_rt_fp=live_rt_fp,
+                live_pid=live_pid,
+                live_security_fp=live_sec_fp,
+                require_self_sha256=False,
+            )
+            self.assertIsNotNone(re_parsed)
+            self.assertEqual(re_parsed["source_sample_states"], states_all4)
+            self.assertEqual(re_parsed["scanned_message_bodies"], 3)
+            self.assertIs(re_parsed["external_oauth_discovery_ok"], True)
+
+            # 2) Independent MCP 401 vs OAuth discovery: OAuth failure forces all_passed=False even if external_https_401_ok=True!
+            oauth_fail_att = self._make_signed_probe_attestation(
+                base_snap,
+                upgrade_tier="tier0_patch",
+                external_https_401_ok=True,
+                external_mcp_401_ok=True,
+                external_oauth_discovery_ok=False,
+                all_passed=True,
+            )
+            p_oauth_fail = _val(oauth_fail_att)
+            self.assertIsNotNone(p_oauth_fail)
+            assert p_oauth_fail is not None
+            self.assertFalse(p_oauth_fail["all_passed"])
+            self.assertIs(p_oauth_fail["external_mcp_401_ok"], True)
+            self.assertIs(p_oauth_fail["external_oauth_discovery_ok"], False)
+
+            mcp_fail_att = self._make_signed_probe_attestation(
+                base_snap,
+                upgrade_tier="tier0_patch",
+                external_https_401_ok=True,
+                external_mcp_401_ok=False,
+                external_oauth_discovery_ok=True,
+                all_passed=True,
+            )
+            p_mcp_fail = _val(mcp_fail_att)
+            self.assertIsNotNone(p_mcp_fail)
+            assert p_mcp_fail is not None
+            self.assertFalse(p_mcp_fail["all_passed"])
+
+            # 3) None values (skipped external HTTPS) and legacy omitted fields remain accepted cleanly
+            skipped_att = self._make_signed_probe_attestation(
+                base_snap,
+                upgrade_tier="tier0_patch",
+                source_sample_states={"codex": "absent", "antigravity": "absent"},
+                scanned_message_bodies=0,
+                external_https_401_ok=False,
+                external_mcp_401_ok=None,
+                external_oauth_discovery_ok=None,
+                all_passed=False,
+            )
+            p_skip = _val(skipped_att)
+            self.assertIsNotNone(p_skip)
+            assert p_skip is not None
+            self.assertIsNone(p_skip["external_mcp_401_ok"])
+            self.assertIsNone(p_skip["external_oauth_discovery_ok"])
+            self.assertEqual(p_skip["scanned_message_bodies"], 0)
+            self.assertFalse(p_skip["all_passed"])
+
+            legacy_att = self._make_signed_probe_attestation(base_snap, upgrade_tier="tier0_patch")
+            p_leg = _val(legacy_att)
+            self.assertIsNotNone(p_leg)
+            assert p_leg is not None
+            self.assertTrue(p_leg["all_passed"])
+            self.assertNotIn("source_sample_states", p_leg)
+            self.assertNotIn("external_oauth_discovery_ok", p_leg)
+
+            # 4) Malformed fields fail closed -> None!
+            bad_cases = [
+                {"source_sample_states": {"unknown_agent": "inspected"}},
+                {"source_sample_states": {"codex": "passed"}},
+                {"source_sample_states": ["inspected"]},
+                {"scanned_message_bodies": True},
+                {"scanned_message_bodies": -1},
+                {"scanned_message_bodies": "3"},
+                {"source_sample_states": {"codex": "inspected"}, "scanned_message_bodies": 0},
+                {"external_mcp_401_ok": "true"},
+                {"external_oauth_discovery_ok": 1},
+            ]
+            for extra in bad_cases:
+                bad_att = self._make_signed_probe_attestation(base_snap, upgrade_tier="tier0_patch", **extra)
+                self.assertIsNone(_val(bad_att), f"Expected fail-closed None for {extra!r}")
 
 
 if __name__ == "__main__":

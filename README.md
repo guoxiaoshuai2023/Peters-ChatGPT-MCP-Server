@@ -29,16 +29,18 @@ PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
   tools/mcp_lifecycle.py upgrade \
   --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json" --yes
 
-# 4) 状态查看、全量只读体检与一键安全回滚
+# 4) 状态查看、独立只读核验、全量体检与一键安全回滚
 PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
   tools/mcp_lifecycle.py status --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py verify --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
 PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
   tools/mcp_lifecycle.py doctor --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
 PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
   tools/mcp_lifecycle.py rollback --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json" --yes
 ```
 
-> - 所有命令均支持 `--dry-run`（仅预览不改动）与 `--json`（输出结构化耗时拆解，明确区分本地机械执行时间与外部网络/依赖下载等待时间）。
+> - 全部 8 个子命令（`install` / `upgrade` / `rollback` / `status` / `doctor` / `verify` / `migrate-layout` / `rollback-legacy`）均支持 `--json`（输出结构化耗时拆解，明确区分本地机械执行时间与外部网络/依赖下载等待时间）；写操作子命令支持 `--dry-run`（仅预览不改动）。
 > - `ops/mcp_ops.py` 继续保持对运行包、LaunchAgent 与策略的 **100% 严格只读边界**（`AGENTS.md` §3）；升级、安装与回滚写操作统一收敛于 `tools/mcp_lifecycle.py`。
 
 ---

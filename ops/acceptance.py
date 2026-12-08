@@ -36,6 +36,7 @@ from .common import (
     HOST_ID_RE,
     HOST_ROLES,
     ICLOUD_CONFLICT_RE,
+    REQUIRED_TOOL_SCHEMA_TIERS,
     SAFE_ID_RE,
     SHA256_RE,
     atomic_write_json,
@@ -134,20 +135,23 @@ def target_domain_key(
 
 
 def live_tool_schema_digest(runtime: dict[str, Any] | None) -> str | None:
-    """Extract the active tool schema digest for the host's runtime tool tier (14 / 18 / 27)."""
+    """Extract the active tool schema digest ONLY when exact {"14", "18", "27"} schema map is present (P1-01)."""
     if not isinstance(runtime, dict):
         return None
-    direct = runtime.get("active_tool_schema_digest")
-    if isinstance(direct, str) and SHA256_RE.fullmatch(direct):
-        return direct
     schemas = runtime.get("tool_schema_digests")
-    if isinstance(schemas, dict) and schemas:
-        tier = runtime.get("active_tool_tier")
-        if isinstance(tier, str) and isinstance(schemas.get(tier), str) and SHA256_RE.fullmatch(schemas[tier]):
-            return schemas[tier]
-        if all(isinstance(k, str) and isinstance(v, str) and SHA256_RE.fullmatch(v) for k, v in schemas.items()):
-            return sha256_canonical(schemas)
-    return None
+    if (
+        not isinstance(schemas, dict)
+        or set(schemas.keys()) != REQUIRED_TOOL_SCHEMA_TIERS
+        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in schemas.values())
+    ):
+        return None
+    tier = runtime.get("active_tool_tier")
+    if isinstance(tier, str) and tier in schemas:
+        direct = runtime.get("active_tool_schema_digest")
+        if isinstance(direct, str) and SHA256_RE.fullmatch(direct) and direct != schemas[tier]:
+            return None
+        return schemas[tier]
+    return sha256_canonical(schemas)
 
 
 def effective_security_digest(snapshot: dict[str, Any]) -> str | None:
@@ -225,6 +229,7 @@ def validate_acceptance_record(record: dict[str, Any]) -> dict[str, Any]:
         "verified_server_wiring_digest",
         "verified_core_auth_digest",
         "verified_export_protocol_digest",
+        "verified_history_core_digest",
     ):
         v2_val = record.get(v2_key)
         if v2_val is not None:
@@ -979,6 +984,7 @@ def _binding_mismatch_reasons(
     live_security_fp: str | None,
     is_negative_security: bool,
     capability_authorized_projects: list[str] | None,
+    live_v2_complete: bool = False,
     live_domain_digest: str | None = None,
     live_requirements_sha256: str | None = None,
     live_tool_schema_digest: str | None = None,
@@ -987,11 +993,13 @@ def _binding_mismatch_reasons(
 ) -> list[str]:
     """Return binding mismatch reasons for a single independent record against the live target.
 
-    ACCEPTANCE_SPEC v2 domain-scoped inheritance:
-    - When BOTH record and live snapshot carry v2 digests (domain_code_digest, requirements_sha256,
-      tool_schema_digest, server_wiring_digest), unchanged domains inherit across runtime bumps.
-    - When EITHER side lacks v2 digests (e.g. <= v0.6.5 or legacy v1 events), falls back fail-closed
-      to monolithic verified_runtime_fingerprint == live_rt_fp.
+    ACCEPTANCE_SPEC v2 domain-scoped inheritance (P1-01 fail-closed):
+    - When BOTH record AND live snapshot carry COMPLETE v2 bindings (including live_v2_complete,
+      domain_code_digest, requirements_sha256, tool_schema_digest, server_wiring_digest, and
+      core_auth_digest), unchanged domains inherit across runtime bumps.
+    - When EITHER side lacks ANY required v2 binding (e.g. missing live_core_auth_digest, partial
+      tool_schema_digests, missing export_protocol_digest, <= v0.6.5, or legacy v1 events), falls
+      back fail-closed to monolithic verified_runtime_fingerprint == live_rt_fp.
     """
     reasons: list[str] = []
     rec_dom = rec.get("verified_domain_code_digest")
@@ -1015,14 +1023,18 @@ def _binding_mismatch_reasons(
     else:
         has_v2_rec = all(
             isinstance(x, str) and bool(SHA256_RE.fullmatch(x))
-            for x in (rec_dom, rec_req, rec_schema, rec_wiring)
-        ) and (
-            not live_core_auth_digest
-            or (isinstance(rec_auth, str) and bool(SHA256_RE.fullmatch(rec_auth)))
+            for x in (rec_dom, rec_req, rec_schema, rec_wiring, rec_auth)
         )
-        has_v2_live = all(
+        has_v2_live = bool(live_v2_complete) and all(
             isinstance(x, str) and bool(SHA256_RE.fullmatch(x))
-            for x in (live_rt_fp, live_domain_digest, live_requirements_sha256, live_tool_schema_digest, live_server_wiring_digest)
+            for x in (
+                live_rt_fp,
+                live_domain_digest,
+                live_requirements_sha256,
+                live_tool_schema_digest,
+                live_server_wiring_digest,
+                live_core_auth_digest,
+            )
         )
         if has_v2_rec and has_v2_live:
             assert isinstance(rec_dom, str) and isinstance(live_domain_digest, str)
@@ -1034,7 +1046,7 @@ def _binding_mismatch_reasons(
                 reasons.append("tool_schema_digest_changed")
             if rec_wiring != live_server_wiring_digest:
                 reasons.append("server_wiring_changed")
-            if live_core_auth_digest and rec_auth != live_core_auth_digest:
+            if rec_auth != live_core_auth_digest:
                 reasons.append("core_auth_code_changed")
         else:
             reasons.append(
@@ -1067,46 +1079,88 @@ def _resolve_consumer_upgrade_tier(
     latest: dict[str, Any],
     consumer_ctx: dict[str, Any],
 ) -> str:
-    """Conservatively resolve the upgrade tier between a prior verified record and live runtime."""
+    """Conservatively resolve upgrade tier against the last independently accepted Web baseline (P1-03).
+
+    Multi-hop carryover invariant:
+    - Computes the cumulative requirement from the last independently accepted Web baseline (either
+      `latest` on this cell, OR a strictly newer discharged independent `release_canary` on an
+      intervening release whose latest canary verdict is passed_real/passed_controlled) directly to
+      `live_rt`.
+    - NEVER skips baseline comparison when the baseline lacks v2 digests (e.g. v0.6.5 -> v0.6.6
+      Tier 2 unverified -> v0.6.7 Tier 0 still compares v0.6.5 -> v0.6.7 => tier2_major!).
+    """
     att = consumer_ctx["attestation"]
     tier = att["upgrade_tier"]
     releases_doc = consumer_ctx.get("releases_doc")
     live_rt = consumer_ctx.get("live_rt") or {}
+    live_rt_fp = live_rt.get("content_fingerprint")
 
-    prev_entry = match_release_by_fingerprint(releases_doc, latest.get("verified_runtime_fingerprint")) if releases_doc else None
-    if prev_entry is not None and has_complete_v2_digests(prev_entry) and has_complete_v2_digests(live_rt):
+    # Find the most recent independently accepted Web baseline for this cell:
+    # either `latest` itself, or a newer discharged independent release_canary on an intervening release.
+    baseline_fp = latest.get("verified_runtime_fingerprint")
+    baseline_is_canary = False
+    latest_key = _record_sort_key(latest)
+    for c_rec in consumer_ctx.get("discharged_canaries") or ():
+        if c_rec.get("verified_runtime_fingerprint") == live_rt_fp:
+            continue
+        if _record_sort_key(c_rec) > latest_key:
+            baseline_fp = c_rec.get("verified_runtime_fingerprint")
+            baseline_is_canary = True
+
+    prev_entry = match_release_by_fingerprint(releases_doc, baseline_fp) if releases_doc else None
+    if prev_entry is not None:
+        # Unconditionally classify baseline -> live (missing v2 digests on baseline => tier2_major!).
         tier = max_upgrade_tier(tier, classify_upgrade_tier(prev_entry, live_rt)["tier"])
+    else:
+        # Unlisted baseline release: require complete v2 digests on BOTH live and cell record, else fail closed!
+        if baseline_is_canary or not has_complete_v2_digests(live_rt):
+            return "tier2_major"
+        required_rec_v2 = (
+            "verified_domain_code_digest",
+            "verified_requirements_sha256",
+            "verified_tool_schema_digest",
+            "verified_server_wiring_digest",
+            "verified_core_auth_digest",
+            "verified_export_protocol_digest",
+        )
+        if not all(isinstance(latest.get(k), str) and SHA256_RE.fullmatch(latest[k]) for k in required_rec_v2):
+            return "tier2_major"
 
-    live_req = consumer_ctx.get("live_requirements_sha256")
-    live_schema = consumer_ctx.get("live_tool_schema_digest")
-    live_wiring = consumer_ctx.get("live_server_wiring_digest")
-    live_auth = consumer_ctx.get("live_core_auth_digest")
-    live_exp_proto = consumer_ctx.get("live_export_protocol_digest")
-    live_dom = consumer_ctx.get("live_domain_digest")
-    domain_key = consumer_ctx.get("live_domain_key")
+    if not baseline_is_canary:
+        live_req = consumer_ctx.get("live_requirements_sha256")
+        live_schema = consumer_ctx.get("live_tool_schema_digest")
+        live_wiring = consumer_ctx.get("live_server_wiring_digest")
+        live_auth = consumer_ctx.get("live_core_auth_digest")
+        live_exp_proto = consumer_ctx.get("live_export_protocol_digest")
+        live_hist_core = consumer_ctx.get("live_history_core_digest")
+        live_dom = consumer_ctx.get("live_domain_digest")
+        domain_key = consumer_ctx.get("live_domain_key")
 
-    if latest.get("verified_requirements_sha256") and live_req and latest["verified_requirements_sha256"] != live_req:
-        tier = "tier2_major"
-    if latest.get("verified_tool_schema_digest") and live_schema and latest["verified_tool_schema_digest"] != live_schema:
-        tier = "tier2_major"
-    if latest.get("verified_core_auth_digest") and live_auth and latest["verified_core_auth_digest"] != live_auth:
-        tier = "tier2_major"
-    if latest.get("verified_export_protocol_digest") and live_exp_proto and latest["verified_export_protocol_digest"] != live_exp_proto:
-        tier = "tier2_major"
-    if latest.get("verified_server_wiring_digest") and live_wiring and latest["verified_server_wiring_digest"] != live_wiring:
-        tier = max_upgrade_tier(tier, "tier1_core")
-    if latest.get("verified_domain_code_digest") and live_dom and latest["verified_domain_code_digest"] != live_dom:
-        if domain_key in TIER2_DOMAINS:
+        if latest.get("verified_requirements_sha256") and live_req and latest["verified_requirements_sha256"] != live_req:
             tier = "tier2_major"
-        elif domain_key in {"original_file_export", "chunked_file_export"}:
-            # Escalate to tier2_major if export_protocol_digest is absent (fail-closed) or changed;
-            # stay tier1_core when export_protocol_digest proves wire protocol was untouched.
-            if prev_entry is None and not (latest.get("verified_export_protocol_digest") and live_exp_proto):
-                tier = "tier2_major"
-            else:
-                tier = max_upgrade_tier(tier, "tier1_core")
-        elif domain_key in TIER1_DOMAINS:
+        if latest.get("verified_tool_schema_digest") and live_schema and latest["verified_tool_schema_digest"] != live_schema:
+            tier = "tier2_major"
+        if latest.get("verified_core_auth_digest") and live_auth and latest["verified_core_auth_digest"] != live_auth:
+            tier = "tier2_major"
+        if latest.get("verified_export_protocol_digest") and live_exp_proto and latest["verified_export_protocol_digest"] != live_exp_proto:
+            tier = "tier2_major"
+        if latest.get("verified_server_wiring_digest") and live_wiring and latest["verified_server_wiring_digest"] != live_wiring:
             tier = max_upgrade_tier(tier, "tier1_core")
+        if latest.get("verified_history_core_digest") and live_hist_core and latest["verified_history_core_digest"] != live_hist_core:
+            tier = max_upgrade_tier(tier, "tier1_core")
+        if latest.get("verified_domain_code_digest") and live_dom and latest["verified_domain_code_digest"] != live_dom:
+            if domain_key in TIER2_DOMAINS:
+                tier = "tier2_major"
+            elif domain_key in {"original_file_export", "chunked_file_export"}:
+                if prev_entry is None and not (latest.get("verified_export_protocol_digest") and live_exp_proto):
+                    tier = "tier2_major"
+                else:
+                    tier = max_upgrade_tier(tier, "tier1_core")
+            elif domain_key in TIER1_DOMAINS:
+                tier = max_upgrade_tier(tier, "tier1_core")
+            elif domain_key == "agent_history" and prev_entry is None:
+                if not (latest.get("verified_history_core_digest") and live_hist_core):
+                    tier = max_upgrade_tier(tier, "tier1_core")
     return tier
 
 
@@ -1128,6 +1182,7 @@ def _evaluate_target_status(
     capability_authorized_projects: list[str] | None = None,
     extra_stale_reasons: list[str] | None = None,
     scope_unverified_reason: str | None = None,
+    live_v2_complete: bool = False,
     live_domain_digest: str | None = None,
     live_requirements_sha256: str | None = None,
     live_tool_schema_digest: str | None = None,
@@ -1205,6 +1260,7 @@ def _evaluate_target_status(
             live_security_fp=live_security_fp,
             is_negative_security=is_negative_security,
             capability_authorized_projects=capability_authorized_projects,
+            live_v2_complete=live_v2_complete,
             live_domain_digest=live_domain_digest,
             live_requirements_sha256=live_requirements_sha256,
             live_tool_schema_digest=live_tool_schema_digest,
@@ -1439,6 +1495,32 @@ def compute_dashboard_model(
         health = snap.get("health") or {"ok": False, "issues": ["missing_health"]}
         binding_ok = rt.get("runtime_binding_verified") is True and rt.get("verified_clean") is True
         live_rt_fp = rt.get("content_fingerprint") if binding_ok else None
+        live_release_entry = match_release_by_fingerprint(releases_doc, live_rt_fp)
+        # P1-01 defense-in-depth: authenticate snapshot's v2 manifest metadata against RELEASES.json.
+        if binding_ok and live_release_entry is not None and has_complete_v2_digests(live_release_entry):
+            v2_mismatch = any(
+                rt.get(field) != live_release_entry.get(field)
+                for field in (
+                    "manifest_schema_version",
+                    "code_fingerprint",
+                    "requirements_sha256",
+                    "server_wiring_digest",
+                    "history_core_digest",
+                    "export_protocol_digest",
+                    "tool_schema_digests",
+                    "domain_code_digests",
+                )
+            )
+            if v2_mismatch:
+                binding_ok = False
+                live_rt_fp = None
+                h_warns.append({
+                    "code": "runtime_v2_metadata_mismatch",
+                    "detail": f"Host {hid} runtime snapshot v2 manifest metadata contradicts RELEASES.json",
+                })
+                sync_codes = [w["code"] for w in h_warns]
+                sync_degraded = True
+
         live_security_fp = effective_security_digest(snap)
         snap_seq = snap.get("snapshot_seq")
         snap_sha = snap.get("self_sha256")
@@ -1456,13 +1538,16 @@ def compute_dashboard_model(
             recent_local_inspect_error_codes=(local_status.get("last_error_codes") if isinstance(local_status, dict) else None),
         )
 
-        # Extract live v2 manifest digests (None when running <= v0.6.5 -> fail-closed v1 behavior)
-        live_domain_digests = rt.get("domain_code_digests") if (binding_ok and isinstance(rt.get("domain_code_digests"), dict)) else {}
-        live_reqs_sha = rt.get("requirements_sha256") if binding_ok else None
-        live_tool_schema_sha = live_tool_schema_digest(rt) if binding_ok else None
-        live_wiring_sha = rt.get("server_wiring_digest") if binding_ok else None
-        live_core_auth_sha = live_domain_digests.get("core_auth") if live_domain_digests else None
-        live_export_proto_sha = rt.get("export_protocol_digest") if binding_ok else None
+        # Extract live v2 manifest digests ONLY when runtime carries complete authenticated v2 digests
+        # (P1-01 fail-closed: incomplete v2 metadata or <= v0.6.5 falls back to monolithic fingerprint).
+        live_v2_complete = bool(binding_ok and has_complete_v2_digests(rt))
+        live_domain_digests = rt["domain_code_digests"] if live_v2_complete else {}
+        live_reqs_sha = rt["requirements_sha256"] if live_v2_complete else None
+        live_tool_schema_sha = live_tool_schema_digest(rt) if live_v2_complete else None
+        live_wiring_sha = rt["server_wiring_digest"] if live_v2_complete else None
+        live_core_auth_sha = live_domain_digests.get("core_auth") if live_v2_complete else None
+        live_export_proto_sha = rt["export_protocol_digest"] if live_v2_complete else None
+        live_hist_core_sha = rt["history_core_digest"] if live_v2_complete else None
 
         repo_agent_recs: dict[tuple[str, str], list[dict[str, Any]]] = {}
         cap_recs: dict[str, list[dict[str, Any]]] = {}
@@ -1481,7 +1566,7 @@ def compute_dashboard_model(
 
         # Validate Layer B attestation & host-level release_canary state for consumer hosts
         valid_attestation = None
-        if binding_ok and snap.get("host_probe_attestation") is not None:
+        if binding_ok and live_v2_complete and snap.get("host_probe_attestation") is not None:
             valid_attestation = validate_host_probe_attestation(
                 snap.get("host_probe_attestation"),
                 host_id=hid,
@@ -1493,34 +1578,42 @@ def compute_dashboard_model(
                 require_self_sha256=False,
             )
 
-        live_release_entry = match_release_by_fingerprint(releases_doc, live_rt_fp)
         live_approved_production = bool(
-            live_release_entry is not None
+            binding_ok
+            and live_release_entry is not None
             and live_release_entry.get("status") == "approved_production"
             and rt.get("bundle_mode") == "candidate"
         )
 
-        # Evaluate current-binding independent release_canary records
-        indep_canaries = sorted(
-            (
-                r for r in canary_recs
-                if r["verifier_role"] == "independent"
+        # Evaluate current-binding and historical independent release_canary records under current security boundary.
+        # Discharged canaries enable multi-hop baseline advancement ONLY after genuine Web canary sign-off (P1-03).
+        canaries_by_fp: dict[str, list[dict[str, Any]]] = {}
+        for r in canary_recs:
+            if (
+                r["verifier_role"] == "independent"
                 and r.get("acceptance_contract_version") in COMPATIBLE_ACCEPTANCE_CONTRACTS
-                and live_rt_fp is not None
                 and live_security_fp is not None
-                and r.get("verified_runtime_fingerprint") == live_rt_fp
                 and r.get("verified_policy_digest") == live_security_fp
                 and not (r.get("evidence_tier") == "host_automated_contract_probe" and r.get("verdict") in POSITIVE_INDEPENDENT_VERDICTS)
-            ),
-            key=_record_sort_key,
-        )
+            ):
+                canaries_by_fp.setdefault(r["verified_runtime_fingerprint"], []).append(r)
+
+        indep_canaries = sorted(canaries_by_fp.get(live_rt_fp, []), key=_record_sort_key) if live_rt_fp else []
         latest_canary = indep_canaries[-1] if indep_canaries else None
         canary_passed = bool(latest_canary and latest_canary["verdict"] in {"passed_real", "passed_controlled"})
         canary_failed = bool(latest_canary and latest_canary["verdict"] == "failed")
 
+        discharged_canaries: list[dict[str, Any]] = []
+        for recs_for_fp in canaries_by_fp.values():
+            latest_for_fp = sorted(recs_for_fp, key=_record_sort_key)[-1]
+            if latest_for_fp["verdict"] in {"passed_real", "passed_controlled"}:
+                discharged_canaries.append(latest_for_fp)
+        discharged_canaries.sort(key=_record_sort_key)
+
         consumer_host_eligible = bool(
             host_role == "consumer"
             and live_approved_production
+            and live_v2_complete
             and bool(health.get("ok"))
             and binding_ok
             and not sync_degraded
@@ -1538,6 +1631,7 @@ def compute_dashboard_model(
                 "canary_passed": canary_passed,
                 "canary_failed": canary_failed,
                 "latest_canary": latest_canary,
+                "discharged_canaries": discharged_canaries,
                 "releases_doc": releases_doc,
                 "live_rt": rt,
                 "live_domain_key": domain_key,
@@ -1547,6 +1641,7 @@ def compute_dashboard_model(
                 "live_server_wiring_digest": live_wiring_sha,
                 "live_core_auth_digest": live_core_auth_sha,
                 "live_export_protocol_digest": live_export_proto_sha,
+                "live_history_core_digest": live_hist_core_sha,
             }
 
         def _attach_v2_target_expectations(entry: dict[str, Any], domain_key: str | None) -> dict[str, Any]:
@@ -1563,6 +1658,8 @@ def compute_dashboard_model(
                 entry["expected_core_auth_digest"] = live_core_auth_sha
             if live_export_proto_sha:
                 entry["expected_export_protocol_digest"] = live_export_proto_sha
+            if live_hist_core_sha:
+                entry["expected_history_core_digest"] = live_hist_core_sha
             return entry
 
         canary_covered_count = 0
@@ -1603,6 +1700,7 @@ def compute_dashboard_model(
                     host_sync_codes=sync_codes,
                     records=repo_agent_recs.get((pid, sid), []),
                     mcp_probe=cell_live.get("mcp_probe"),
+                    live_v2_complete=live_v2_complete,
                     live_domain_digest=live_domain_digests.get(hist_domain_key) if hist_domain_key else None,
                     live_requirements_sha256=live_reqs_sha,
                     live_tool_schema_digest=live_tool_schema_sha,
@@ -1682,6 +1780,7 @@ def compute_dashboard_model(
                 capability_authorized_projects=cap_auth_pids,
                 extra_stale_reasons=cap_extra_stale,
                 scope_unverified_reason=scope_unverified_reason,
+                live_v2_complete=live_v2_complete,
                 live_domain_digest=live_domain_digests.get(cap_dom_key) if cap_dom_key else None,
                 live_requirements_sha256=live_reqs_sha,
                 live_tool_schema_digest=live_tool_schema_sha,
@@ -1784,6 +1883,7 @@ def compute_dashboard_model(
                 host_sync_codes=sync_codes,
                 records=sec_recs.get(check_id, []),
                 is_negative_security=True,
+                live_v2_complete=live_v2_complete,
                 live_domain_digest=live_domain_digests.get(sec_dom_key) if sec_dom_key else None,
                 live_requirements_sha256=live_reqs_sha,
                 live_tool_schema_digest=live_tool_schema_sha,

@@ -1301,6 +1301,107 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             idx_cyc._ensure_git_metadata_loaded()
             self.assertFalse(idx_cyc._projects["cyc"]["metadata_incomplete"])
             self.assertEqual(idx_cyc._projects["cyc"]["remotes"], frozenset({"example.invalid/team/cyc"}))
+
+            # 10. R11 P2 regressions:
+            # (a) Cyclic symlink at another registered project's root MUST NOT abort inventory
+            #     for a healthy project; healthy project remains discoverable while cross-project
+            #     uncertainty is preserved, and restores cleanly when the relocated root returns!
+            p_healthy = root / "proj-healthy"
+            p_other = root / "proj-other-reloc"
+            p_other_moved = root / "proj-other-moved-away"
+            healthy_sha = _init_repo(p_healthy, remote_url="https://example.invalid/team/healthy.git", filename="healthy.md")
+            _init_repo(p_other, remote_url="https://example.invalid/team/other.git", filename="other.md")
+            codex_home_r11 = root / "codex_home_r11"
+            codex_home_r11.mkdir()
+            _write_codex_thread(codex_home_r11, str(uuid.uuid4()), str(p_healthy), "Healthy Live", turns=1, git_sha=healthy_sha)
+            _, policy_r11, catalog_r11 = _setup_v2_policy(
+                root / "policy-r11",
+                [
+                    {"id": "healthy", "name": "Healthy", "root": str(p_healthy)},
+                    {"id": "other", "name": "Other", "root": str(p_other)},
+                ],
+                codex_home_r11,
+            )
+            legacy_r11 = HistoryAccess(None, tuple(catalog_r11.projects), catalog_r11, unified_policy=policy_r11)
+            ep_r11 = policy_r11.snapshot()
+            caller_r11 = {"actor": "d" * 64, "policy_actor": "local", "policy_digest": ep_r11[1]}
+            # Request 1 (before failed relocation):
+            with local_tool_scope(catalog_r11):
+                cfg_pre = legacy_r11._drain(legacy_r11._configuration_iter(caller=caller_r11, project_id="healthy"))
+                idx_pre = legacy_r11._git_index(cfg_pre)
+                idx_pre._ensure_git_metadata_loaded()
+                self.assertFalse(idx_pre._projects["healthy"]["metadata_incomplete"])
+                self.assertFalse(idx_pre._projects["other"]["metadata_incomplete"])
+            # Move `other` away and leave a 2-link cycle at its old root:
+            shutil.move(str(p_other), str(p_other_moved))
+            r11_loop = root / "r11-root-loop"
+            os.symlink(str(r11_loop), str(p_other))
+            os.symlink(str(p_other), str(r11_loop))
+            # Request 2 (during failed relocation): healthy project does NOT abort!
+            with local_tool_scope(catalog_r11):
+                cfg_dur = legacy_r11._drain(legacy_r11._configuration_iter(caller=caller_r11, project_id="healthy"))
+                idx_dur = legacy_r11._git_index(cfg_dur)
+                idx_dur._ensure_git_metadata_loaded()
+                self.assertFalse(idx_dur._projects["healthy"]["metadata_incomplete"])
+                self.assertTrue(idx_dur._projects["other"]["metadata_incomplete"])
+                self.assertTrue(idx_dur._projects["other"]["root_unavailable"])
+                # Cross-project missing-cwd continuity preserves uncertainty while `other` is unavailable:
+                self.assertIsNone(idx_dur.match_by_git_continuity(str(root / "gone-healthy"), (), (healthy_sha,), project_id="healthy"))
+                self.assertTrue(idx_dur.last_evidence_unavailable)
+            # Restore `other` root -> Request 3 (after recovery):
+            os.unlink(str(p_other))
+            os.unlink(str(r11_loop))
+            shutil.move(str(p_other_moved), str(p_other))
+            with local_tool_scope(catalog_r11):
+                cfg_post = legacy_r11._drain(legacy_r11._configuration_iter(caller=caller_r11, project_id="healthy"))
+                idx_post = legacy_r11._git_index(cfg_post)
+                idx_post._ensure_git_metadata_loaded()
+                self.assertFalse(idx_post._projects["other"]["metadata_incomplete"])
+                hit_post = idx_post.match_by_git_continuity(str(root / "gone-healthy"), (), (healthy_sha,), project_id="healthy")
+                self.assertIsNotNone(hit_post)
+                self.assertEqual(hit_post["project_id"], "healthy")
+
+            # (b) Reused HistoryAccess index MUST recover when `--separate-git-dir` relocates
+            #     metadata-old -> metadata and removes `[include]`!
+            sep_parent = root / "sep-dir-proj"
+            sep_parent.mkdir()
+            sep_checkout = sep_parent / "checkout"
+            sep_meta_old = root / "sep-metadata-old"
+            sep_meta_new = root / "sep-metadata-new"
+            subprocess.run(["git", "init", "-q", "-b", "main", f"--separate-git-dir={sep_meta_old}", str(sep_checkout)], check=True)
+            _git(sep_checkout, "remote", "add", "origin", "https://example.invalid/team/sep-repo.git")
+            benign_inc = root / "benign-inc.gitconfig"
+            benign_inc.write_text("[core]\n\tabbrev = 12\n", encoding="utf-8")
+            _git(sep_checkout, "config", "include.path", str(benign_inc))
+            codex_home_sep = root / "codex_home_sep"
+            codex_home_sep.mkdir()
+            _write_codex_thread(codex_home_sep, str(uuid.uuid4()), str(sep_checkout), "Sep Thread", turns=1)
+            _, policy_sep, catalog_sep = _setup_v2_policy(
+                root / "policy-sep",
+                [{"id": "sep", "name": "Sep", "root": str(sep_parent)}],
+                codex_home_sep,
+            )
+            legacy_sep = HistoryAccess(None, tuple(catalog_sep.projects), catalog_sep, unified_policy=policy_sep)
+            with local_tool_scope(catalog_sep):
+                ep_sep = policy_sep.snapshot()
+                caller_sep = {"actor": "e" * 64, "policy_actor": "local", "policy_digest": ep_sep[1]}
+                cfg_s1 = legacy_sep._drain(legacy_sep._configuration_iter(caller=caller_sep, project_id="sep"))
+                idx_s1 = legacy_sep._git_index(cfg_s1)
+                idx_s1._ensure_git_metadata_loaded()
+                self.assertTrue(idx_s1._projects["sep"]["metadata_incomplete"])
+                self.assertEqual(idx_s1._projects["sep"]["common_dirs"], frozenset({str(sep_meta_old.resolve())}))
+                # Relocate separate git dir and remove include section:
+                subprocess.run(["git", "init", "-q", f"--separate-git-dir={sep_meta_new}", str(sep_checkout)], check=True)
+                _git(sep_checkout, "config", "--remove-section", "include")
+                cfg_s2 = legacy_sep._drain(legacy_sep._configuration_iter(caller=caller_sep, project_id="sep"))
+                idx_s2 = legacy_sep._git_index(cfg_s2)
+                idx_s2._ensure_git_metadata_loaded()
+                self.assertEqual(idx_s2._projects["sep"]["common_dirs"], frozenset({str(sep_meta_new.resolve())}))
+                self.assertFalse(idx_s2._projects["sep"]["metadata_incomplete"])
+                self.assertEqual(idx_s2._projects["sep"]["remotes"], frozenset({"example.invalid/team/sep-repo"}))
+                # Next warm call hits zero Git subprocesses:
+                with patch.object(gc, "_git_remote_urls", side_effect=AssertionError("expected warm hit")):
+                    idx_s2._ensure_git_metadata_loaded()
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

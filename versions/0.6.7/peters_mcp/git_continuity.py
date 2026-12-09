@@ -1047,7 +1047,17 @@ class ProjectGitIndex:
         self._project_stamps: dict[str, object] = {}
         for pid, project in (catalog.projects or {}).items():
             snap = self.snapshots.get(pid) or {}
-            root = Path(project.root).resolve()
+            root_unavailable = False
+            try:
+                root = Path(project.root).resolve()
+            except (OSError, RuntimeError):
+                root = Path(os.path.normpath(str(project.root)))
+                root_unavailable = True
+            if not root_unavailable and any(
+                wt.get('is_default') and wt.get('state') == 'unavailable'
+                for wt in snap.get('worktrees', ())
+            ):
+                root_unavailable = True
             excludes = tuple(getattr(project, 'exclude', ()) or ())
             git_repos: list[Path] = []
             seen_repo: set[str] = set()
@@ -1065,35 +1075,37 @@ class ProjectGitIndex:
                 seen_repo.add(key)
                 git_repos.append(resolved)
 
-            for wt in snap.get('worktrees', ()):
-                if wt.get('state') == 'valid' and wt.get('root'):
-                    _add_repo(Path(wt['root']))
-            _add_repo(root)
-            try:
-                for child in root.iterdir():
-                    if child.is_dir() and not child.is_symlink():
-                        if not path_excluded((child.name,), excludes):
-                            _add_repo(child)
-                        elif any(p.startswith('!') for p in excludes):
-                            for pat in excludes:
-                                if pat.startswith('!'):
-                                    rel_parts = tuple(p for p in pat[1:].split('/') if p)
-                                    if rel_parts and rel_parts[0].casefold() == child.name.casefold():
-                                        target = root.joinpath(*rel_parts)
-                                        if target.is_dir() and not path_excluded(rel_parts, excludes):
-                                            _add_repo(target)
-            except OSError:
-                pass
+            if not root_unavailable:
+                for wt in snap.get('worktrees', ()):
+                    if wt.get('state') == 'valid' and wt.get('root'):
+                        _add_repo(Path(wt['root']))
+                _add_repo(root)
+                try:
+                    for child in root.iterdir():
+                        if child.is_dir() and not child.is_symlink():
+                            if not path_excluded((child.name,), excludes):
+                                _add_repo(child)
+                            elif any(p.startswith('!') for p in excludes):
+                                for pat in excludes:
+                                    if pat.startswith('!'):
+                                        rel_parts = tuple(p for p in pat[1:].split('/') if p)
+                                        if rel_parts and rel_parts[0].casefold() == child.name.casefold():
+                                            target = root.joinpath(*rel_parts)
+                                            if target.is_dir() and not path_excluded(rel_parts, excludes):
+                                                _add_repo(target)
+                except (OSError, RuntimeError):
+                    pass
 
             self._projects[pid] = {
                 'root': root,
+                'root_unavailable': root_unavailable,
                 'excludes': excludes,
                 'aliases': tuple(aliases_by_project.get(pid, ())),
                 'git_repos': tuple(git_repos),
                 'remotes': frozenset(),
                 'common_dirs': frozenset(),
-                'has_partial_or_shallow': False,
-                'metadata_incomplete': False,
+                'has_partial_or_shallow': root_unavailable,
+                'metadata_incomplete': root_unavailable,
                 'has_include_config': False,
                 'repository_id': snap.get('repository_id'),
             }
@@ -1107,7 +1119,7 @@ class ProjectGitIndex:
         for repo in info['git_repos']:
             rkey = str(repo)
             dotgit_sig = _stat_sig(repo / '.git')
-            cdir = self._repo_cdir_cache.get(rkey) or _fast_git_common_dir(repo)
+            cdir = _fast_git_common_dir(repo) or self._repo_cdir_cache.get(rkey) or ''
             repo_sigs.append((rkey, dotgit_sig, cdir))
             if cdir and cdir not in seen_cdirs:
                 seen_cdirs.add(cdir)
@@ -1226,14 +1238,27 @@ class ProjectGitIndex:
         for pid, info in self._projects.items():
             if pid in self._loaded_projects:
                 continue
+            if info.get('root_unavailable'):
+                self._replace_project_remotes(pid, frozenset())
+                info['common_dirs'] = frozenset()
+                info['has_partial_or_shallow'] = True
+                info['metadata_incomplete'] = True
+                self._project_stamps.pop(pid, None)
+                self._loaded_projects.discard(pid)
+                all_loaded_clean = False
+                continue
             stable = False
             remotes: set[str] = set()
             common_dirs: set[str] = set()
             for _attempt in range(2):
-                # Resolve common_dirs first so pre_stamp binds to exact config/worktree targets.
+                # Re-resolve common_dirs fresh on every unloaded scan attempt so relocated
+                # `--separate-git-dir` metadata directories never linger in `_repo_cdir_cache`.
                 resolved_cdirs: dict[str, str] = {}
                 for repo in info['git_repos']:
-                    resolved_cdirs[str(repo)] = yield from self._repo_common_dir_iter(repo)
+                    rkey = str(repo)
+                    self._repo_cdir_cache.pop(rkey, None)
+                    self._repo_completeness.pop(rkey, None)
+                    resolved_cdirs[rkey] = yield from self._repo_common_dir_iter(repo)
                 pre_stamp = self._compute_project_stamp(pid)
 
                 # Use pass-local caches so mid-scan cancellation or overlapping scans can
@@ -1383,6 +1408,8 @@ class ProjectGitIndex:
         norm = Path(os.path.normpath(cwd))
         matches = []
         for pid, info in self._projects.items():
+            if info.get('root_unavailable'):
+                continue
             for is_alias, base in [(False, info['root']), *[(True, a) for a in info['aliases']]]:
                 try:
                     rel = norm.relative_to(base)
@@ -1600,7 +1627,7 @@ class ProjectGitIndex:
             for pid in allowed_pids:
                 info = self._projects[pid]
                 has_true = False
-                has_unknown = False
+                has_unknown = bool(info.get('root_unavailable'))
                 has_partial = False
                 for repo in info['git_repos']:
                     val = self._lookup_commit(repo, sha)

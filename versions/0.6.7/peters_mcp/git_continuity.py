@@ -30,12 +30,12 @@ _VALID_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Z
 _PORT_RE = re.compile(r'^[1-9][0-9]{0,4}$')
 _VALID_NETWORK_SCHEMES = frozenset({'http', 'https', 'ssh', 'git'})
 _PARTIAL_CONFIG_RE = re.compile(
-    r'\b(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
-    re.IGNORECASE,
+    r'(?:(?:^|[\]\s])(?:promisor|partialclonefilter|partialclone)(?=\s*(?:=|$|[#;]))|\[\s*include(?:if)?\b)',
+    re.IGNORECASE | re.MULTILINE,
 )
 _WORKTREE_VARYING_CONFIG_RE = re.compile(
-    r'(?:\bworktreeconfig\s*=|\[\s*include(?:if)?\b)',
-    re.IGNORECASE,
+    r'(?:(?:^|[\]\s])worktreeconfig(?=\s*(?:=|$|[#;]))|\[\s*include(?:if)?\b)',
+    re.IGNORECASE | re.MULTILINE,
 )
 _GIT_LOCAL_FLAGS = (
     '--no-pager',
@@ -539,27 +539,39 @@ def _gitdir_for_repo(repo_root: Path) -> str:
     return ''
 
 
-def _worktree_config_paths(common_dir: str) -> tuple[tuple[Path, ...], bool]:
-    """Return all existing `config.worktree` files under common_dir (main + linked worktrees)."""
-    cdir = Path(common_dir)
-    found: list[Path] = []
+def _all_worktree_gitdirs(common_dir: str) -> tuple[frozenset[str], bool]:
+    """Return resolved gitdir paths for the main checkout and every linked worktree under common_dir."""
     try:
-        main_wt_cfg = cdir / 'config.worktree'
-        if main_wt_cfg.exists() or main_wt_cfg.is_symlink():
-            if not main_wt_cfg.is_file():
-                return tuple(found), False
-            found.append(main_wt_cfg)
+        cdir = Path(common_dir).resolve()
+        gitdirs: set[str] = {str(cdir)}
         wt_root = cdir / 'worktrees'
-        if wt_root.is_dir():
+        if wt_root.exists() or wt_root.is_symlink():
+            if wt_root.is_symlink() or not wt_root.is_dir():
+                return frozenset(gitdirs), False
             with os.scandir(wt_root) as it:
                 for entry in it:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    cfg = Path(entry.path) / 'config.worktree'
-                    if cfg.exists() or cfg.is_symlink():
-                        if not cfg.is_file():
-                            return tuple(found), False
-                        found.append(cfg)
+                    if entry.is_symlink():
+                        return frozenset(gitdirs), False
+                    if entry.is_dir(follow_symlinks=False):
+                        gitdirs.add(str(Path(entry.path).resolve()))
+    except OSError:
+        return frozenset(), False
+    return frozenset(gitdirs), True
+
+
+def _worktree_config_paths(common_dir: str) -> tuple[tuple[Path, ...], bool]:
+    """Return all existing `config.worktree` files under common_dir (main + linked worktrees)."""
+    gitdirs, ok = _all_worktree_gitdirs(common_dir)
+    if not ok:
+        return (), False
+    found: list[Path] = []
+    try:
+        for gdir in sorted(gitdirs):
+            cfg = Path(gdir) / 'config.worktree'
+            if cfg.exists() or cfg.is_symlink():
+                if not cfg.is_file():
+                    return tuple(found), False
+                found.append(cfg)
     except OSError:
         return tuple(found), False
     return tuple(found), True
@@ -911,22 +923,19 @@ class ProjectGitIndex:
                     remotes.add(url)
                     self._url_to_projects.setdefault(url, set()).add(pid)
                 yield {'phase': 'scanning'}
-            # If any worktree under a project's common_dir has a `config.worktree` whose
-            # checkout was not inventoried above (e.g., unregistered or excluded worktree),
-            # fail closed on completeness so uninspected checkout-specific remotes cannot
-            # weaken cross-project disjointness checks.
+            # Whenever a project's common_dir can vary by worktree (`config.worktree`,
+            # `extensions.worktreeConfig`, `[include]`/`[includeIf]`, or unreadable/oversized
+            # config), EVERY checkout attached to that common_dir (main + all linked worktrees)
+            # must have been inventoried above; otherwise fail closed on completeness so an
+            # omitted/excluded checkout's conditional remote or config.worktree cannot be missed.
             for cdir in common_dirs:
-                wt_cfgs, wt_scan_ok = _worktree_config_paths(cdir)
-                if not wt_scan_ok:
-                    metadata_incomplete = True
-                    continue
-                for wt_cfg in wt_cfgs:
-                    try:
-                        wt_gdir = str(wt_cfg.parent.resolve())
-                    except OSError:
-                        metadata_incomplete = True
-                        continue
-                    if wt_gdir not in covered_gitdirs:
+                varies = self._common_dir_varies.get(cdir)
+                if varies is None:
+                    varies = _common_dir_may_vary_by_worktree(cdir)
+                    self._common_dir_varies[cdir] = varies
+                if varies:
+                    expected_gitdirs, ok = _all_worktree_gitdirs(cdir)
+                    if not ok or not expected_gitdirs.issubset(covered_gitdirs):
                         metadata_incomplete = True
             info['remotes'] = frozenset(remotes)
             info['common_dirs'] = frozenset(common_dirs)

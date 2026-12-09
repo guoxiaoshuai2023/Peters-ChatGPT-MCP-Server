@@ -1049,6 +1049,54 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             self.assertTrue(idx_wtcfg_unlisted._projects["wtcfg"]["metadata_incomplete"])
             self.assertTrue(idx_wtcfg_unlisted._projects["wtcfg"]["has_partial_or_shallow"])
             self.assertTrue(idx_wtcfg_unlisted._partial_repo_may_share_history("full-a", "wtcfg"))
+
+            # 6. R7 P1 & P2 regressions:
+            # (a) includeIf.gitdir adding a local remote to an excluded/omitted linked worktree
+            #     WITHOUT any config.worktree file must fail closed on completeness!
+            inc_main = root / "inc-main"
+            _init_repo(inc_main, remote_url="https://github.com/example/inc-repo.git")
+            inc_excl_parent = inc_main / "excluded-wts"
+            inc_excl_parent.mkdir()
+            inc_linked = inc_excl_parent / "linked-inc"
+            _git(inc_main, "worktree", "add", "-q", "-b", "inc-branch", str(inc_linked))
+            extra_inc_cfg = root / "extra-inc.gitconfig"
+            extra_inc_cfg.write_text(
+                f'[remote "localinc"]\n\turl = {bare_a.as_uri()}\n\tpromisor = yes\n',
+                encoding="utf-8",
+            )
+            inc_linked_gitdir = gc._resolve_linked_gitdir(inc_linked)
+            self.assertIsNotNone(inc_linked_gitdir)
+            with (inc_main / ".git" / "config").open("a", encoding="utf-8") as fh:
+                fh.write(f'\n[includeIf "gitdir:{inc_linked_gitdir}"]\n\tpath = {extra_inc_cfg}\n')
+            self.assertTrue(gc._git_remote_urls(inc_main).complete)
+            self.assertFalse(gc._git_remote_urls(inc_linked).complete)
+            cat_inc = Catalog([
+                Project(id="full-a", name="A", root=full_net),
+                Project(id="inc", name="Inc", root=inc_main, exclude=("excluded-wts/**",)),
+            ])
+            # Omitted linked checkout (empty snapshots) AND excluded linked checkout (real discover_all):
+            for snaps_inc in ({}, cat_inc.repositories.discover_all()):
+                idx_inc = ProjectGitIndex(cat_inc, snaps_inc)
+                idx_inc._ensure_git_metadata_loaded()
+                self.assertTrue(idx_inc._projects["inc"]["metadata_incomplete"])
+                self.assertTrue(idx_inc._projects["inc"]["has_partial_or_shallow"])
+                self.assertTrue(idx_inc._partial_repo_may_share_history("full-a", "inc"))
+
+            # (b) Effective promisor via shared [include] and non-literal Git booleans (yes/on/1/bare):
+            for btag, cfg_snippet in (
+                ("shared_include", f'[include]\n\tpath = {extra_inc_cfg}\n'),
+                ("bool_yes", '[remote "origin"]\n\tpromisor = yes\n'),
+                ("bool_on", '[remote "origin"]\n\tpromisor = on\n'),
+                ("bool_1", '[remote "origin"]\n\tpromisor = 1\n'),
+                ("bare_key", '[remote "origin"]\n\tpromisor\n'),
+            ):
+                brepo = root / f"prom-{btag}"
+                _init_repo(brepo, remote_url=f"https://github.com/example/prom-{btag}.git")
+                with (brepo / ".git" / "config").open("a", encoding="utf-8") as fh:
+                    fh.write("\n" + cfg_snippet)
+                is_p, is_s = gc._inspect_common_dir_completeness(str((brepo / ".git").resolve()), repo_root=brepo)
+                self.assertTrue(is_p, f"Expected partial=True for {btag}")
+                self.assertFalse(is_s)
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

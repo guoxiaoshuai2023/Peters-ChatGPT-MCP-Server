@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import stat
 import subprocess
 import time
 import unicodedata
@@ -781,14 +782,46 @@ def _scan_git_config_bytes(raw: bytes) -> tuple[bool, bool, bool, bool]:
 
 
 def _stat_sig(path: Path):
-    """Return a cheap non-reading lstat signature tuple, None if absent, or 'err' on OSError."""
+    """Return a cheap stat signature tuple, None if absent, or 'err' on OSError.
+
+    For symlinks, records BOTH the link's lstat AND the resolved target's readlink + stat
+    so modifying, repointing, or breaking a symlinked Git config / worktree config target
+    immediately invalidates cached metadata.
+    """
     try:
-        st = path.lstat()
-        return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        lst = path.lstat()
+        lsig = (lst.st_mode, lst.st_ino, lst.st_size, lst.st_mtime_ns, lst.st_ctime_ns)
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                target_str = os.readlink(path)
+                resolved = path.resolve(strict=True)
+                st = resolved.stat()
+                tsig = (
+                    target_str,
+                    str(resolved),
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                )
+            except OSError:
+                return 'err'
+            return ('lnk', lsig, tsig)
+        return lsig
     except FileNotFoundError:
         return None
     except OSError:
         return 'err'
+
+
+def _stamp_has_error(obj) -> bool:
+    """Return True if any leaf in a nested stamp tuple indicates an untrackable/'err' stat."""
+    if obj == 'err':
+        return True
+    if isinstance(obj, tuple):
+        return any(_stamp_has_error(item) for item in obj)
+    return False
 
 
 def _pack_promisor_sig(pack_dir: Path):
@@ -1011,8 +1044,6 @@ class ProjectGitIndex:
 
         self._remotes_loaded = False
         self._loaded_projects: set[str] = set()
-        self._remote_cache: dict[tuple[str, str], _RemoteUrlSet] = {}
-        self._common_dir_flags: dict[str, tuple[bool, bool]] = {}
         self._project_stamps: dict[str, object] = {}
         for pid, project in (catalog.projects or {}).items():
             snap = self.snapshots.get(pid) or {}
@@ -1092,7 +1123,7 @@ class ProjectGitIndex:
                     _stat_sig(cpath / 'shallow'),
                     _pack_promisor_sig(cpath / 'objects' / 'pack'),
                     _stat_sig(cpath / 'worktrees'),
-                    ok,
+                    'ok' if ok else 'err',
                     wt_cfg_sigs,
                 ))
         return (tuple(repo_sigs), tuple(cdir_sigs))
@@ -1111,10 +1142,7 @@ class ProjectGitIndex:
             rkey = str(repo)
             self._repo_cdir_cache.pop(rkey, None)
             self._repo_completeness.pop(rkey, None)
-            self._remote_cache.pop(('repo', rkey), None)
         for cdir in info.get('common_dirs') or ():
-            self._common_dir_flags.pop(cdir, None)
-            self._remote_cache.pop(('common', cdir), None)
             stale_commits = [k for k in self._commit_cache if k[0] == cdir]
             for ck in stale_commits:
                 self._commit_cache.pop(ck, None)
@@ -1134,7 +1162,8 @@ class ProjectGitIndex:
             if include_uncertain_includes and (info.get('metadata_incomplete') or info.get('has_include_config')):
                 self._invalidate_project(pid)
                 continue
-            if self._compute_project_stamp(pid) != self._project_stamps.get(pid):
+            cur = self._compute_project_stamp(pid)
+            if _stamp_has_error(cur) or cur != self._project_stamps.get(pid):
                 self._invalidate_project(pid)
 
     def reset_transient_failures(self):
@@ -1181,87 +1210,129 @@ class ProjectGitIndex:
             self._repo_completeness[rkey] = res
         return res
 
-    def _cdir_flags(self, cdir: str) -> tuple[bool, bool]:
-        flags = self._common_dir_flags.get(cdir)
-        if flags is None:
-            flags = _common_dir_config_flags(cdir)
-            self._common_dir_flags[cdir] = flags
-        return flags
-
     def ensure_git_metadata_loaded_iter(self):
         self._invalidate_stale_projects(include_uncertain_includes=False)
         if self._remotes_loaded:
             return
+        all_loaded_clean = True
         for pid, info in self._projects.items():
             if pid in self._loaded_projects:
                 continue
+            self._invalidate_project(pid)
+            stable = False
             remotes: set[str] = set()
             common_dirs: set[str] = set()
-            covered_gitdirs: set[str] = set()
-            has_partial_or_shallow = False
-            metadata_incomplete = False
-            has_include_config = False
-            for repo in info['git_repos']:
-                rkey = str(repo)
-                cdir = yield from self._repo_common_dir_iter(repo)
-                if cdir:
-                    common_dirs.add(cdir)
-                    is_partial, is_shallow = self._store_completeness(repo)
-                    if is_partial or is_shallow:
-                        has_partial_or_shallow = True
-                else:
-                    metadata_incomplete = True
-                gdir = _gitdir_for_repo(repo)
-                if gdir:
-                    covered_gitdirs.add(gdir)
-                else:
-                    metadata_incomplete = True
-                # Deduplicate `git remote -v` by common_dir ONLY when `<common_dir>/config`
-                # cannot vary across worktrees (no `config.worktree`, no `worktreeConfig`,
-                # no `[include]`/`[includeIf]`, and valid syntax within cap). Otherwise
-                # inventory effective remotes per checkout so worktree-specific config is
-                # never hidden.
-                if cdir:
-                    varies, inc_flag = self._cdir_flags(cdir)
+            for _attempt in range(2):
+                # Resolve common_dirs first so pre_stamp binds to exact config/worktree targets.
+                resolved_cdirs: dict[str, str] = {}
+                for repo in info['git_repos']:
+                    resolved_cdirs[str(repo)] = yield from self._repo_common_dir_iter(repo)
+                pre_stamp = self._compute_project_stamp(pid)
+
+                # Use pass-local caches so mid-scan cancellation or concurrent mutation can
+                # never leak stale remotes/flags into subsequent scans.
+                pass_remote_cache: dict[tuple[str, str], _RemoteUrlSet] = {}
+                pass_cdir_flags: dict[str, tuple[bool, bool]] = {}
+                pass_completeness: dict[str, tuple[bool, bool]] = {}
+                remotes = set()
+                common_dirs = set()
+                covered_gitdirs: set[str] = set()
+                has_partial_or_shallow = False
+                metadata_incomplete = False
+                has_include_config = False
+
+                for repo in info['git_repos']:
+                    rkey = str(repo)
+                    cdir = resolved_cdirs[rkey]
+                    if cdir:
+                        common_dirs.add(cdir)
+                        comp = _inspect_common_dir_completeness(cdir, repo_root=repo)
+                        pass_completeness[rkey] = comp
+                        is_partial, is_shallow = comp
+                        if is_partial or is_shallow:
+                            has_partial_or_shallow = True
+                    else:
+                        metadata_incomplete = True
+                    gdir = _gitdir_for_repo(repo)
+                    if gdir:
+                        covered_gitdirs.add(gdir)
+                    else:
+                        metadata_incomplete = True
+                    # Deduplicate `git remote -v` by common_dir ONLY when `<common_dir>/config`
+                    # cannot vary across worktrees (no `config.worktree`, no `worktreeConfig`,
+                    # no `[include]`/`[includeIf]`, and valid syntax within cap). Otherwise
+                    # inventory effective remotes per checkout so worktree-specific config is
+                    # never hidden.
+                    if cdir:
+                        flags = pass_cdir_flags.get(cdir)
+                        if flags is None:
+                            flags = _common_dir_config_flags(cdir)
+                            pass_cdir_flags[cdir] = flags
+                        varies, inc_flag = flags
+                        if inc_flag:
+                            has_include_config = True
+                        cache_key = ('repo', rkey) if varies else ('common', cdir)
+                    else:
+                        cache_key = ('repo', rkey)
+                    repo_urls = pass_remote_cache.get(cache_key)
+                    if repo_urls is None:
+                        if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
+                            repo_urls = yield from _git_remote_urls_iter(repo)
+                        else:
+                            repo_urls = _git_remote_urls(repo)
+                        pass_remote_cache[cache_key] = repo_urls
+                    if not getattr(repo_urls, 'complete', True):
+                        metadata_incomplete = True
+                    for url in repo_urls:
+                        remotes.add(url)
+                    yield {'phase': 'scanning'}
+
+                # Whenever a project's common_dir can vary by worktree (`config.worktree`,
+                # `extensions.worktreeConfig`, `[include]`/`[includeIf]`, or unreadable/oversized
+                # config), EVERY checkout attached to that common_dir (main + all linked worktrees)
+                # must have been inventoried above; otherwise fail closed on completeness so an
+                # omitted/excluded checkout's conditional remote or config.worktree cannot be missed.
+                for cdir in common_dirs:
+                    varies, inc_flag = pass_cdir_flags[cdir]
                     if inc_flag:
                         has_include_config = True
-                    cache_key = ('repo', rkey) if varies else ('common', cdir)
-                else:
-                    cache_key = ('repo', rkey)
-                repo_urls = self._remote_cache.get(cache_key)
-                if repo_urls is None:
-                    if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
-                        repo_urls = yield from _git_remote_urls_iter(repo)
-                    else:
-                        repo_urls = _git_remote_urls(repo)
-                    self._remote_cache[cache_key] = repo_urls
-                if not getattr(repo_urls, 'complete', True):
-                    metadata_incomplete = True
-                for url in repo_urls:
-                    remotes.add(url)
+                    if varies:
+                        expected_gitdirs, ok = _all_worktree_gitdirs(cdir)
+                        if not ok or not expected_gitdirs.issubset(covered_gitdirs):
+                            metadata_incomplete = True
+
+                post_stamp = self._compute_project_stamp(pid)
+                if post_stamp == pre_stamp and not _stamp_has_error(post_stamp):
+                    self._repo_completeness.update(pass_completeness)
+                    info['remotes'] = frozenset(remotes)
+                    info['common_dirs'] = frozenset(common_dirs)
+                    info['has_partial_or_shallow'] = has_partial_or_shallow
+                    info['metadata_incomplete'] = metadata_incomplete
+                    info['has_include_config'] = has_include_config
+                    for url in remotes:
+                        self._url_to_projects.setdefault(url, set()).add(pid)
+                    self._project_stamps[pid] = post_stamp
+                    self._loaded_projects.add(pid)
+                    stable = True
+                    break
+                # Config/worktree inputs mutated during scan: drop cdir cache and retry once.
+                for repo in info['git_repos']:
+                    self._repo_cdir_cache.pop(str(repo), None)
+
+            if not stable:
+                # Inputs kept mutating or could not be reliably stamped: downgrade conservatively
+                # and leave uncached so the next scan always re-reads fresh evidence.
+                info['remotes'] = frozenset(remotes)
+                info['common_dirs'] = frozenset(common_dirs)
+                info['has_partial_or_shallow'] = True
+                info['metadata_incomplete'] = True
+                info['has_include_config'] = True
+                for url in remotes:
                     self._url_to_projects.setdefault(url, set()).add(pid)
-                yield {'phase': 'scanning'}
-            # Whenever a project's common_dir can vary by worktree (`config.worktree`,
-            # `extensions.worktreeConfig`, `[include]`/`[includeIf]`, or unreadable/oversized
-            # config), EVERY checkout attached to that common_dir (main + all linked worktrees)
-            # must have been inventoried above; otherwise fail closed on completeness so an
-            # omitted/excluded checkout's conditional remote or config.worktree cannot be missed.
-            for cdir in common_dirs:
-                varies, inc_flag = self._cdir_flags(cdir)
-                if inc_flag:
-                    has_include_config = True
-                if varies:
-                    expected_gitdirs, ok = _all_worktree_gitdirs(cdir)
-                    if not ok or not expected_gitdirs.issubset(covered_gitdirs):
-                        metadata_incomplete = True
-            info['remotes'] = frozenset(remotes)
-            info['common_dirs'] = frozenset(common_dirs)
-            info['has_partial_or_shallow'] = has_partial_or_shallow
-            info['metadata_incomplete'] = metadata_incomplete
-            info['has_include_config'] = has_include_config
-            self._project_stamps[pid] = self._compute_project_stamp(pid)
-            self._loaded_projects.add(pid)
-        self._remotes_loaded = True
+                self._project_stamps.pop(pid, None)
+                self._loaded_projects.discard(pid)
+                all_loaded_clean = False
+        self._remotes_loaded = all_loaded_clean
 
     def _ensure_git_metadata_loaded(self):
         self._invalidate_stale_projects(include_uncertain_includes=False)

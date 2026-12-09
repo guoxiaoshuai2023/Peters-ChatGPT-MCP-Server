@@ -1179,6 +1179,47 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                     idx3._projects["cache-proj"]["metadata_incomplete"],
                     "Reused cached ProjectGitIndex must detect worktreeConfig + linked local remote edit",
                 )
+
+            # 8. R9 P1 regressions:
+            # (a) Symlinked `.git/config` whose target file changes via `git config --file` MUST
+            #     invalidate cached remote metadata immediately on reset/re-ensure!
+            sym_repo = root / "sym-cfg-repo"
+            _init_repo(sym_repo, remote_url="https://example.invalid/team/previous.git")
+            real_cfg = sym_repo / ".git" / "config"
+            ext_cfg = root / "external-git-config"
+            shutil.move(str(real_cfg), str(ext_cfg))
+            os.symlink(str(ext_cfg), str(real_cfg))
+            cat_sym = Catalog([Project(id="sym", name="Sym", root=sym_repo)])
+            idx_sym = ProjectGitIndex(cat_sym, cat_sym.repositories.discover_all())
+            idx_sym._ensure_git_metadata_loaded()
+            self.assertEqual(idx_sym._projects["sym"]["remotes"], frozenset({"example.invalid/team/previous"}))
+            self.assertFalse(idx_sym._projects["sym"]["metadata_incomplete"])
+            subprocess.run(
+                ["git", "config", "--file", str(ext_cfg), "remote.origin.url", "https://example.invalid/team/current.git"],
+                check=True,
+            )
+            idx_sym.reset_transient_failures()
+            idx_sym._ensure_git_metadata_loaded()
+            self.assertEqual(idx_sym._projects["sym"]["remotes"], frozenset({"example.invalid/team/current"}))
+            self.assertFalse(idx_sym._projects["sym"]["metadata_incomplete"])
+
+            # (b) Remote config edit DURING cooperative `ensure_git_metadata_loaded_iter()` MUST
+            #     NOT publish stale remote bound to a post-edit stamp!
+            mid_repo = root / "mid-scan-repo"
+            _init_repo(mid_repo, remote_url="https://example.invalid/team/previous.git")
+            cat_mid = Catalog([Project(id="mid", name="Mid", root=mid_repo)])
+            idx_mid = ProjectGitIndex(cat_mid, cat_mid.repositories.discover_all())
+            gen_mid = idx_mid.ensure_git_metadata_loaded_iter()
+            first_cp = next(gen_mid)
+            self.assertEqual(first_cp, {"phase": "scanning"})
+            _git(mid_repo, "remote", "set-url", "origin", "https://example.invalid/team/current.git")
+            for _ in gen_mid:
+                pass
+            self.assertEqual(idx_mid._projects["mid"]["remotes"], frozenset({"example.invalid/team/current"}))
+            self.assertFalse(idx_mid._projects["mid"]["metadata_incomplete"])
+            idx_mid.reset_transient_failures()
+            idx_mid._ensure_git_metadata_loaded()
+            self.assertEqual(idx_mid._projects["mid"]["remotes"], frozenset({"example.invalid/team/current"}))
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

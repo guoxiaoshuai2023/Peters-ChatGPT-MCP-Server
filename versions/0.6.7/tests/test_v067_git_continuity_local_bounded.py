@@ -859,8 +859,24 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             self.assertTrue(res["coverage_complete"], res)
             self.assertFalse(marker_b.exists())
 
-            # Control: genuinely shared spaced upstream (full_a uses raw path, partial_same uses file://%20 URI)
-            # MUST normalize to the identical identity and fail closed!
+            # Control 1: genuinely shared spaced upstream across raw path, hostless file:///, and
+            # file://localhost/ URIs MUST normalize identically and fail closed!
+            localhost_uri_a = "file://localhost" + bare_a.as_uri()[len("file://"):]
+            localhost_uri_b = "file://localhost" + bare_b.as_uri()[len("file://"):]
+            self.assertEqual(gc.normalize_git_url(localhost_uri_a), "")
+            self.assertEqual(
+                gc._normalize_raw_remote_identity(str(bare_a)),
+                gc._normalize_raw_remote_identity(bare_a.as_uri()),
+            )
+            self.assertEqual(
+                gc._normalize_raw_remote_identity(str(bare_a)),
+                gc._normalize_raw_remote_identity(localhost_uri_a),
+            )
+            self.assertNotEqual(
+                gc._normalize_raw_remote_identity(localhost_uri_a),
+                gc._normalize_raw_remote_identity(localhost_uri_b),
+            )
+
             partial_same = _create_partial_clone_with_trapped_promisor(bare_a, root / "partial-same", marker_b)
             cat_same = Catalog([
                 Project(id="full-a", name="A", root=full_a),
@@ -869,6 +885,50 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             idx_same = ProjectGitIndex(cat_same, cat_same.repositories.discover_all())
             self.assertIsNone(idx_same.match_by_git_continuity(str(root / "gone-same"), (), (c1_a,), project_id="full-a"))
             self.assertTrue(idx_same.last_evidence_unavailable)
+
+            # Same origin via `file://localhost/...` partial clone MUST ALSO fail closed!
+            partial_localhost = root / "partial-same-localhost"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", localhost_uri_a, str(partial_localhost)],
+                check=True,
+            )
+            _git(partial_localhost, "config", "remote.origin.uploadpack", str(wrapper))
+            self.assertEqual(gc._git_remote_urls(full_a).raw_urls, gc._git_remote_urls(partial_localhost).raw_urls)
+            self.assertTrue(gc._git_remote_urls(partial_localhost).complete)
+            cat_lh = Catalog([
+                Project(id="full-a", name="A", root=full_a),
+                Project(id="partial-lh", name="LocalhostSame", root=partial_localhost),
+            ])
+            idx_lh = ProjectGitIndex(cat_lh, cat_lh.repositories.discover_all())
+            self.assertIsNone(idx_lh.match_by_git_continuity(str(root / "gone-lh"), (), (c1_a,), project_id="full-a"))
+            self.assertTrue(idx_lh.last_evidence_unavailable)
+
+            # Distinct `file://localhost/...` origins stay distinct (no false conflation)
+            partial_b_lh = root / "partial-b-localhost"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", localhost_uri_b, str(partial_b_lh)],
+                check=True,
+            )
+            _git(partial_b_lh, "config", "remote.origin.uploadpack", str(wrapper))
+            cat_dist_lh = Catalog([
+                Project(id="full-a", name="A", root=full_a),
+                Project(id="partial-b-lh", name="BetaLH", root=partial_b_lh),
+            ])
+            idx_dist_lh = ProjectGitIndex(cat_dist_lh, cat_dist_lh.repositories.discover_all())
+            hit_dist = idx_dist_lh.match_by_git_continuity(str(root / "gone-dist-lh"), (), (c1_a,), project_id="full-a")
+            self.assertIsNotNone(hit_dist)
+            self.assertEqual(hit_dist["project_id"], "full-a")
+            self.assertFalse(idx_dist_lh.last_evidence_unavailable)
+
+            # Unrecognized / non-local file:// remote marks complete=False and fails closed!
+            unrec = gc._parse_remote_v_output(
+                full_a, 0, b"origin\tfile://other-host/share/repo.git (fetch)\n",
+            )
+            self.assertFalse(unrec.complete)
+            unrec_ext = gc._parse_remote_v_output(
+                full_a, 0, b"origin\text::custom-helper repo (fetch)\n",
+            )
+            self.assertFalse(unrec_ext.complete)
             self.assertFalse(marker_b.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

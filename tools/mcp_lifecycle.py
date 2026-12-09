@@ -2403,6 +2403,7 @@ def main():
                 saw_unavailable = False
                 title_scanned = False
                 report_warnings = set()
+                unsupported_types_seen = set()
                 unverified_candidates_total = 0
 
                 if mode == "v1" and source_id == "codex" and legacy.configured:
@@ -2456,17 +2457,32 @@ def main():
                             browse_rep = core._browse_report(sess) if hasattr(core, "_browse_report") else {}
                             rep_warnings = list(browse_rep.get("warnings") or ())
                             rep_unverified = int(browse_rep.get("unverified_project_candidates") or 0)
+                            rep_state = browse_rep.get("state")
+                            rep_unsupported = [
+                                str(t) for t in (browse_rep.get("unsupported_agent_types") or ()) if t
+                            ]
+                            for t in rep_unsupported:
+                                unsupported_types_seen.add(t)
                             unverified_candidates_total += rep_unverified
+                            only_unsupported_types = (
+                                rep_state == "coverage_unverified"
+                                and rep_warnings == ["coverage_unverified"]
+                                and rep_unverified == 0
+                                and bool(rep_unsupported)
+                            )
                             if (
-                                browse_rep.get("coverage_complete") is not True
-                                or bool(rep_warnings)
-                                or rep_unverified > 0
+                                not only_unsupported_types
+                                and (
+                                    browse_rep.get("coverage_complete") is not True
+                                    or bool(rep_warnings)
+                                    or rep_unverified > 0
+                                )
                             ):
                                 saw_unavailable = True
-                                for w in rep_warnings:
-                                    report_warnings.add(str(w))
-                                if rep_unverified > 0 and not rep_warnings:
-                                    report_warnings.add("unverified_project_candidates")
+                            for w in rep_warnings:
+                                report_warnings.add(str(w))
+                            if rep_unverified > 0 and not rep_warnings:
+                                report_warnings.add("unverified_project_candidates")
                             if sess.rows:
                                 summary, _vouchers, _canon, _primary = sess.rows[0]
                                 title_scanned = True
@@ -2498,25 +2514,64 @@ def main():
                             continue
 
                 total_scanned_bodies += bodies_scanned
+                absent_reason = None
                 if bodies_scanned > 0:
                     sample_state = "inspected"
                 elif timed_out:
                     sample_state = "timed_out"
                 elif saw_unavailable:
-                    sample_state = "unavailable"
+                    # Honest fail-closed distinction for uninitialized local Codeg store:
+                    # When adapter=="codeg" has no codeg.db (nor -wal/-shm sidecars) on disk
+                    # and reports only source_unavailable/coverage_unverified with 0 unverified
+                    # candidates, the app DB was never initialized on this host (not a regression).
+                    # If codeg.db exists (even broken symlink/corrupted/unreadable), stay unavailable!
+                    uninit_codeg = False
+                    if (
+                        mode == "v2"
+                        and isinstance(policy_doc, dict)
+                        and unverified_candidates_total == 0
+                        and report_warnings.issubset({"source_unavailable", "coverage_unverified"})
+                    ):
+                        src_cfg = (policy_doc.get("sources") or {}).get(source_id)
+                        if isinstance(src_cfg, dict) and src_cfg.get("adapter") == "codeg":
+                            raw_root = src_cfg.get("root")
+                            if isinstance(raw_root, str) and raw_root:
+                                croot = Path(raw_root).expanduser()
+                                if not os.path.lexists(croot):
+                                    uninit_codeg = True
+                                elif (
+                                    croot.is_dir()
+                                    and not croot.is_symlink()
+                                    and not os.path.lexists(croot / "codeg.db")
+                                    and not os.path.lexists(croot / "codeg.db-wal")
+                                    and not os.path.lexists(croot / "codeg.db-shm")
+                                ):
+                                    uninit_codeg = True
+                    if uninit_codeg:
+                        sample_state = "absent"
+                        absent_reason = "uninitialized_local_store"
+                    else:
+                        sample_state = "unavailable"
                 else:
                     sample_state = "absent"
+                    if unsupported_types_seen:
+                        absent_reason = "only_unsupported_agent_types"
                 source_sample_states[source_id] = sample_state
-                history_notes[source_id] = {
+                note_entry = {
                     "state": sample_state,
                     "sampled_thread": (sample_state == "inspected" and bodies_scanned > 0),
                     "scanned_message_bodies": bodies_scanned,
                     "title_scanned": title_scanned,
                     "bounded_timeout": timed_out,
-                    "coverage_complete": (not saw_unavailable and not timed_out),
+                    "coverage_complete": (not saw_unavailable and not timed_out and not report_warnings),
                     "warnings": sorted(report_warnings),
                     "unverified_project_candidates": unverified_candidates_total,
                 }
+                if unsupported_types_seen:
+                    note_entry["unsupported_agent_types"] = sorted(unsupported_types_seen)
+                if absent_reason is not None:
+                    note_entry["absent_reason"] = absent_reason
+                history_notes[source_id] = note_entry
 
         # 3. Negative security checks (never mutates live serving-v2 or live v1 configs!)
         negative_passed = []
@@ -3039,7 +3094,7 @@ _CONTAINED_REPO_SKIP_NAMES = frozenset({
     ".spotlight-v100", ".fseventsd",
 })
 _MAX_CONTAINED_REPO_DEPTH = 32
-_MAX_CONTAINED_SCAN_DIRS = 4096
+_MAX_CONTAINED_SCAN_DIRS = 100_000
 
 
 def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
@@ -3080,7 +3135,7 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
             if line.startswith("worktree "):
                 _record_root(Path(line[len("worktree "):].strip()))
 
-    def _add_root_and_worktrees(raw_root: str) -> None:
+    def _add_root_and_worktrees(raw_root: str, exclude: list[str] | tuple[str, ...] | None = None) -> None:
         rp = Path(raw_root).expanduser().resolve()
         _record_root(rp)
         if not rp.is_dir():
@@ -3088,11 +3143,20 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
         if os.path.lexists(rp / ".git"):
             _enumerate_repo_worktrees(rp)
             return
+        # Prune simple literal relative exclude prefixes (when no negated carveout exists) matching workspaces.py.
+        excl_prefixes: set[str] = set()
+        raw_excl = [str(p).strip() for p in (exclude or ()) if isinstance(p, str) and p.strip()]
+        if raw_excl and not any(p.startswith("!") for p in raw_excl):
+            for pat in raw_excl:
+                if "*" not in pat and "?" not in pat and "[" not in pat:
+                    norm = pat.strip("/")
+                    if norm:
+                        excl_prefixes.add(norm)
         # Directory project: BFS walk non-symlink subdirs to discover every nested git repository + linked worktrees
-        queue: list[tuple[Path, int]] = [(rp, 0)]
+        queue: list[tuple[Path, int, str]] = [(rp, 0, "")]
         scanned_dirs = 0
         while queue:
-            cur_dir, depth = queue.pop(0)
+            cur_dir, depth, rel_prefix = queue.pop(0)
             scanned_dirs += 1
             if scanned_dirs > _MAX_CONTAINED_SCAN_DIRS:
                 raise RuntimeError(f"probe_b2_unavailable:directory_project_scan_budget_exceeded:{rp}")
@@ -3111,11 +3175,14 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
                     raise RuntimeError(f"probe_b2_unavailable:directory_project_stat_failed:{entry.path}:{exc}") from exc
                 if entry.name.casefold() in _CONTAINED_REPO_SKIP_NAMES:
                     continue
+                child_rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                if child_rel in excl_prefixes:
+                    continue
                 child_path = Path(entry.path)
                 if os.path.lexists(child_path / ".git"):
                     _enumerate_repo_worktrees(child_path)
                 else:
-                    queue.append((child_path, depth + 1))
+                    queue.append((child_path, depth + 1, child_rel))
 
     try:
         if ns.history_policy_mode == "v2":
@@ -3158,7 +3225,7 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
                 raise RuntimeError(f"probe_b2_unavailable:invalid_v2_projects:{gen_file}")
             for row in proj_rows:
                 if isinstance(row, dict) and isinstance(row.get("root"), str) and row["root"]:
-                    _add_root_and_worktrees(row["root"])
+                    _add_root_and_worktrees(row["root"], exclude=row.get("exclude"))
             return roots
         else:
             if not ns.config:
@@ -3172,7 +3239,7 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
                 raise RuntimeError(f"probe_b2_unavailable:invalid_v1_projects_config:{cfg_path}")
             for row in proj_rows:
                 if isinstance(row, dict) and isinstance(row.get("root"), str) and row["root"]:
-                    _add_root_and_worktrees(row["root"])
+                    _add_root_and_worktrees(row["root"], exclude=row.get("exclude"))
             return roots
     except RuntimeError:
         raise

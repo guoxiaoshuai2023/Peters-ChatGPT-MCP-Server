@@ -4322,21 +4322,6 @@ def _read_policy_descriptor(argv: list[str]) -> tuple[str, Path | None]:
     return "v1", None
 
 
-def _read_cached_security_digests(profile: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Read (host_security_boundary_digest, v2_pointer_sha256) from cached snapshot in ~0.2ms if valid."""
-    try:
-        snap_path = Path(profile["state_dir"]).expanduser().resolve() / "hosts" / profile["host_id"] / "snapshot.json"
-        if not snap_path.is_file() or snap_path.is_symlink():
-            return None, None
-        snap = json.loads(snap_path.read_bytes())
-        if not isinstance(snap, dict) or not verify_self_sha256(snap):
-            return None, None
-        pol = snap.get("policy") or {}
-        return pol.get("host_security_boundary_digest"), pol.get("v2_pointer_sha256")
-    except Exception:
-        return None, None
-
-
 def _compute_live_security_snapshot(
     profile: dict[str, Any],
     *,
@@ -4698,10 +4683,16 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                 plist_argv = plist_info["argv"]
                 plist_env = plist_info["env"]
 
-                # Capture pre-cutover security boundary & v2 pointer hash without redundant 65-git scans
-                pre_sec_digest, pre_v2_pointer = _read_cached_security_digests(profile)
-                if pre_sec_digest is None:
-                    pre_snap = _compute_live_security_snapshot(profile, skip_live_service_checks=ops_skip_live)
+                # Capture the LIVE pre-cutover on-disk security boundary & v2 pointer hash.
+                # Never trust a cached snapshot.json here: normal worktree additions, sub-repo clones,
+                # or permission updates since the last ops refresh legitimately change the live digest
+                # and would otherwise trigger a false-positive auto-rollback (or mask a revert).
+                # Use skip_live_service_checks=True so a pre-existing pending-restart mtime on the old
+                # process does not false-fail once upgrade cleanly restarts the service.
+                pre_sec_digest: str | None = None
+                pre_v2_pointer: str | None = None
+                if not args.dry_run:
+                    pre_snap = _compute_live_security_snapshot(profile, skip_live_service_checks=True)
                     pre_sec_digest = (pre_snap.get("policy") or {}).get("host_security_boundary_digest")
                     pre_v2_pointer = (pre_snap.get("policy") or {}).get("v2_pointer_sha256")
 
@@ -4944,24 +4935,26 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                 elif args.skip_external_https:
                     ext_https_res = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
 
-                # Write signed Layer B attestation bound to pre_sec_digest BEFORE single in-process ops refresh
-                # so ops/inspect_host validates & embeds it in ONE pass (avoiding redundant 65-git inspect_host!).
+                # Write signed Layer B attestation bound to the live pre_sec_digest BEFORE single
+                # in-process ops refresh so ops/inspect_host validates & embeds it in ONE pass.
                 with timing.phase("ops_publish_and_render"):
-                    att_path = write_host_probe_attestation(
-                        output_dir,
-                        host_id=profile["host_id"],
-                        pid=None if ops_skip_live else post_pid,
-                        runtime_fingerprint=cand_manifest["content_fingerprint"],
-                        host_security_boundary_digest=pre_sec_digest,
-                        upgrade_tier=tier,
-                        probe_b1=probe_b1,
-                        probe_b2=probe_b2,
-                        external_https_ok=bool(ext_https_res.get("ok")),
-                        tunnel_pid_preserved=True,
-                        policy_preserved_untouched=True,
-                        external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
-                        external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
-                    )
+                    att_path: Path | None = None
+                    if pre_sec_digest is not None:
+                        att_path = write_host_probe_attestation(
+                            output_dir,
+                            host_id=profile["host_id"],
+                            pid=None if ops_skip_live else post_pid,
+                            runtime_fingerprint=cand_manifest["content_fingerprint"],
+                            host_security_boundary_digest=pre_sec_digest,
+                            upgrade_tier=tier,
+                            probe_b1=probe_b1,
+                            probe_b2=probe_b2,
+                            external_https_ok=bool(ext_https_res.get("ok")),
+                            tunnel_pid_preserved=True,
+                            policy_preserved_untouched=True,
+                            external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
+                            external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
+                        )
                     ops_res = call_ops_refresh(
                         profile,
                         releases_path=effective_releases_path,
@@ -4971,14 +4964,47 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                     post_snap = ops_res.get("snapshot") or {}
                     post_sec_digest = (post_snap.get("policy") or {}).get("host_security_boundary_digest")
                     post_v2_pointer = (post_snap.get("policy") or {}).get("v2_pointer_sha256")
-                    if pre_v2_pointer is not None and post_v2_pointer is not None and post_v2_pointer != pre_v2_pointer:
+                    if pre_v2_pointer is not None and post_v2_pointer != pre_v2_pointer:
                         raise RuntimeError(
                             f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={post_v2_pointer}"
                         )
-                    if pre_sec_digest is not None and post_sec_digest is not None and post_sec_digest != pre_sec_digest:
+                    if pre_sec_digest is not None and post_sec_digest != pre_sec_digest:
                         raise RuntimeError(
                             f"host_security_boundary_digest mutated unexpectedly: pre={pre_sec_digest} post={post_sec_digest}"
                         )
+                    if pre_sec_digest is None and post_sec_digest is not None:
+                        att_path = write_host_probe_attestation(
+                            output_dir,
+                            host_id=profile["host_id"],
+                            pid=None if ops_skip_live else post_pid,
+                            runtime_fingerprint=cand_manifest["content_fingerprint"],
+                            host_security_boundary_digest=post_sec_digest,
+                            upgrade_tier=tier,
+                            probe_b1=probe_b1,
+                            probe_b2=probe_b2,
+                            external_https_ok=bool(ext_https_res.get("ok")),
+                            tunnel_pid_preserved=True,
+                            policy_preserved_untouched=True,
+                            external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
+                            external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
+                        )
+                        ops_res = call_ops_refresh(
+                            profile,
+                            releases_path=effective_releases_path,
+                            skip_live_service_checks=ops_skip_live,
+                            no_materialize=True,
+                        )
+                        post_snap2 = ops_res.get("snapshot") or {}
+                        post_sec_digest2 = (post_snap2.get("policy") or {}).get("host_security_boundary_digest")
+                        post_v2_pointer2 = (post_snap2.get("policy") or {}).get("v2_pointer_sha256")
+                        if pre_v2_pointer is not None and post_v2_pointer2 != pre_v2_pointer:
+                            raise RuntimeError(
+                                f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={post_v2_pointer2}"
+                            )
+                        if post_sec_digest2 != post_sec_digest:
+                            raise RuntimeError(
+                                f"host_security_boundary_digest mutated unexpectedly: pre={post_sec_digest} post={post_sec_digest2}"
+                            )
 
             except Exception as cutover_exc:
                 # AUTOMATIC ROLLBACK GUARD (P1-05): covers EVERY mutation from cutover_swap through ops_publish!
@@ -5135,7 +5161,7 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                 "policy_preserved_untouched": True,
                 "tunnel_pid_preserved": True,
                 "service": post_service,
-                "attestation_path": str(att_path),
+                "attestation_path": str(att_path) if att_path is not None else None,
             }
             receipt_path = Path(args.receipt).expanduser().resolve() if args.receipt else (private_dir / "upgrade-receipt.json")
             atomic_write_json(receipt_path, receipt, mode=0o600)

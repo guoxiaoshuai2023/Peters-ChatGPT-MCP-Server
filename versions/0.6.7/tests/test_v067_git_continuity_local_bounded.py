@@ -1220,6 +1220,87 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             idx_mid.reset_transient_failures()
             idx_mid._ensure_git_metadata_loaded()
             self.assertEqual(idx_mid._projects["mid"]["remotes"], frozenset({"example.invalid/team/current"}))
+
+            # 9. R10 P1 & P2 regressions:
+            # (a) Overlapping scans A & B on the same ProjectGitIndex MUST atomically replace
+            #     both forward `info['remotes']` and reverse `_url_to_projects` (zero stale lookup)!
+            ov_repo = root / "overlap-repo"
+            _init_repo(ov_repo, remote_url="https://example.invalid/team/u1.git")
+            cat_ov = Catalog([Project(id="ov", name="Ov", root=ov_repo)])
+            idx_ov = ProjectGitIndex(cat_ov, cat_ov.repositories.discover_all())
+            gen_a = idx_ov.ensure_git_metadata_loaded_iter()
+            self.assertEqual(next(gen_a), {"phase": "scanning"})
+            _git(ov_repo, "remote", "set-url", "origin", "https://example.invalid/team/u2.git")
+            for _ in idx_ov.ensure_git_metadata_loaded_iter():
+                pass
+            self.assertEqual(idx_ov._projects["ov"]["remotes"], frozenset({"example.invalid/team/u2"}))
+            self.assertEqual(set(idx_ov._url_to_projects.keys()), {"example.invalid/team/u2"})
+            _git(ov_repo, "remote", "set-url", "origin", "https://example.invalid/team/u3.git")
+            for _ in gen_a:
+                pass
+            self.assertEqual(idx_ov._projects["ov"]["remotes"], frozenset({"example.invalid/team/u3"}))
+            self.assertEqual(set(idx_ov._url_to_projects.keys()), {"example.invalid/team/u3"})
+            self.assertFalse(idx_ov._projects["ov"]["metadata_incomplete"])
+
+            # (b) External `include.path` target modified mid-scan MUST stay incomplete & uncached
+            #     (never published as complete with mixed old/new remotes; same-request recheck reloads)!
+            ext_inc_main = root / "ext-inc-main"
+            _init_repo(ext_inc_main)
+            ext_inc_wt = root / "ext-inc-wt"
+            _git(ext_inc_main, "worktree", "add", "-q", "-b", "ext-inc-br", str(ext_inc_wt))
+            shared_inc = root / "shared-origin.gitconfig"
+            shared_inc.write_text('[remote "origin"]\n\turl = https://example.invalid/team/inc-old.git\n', encoding="utf-8")
+            with (ext_inc_main / ".git" / "config").open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[include]\n\tpath = {shared_inc}\n")
+            cat_einc = Catalog([Project(id="einc", name="EInc", root=ext_inc_main)])
+            idx_einc = ProjectGitIndex(cat_einc, cat_einc.repositories.discover_all())
+            gen_einc = idx_einc.ensure_git_metadata_loaded_iter()
+            self.assertEqual(next(gen_einc), {"phase": "scanning"})
+            subprocess.run(
+                ["git", "config", "--file", str(shared_inc), "remote.origin.url", "https://example.invalid/team/inc-new.git"],
+                check=True,
+            )
+            for _ in gen_einc:
+                pass
+            self.assertTrue(idx_einc._projects["einc"]["metadata_incomplete"])
+            # Same-request recheck (no reset!) reloads fresh single URL immediately:
+            idx_einc._ensure_git_metadata_loaded()
+            self.assertEqual(idx_einc._projects["einc"]["remotes"], frozenset({"example.invalid/team/inc-new"}))
+            self.assertTrue(idx_einc._projects["einc"]["metadata_incomplete"])
+
+            # (c) Cyclic symlink in `.git/config` MUST NOT raise RuntimeError on cold OR warm scan,
+            #     must produce uncached incomplete state, and must recover when target is restored!
+            cyc_repo = root / "cyc-cfg-repo"
+            _init_repo(cyc_repo, remote_url="https://example.invalid/team/cyc.git")
+            cyc_cfg = cyc_repo / ".git" / "config"
+            cyc_backup = root / "cyc-backup-config"
+            shutil.move(str(cyc_cfg), str(cyc_backup))
+            cyc_a = root / "cyc-loop-a"
+            cyc_b = root / "cyc-loop-b"
+            os.symlink(str(cyc_backup), str(cyc_cfg))
+            cat_cyc = Catalog([Project(id="cyc", name="Cyc", root=cyc_repo)])
+            idx_cyc = ProjectGitIndex(cat_cyc, cat_cyc.repositories.discover_all())
+            idx_cyc._ensure_git_metadata_loaded()
+            self.assertFalse(idx_cyc._projects["cyc"]["metadata_incomplete"])
+            # Replace backing target with a real symlink cycle (warm control):
+            os.unlink(str(cyc_cfg))
+            os.symlink(str(cyc_b), str(cyc_a))
+            os.symlink(str(cyc_a), str(cyc_b))
+            os.symlink(str(cyc_a), str(cyc_cfg))
+            idx_cyc.reset_transient_failures()
+            idx_cyc._ensure_git_metadata_loaded()
+            self.assertTrue(idx_cyc._projects["cyc"]["metadata_incomplete"])
+            # Cold scan with cyclic `.git/config` also degrades cleanly without raising:
+            idx_cyc_cold = ProjectGitIndex(cat_cyc, cat_cyc.repositories.discover_all())
+            idx_cyc_cold._ensure_git_metadata_loaded()
+            self.assertTrue(idx_cyc_cold._projects["cyc"]["metadata_incomplete"])
+            # Restore valid target -> recovers cleanly to complete!
+            os.unlink(str(cyc_cfg))
+            os.symlink(str(cyc_backup), str(cyc_cfg))
+            idx_cyc.reset_transient_failures()
+            idx_cyc._ensure_git_metadata_loaded()
+            self.assertFalse(idx_cyc._projects["cyc"]["metadata_incomplete"])
+            self.assertEqual(idx_cyc._projects["cyc"]["remotes"], frozenset({"example.invalid/team/cyc"}))
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

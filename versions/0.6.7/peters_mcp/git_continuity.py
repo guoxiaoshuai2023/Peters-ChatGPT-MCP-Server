@@ -455,7 +455,7 @@ def _resolve_linked_gitdir(repo_root: Path) -> Path | None:
     target = Path(text[8:])
     try:
         return (target if target.is_absolute() else (repo_root / target)).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
 
 
@@ -486,7 +486,7 @@ def _fast_git_common_dir(path: Path) -> str:
             cdir = gitdir
         if (cdir / 'HEAD').exists() or (cdir / 'objects').is_dir():
             return str(cdir)
-    except OSError:
+    except (OSError, RuntimeError):
         return ''
     return ''
 
@@ -503,7 +503,7 @@ def _git_common_dir_iter(path: Path):
         return ''
     try:
         return str(Path(out).resolve())
-    except OSError:
+    except (OSError, RuntimeError):
         return ''
 
 
@@ -528,7 +528,7 @@ def _gitdir_for_repo(repo_root: Path) -> str:
         if dotgit.is_file():
             gitdir = _resolve_linked_gitdir(repo_root)
             return str(gitdir) if gitdir is not None else ''
-    except OSError:
+    except (OSError, RuntimeError):
         return ''
     return ''
 
@@ -548,7 +548,7 @@ def _all_worktree_gitdirs(common_dir: str) -> tuple[frozenset[str], bool]:
                         return frozenset(gitdirs), False
                     if entry.is_dir(follow_symlinks=False):
                         gitdirs.add(str(Path(entry.path).resolve()))
-    except OSError:
+    except (OSError, RuntimeError):
         return frozenset(), False
     return frozenset(gitdirs), True
 
@@ -805,13 +805,13 @@ def _stat_sig(path: Path):
                     st.st_mtime_ns,
                     st.st_ctime_ns,
                 )
-            except OSError:
+            except (OSError, RuntimeError):
                 return 'err'
             return ('lnk', lsig, tsig)
         return lsig
     except FileNotFoundError:
         return None
-    except OSError:
+    except (OSError, RuntimeError):
         return 'err'
 
 
@@ -1055,7 +1055,7 @@ class ProjectGitIndex:
             def _add_repo(candidate: Path):
                 try:
                     resolved = candidate.resolve()
-                except OSError:
+                except (OSError, RuntimeError):
                     return
                 key = str(resolved)
                 if key in seen_repo or not resolved.is_dir():
@@ -1128,16 +1128,25 @@ class ProjectGitIndex:
                 ))
         return (tuple(repo_sigs), tuple(cdir_sigs))
 
+    def _replace_project_remotes(self, pid: str, new_remotes: frozenset[str]):
+        """Atomically replace forward `info['remotes']` and reverse `_url_to_projects` for pid."""
+        info = self._projects[pid]
+        for old_url in info.get('remotes') or ():
+            if old_url not in new_remotes:
+                pids = self._url_to_projects.get(old_url)
+                if pids is not None:
+                    pids.discard(pid)
+                    if not pids:
+                        self._url_to_projects.pop(old_url, None)
+        info['remotes'] = new_remotes
+        for url in new_remotes:
+            self._url_to_projects.setdefault(url, set()).add(pid)
+
     def _invalidate_project(self, pid: str):
         info = self._projects[pid]
         self._loaded_projects.discard(pid)
         self._project_stamps.pop(pid, None)
-        for url in info.get('remotes') or ():
-            pids = self._url_to_projects.get(url)
-            if pids is not None:
-                pids.discard(pid)
-                if not pids:
-                    self._url_to_projects.pop(url, None)
+        self._replace_project_remotes(pid, frozenset())
         for repo in info.get('git_repos') or ():
             rkey = str(repo)
             self._repo_cdir_cache.pop(rkey, None)
@@ -1146,7 +1155,6 @@ class ProjectGitIndex:
             stale_commits = [k for k in self._commit_cache if k[0] == cdir]
             for ck in stale_commits:
                 self._commit_cache.pop(ck, None)
-        info['remotes'] = frozenset()
         info['common_dirs'] = frozenset()
         info['has_partial_or_shallow'] = False
         info['metadata_incomplete'] = False
@@ -1218,7 +1226,6 @@ class ProjectGitIndex:
         for pid, info in self._projects.items():
             if pid in self._loaded_projects:
                 continue
-            self._invalidate_project(pid)
             stable = False
             remotes: set[str] = set()
             common_dirs: set[str] = set()
@@ -1229,7 +1236,7 @@ class ProjectGitIndex:
                     resolved_cdirs[str(repo)] = yield from self._repo_common_dir_iter(repo)
                 pre_stamp = self._compute_project_stamp(pid)
 
-                # Use pass-local caches so mid-scan cancellation or concurrent mutation can
+                # Use pass-local caches so mid-scan cancellation or overlapping scans can
                 # never leak stale remotes/flags into subsequent scans.
                 pass_remote_cache: dict[tuple[str, str], _RemoteUrlSet] = {}
                 pass_cdir_flags: dict[str, tuple[bool, bool]] = {}
@@ -1304,15 +1311,23 @@ class ProjectGitIndex:
                 post_stamp = self._compute_project_stamp(pid)
                 if post_stamp == pre_stamp and not _stamp_has_error(post_stamp):
                     self._repo_completeness.update(pass_completeness)
-                    info['remotes'] = frozenset(remotes)
+                    self._replace_project_remotes(pid, frozenset(remotes))
                     info['common_dirs'] = frozenset(common_dirs)
-                    info['has_partial_or_shallow'] = has_partial_or_shallow
-                    info['metadata_incomplete'] = metadata_incomplete
                     info['has_include_config'] = has_include_config
-                    for url in remotes:
-                        self._url_to_projects.setdefault(url, set()).add(pid)
-                    self._project_stamps[pid] = post_stamp
-                    self._loaded_projects.add(pid)
+                    if has_include_config:
+                        # External `[include]` / `[includeIf]` targets cannot be bound to one
+                        # stable outer `.git` observation; keep the inventory incomplete and
+                        # uncached so same-request and future scans always re-read fresh state.
+                        info['has_partial_or_shallow'] = True
+                        info['metadata_incomplete'] = True
+                        self._project_stamps.pop(pid, None)
+                        self._loaded_projects.discard(pid)
+                        all_loaded_clean = False
+                    else:
+                        info['has_partial_or_shallow'] = has_partial_or_shallow
+                        info['metadata_incomplete'] = metadata_incomplete
+                        self._project_stamps[pid] = post_stamp
+                        self._loaded_projects.add(pid)
                     stable = True
                     break
                 # Config/worktree inputs mutated during scan: drop cdir cache and retry once.
@@ -1320,19 +1335,17 @@ class ProjectGitIndex:
                     self._repo_cdir_cache.pop(str(repo), None)
 
             if not stable:
-                # Inputs kept mutating or could not be reliably stamped: downgrade conservatively
-                # and leave uncached so the next scan always re-reads fresh evidence.
-                info['remotes'] = frozenset(remotes)
+                # Inputs kept mutating or could not be reliably stamped: clear stale reverse
+                # entries, downgrade conservatively, and leave uncached for fresh re-read.
+                self._replace_project_remotes(pid, frozenset())
                 info['common_dirs'] = frozenset(common_dirs)
                 info['has_partial_or_shallow'] = True
                 info['metadata_incomplete'] = True
                 info['has_include_config'] = True
-                for url in remotes:
-                    self._url_to_projects.setdefault(url, set()).add(pid)
                 self._project_stamps.pop(pid, None)
                 self._loaded_projects.discard(pid)
                 all_loaded_clean = False
-        self._remotes_loaded = all_loaded_clean
+        self._remotes_loaded = all_loaded_clean and all(p in self._loaded_projects for p in self._projects)
 
     def _ensure_git_metadata_loaded(self):
         self._invalidate_stale_projects(include_uncertain_includes=False)
@@ -1393,7 +1406,7 @@ class ProjectGitIndex:
                                     break
                                 resolved = probe.resolve()
                                 resolved.relative_to(base)
-                            except (OSError, ValueError):
+                            except (OSError, RuntimeError, ValueError):
                                 escaped = True
                             break
                         probe = probe.parent

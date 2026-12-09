@@ -72,7 +72,9 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp_root = tempfile.TemporaryDirectory(prefix="peters-ops-test-runtime-")
         cls.runtime_parent = Path(cls._tmp_root.name).resolve()
-        src = REPO_ROOT / "versions" / "0.6.6"
+        cls.releases_doc = load_releases(REPO_ROOT / "RELEASES.json")
+        stable_ver = cls.releases_doc["current_stable"]
+        src = REPO_ROOT / cls.releases_doc["releases"][stable_ver]["version_dir"]
         spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
         out = cls.runtime_parent / "built"
         cmd = [
@@ -91,7 +93,6 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
         subprocess.run(cmd, check=True, capture_output=True, text=True)
         cls.candidate_dir = out / "candidate"
         cls.candidate_fp = spec["candidate_fingerprint"]
-        cls.releases_doc = load_releases(REPO_ROOT / "RELEASES.json")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -361,14 +362,15 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def test_01_releases_json_matches_frozen_build_specs(self) -> None:
         errors = validate_releases_against_repo(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(self.releases_doc["current_stable"], "0.6.6")
+        self.assertEqual(self.releases_doc["current_stable"], "0.6.7")
         self.assertEqual(self.releases_doc["acceptance_contract_version"], "v2")
-        ent_066 = self.releases_doc["releases"]["0.6.6"]
-        self.assertEqual(ent_066["status"], "approved_production")
-        self.assertEqual(ent_066["recommended_rollback_version"], "0.6.5")
-        self.assertEqual(ent_066["l4_frozen_commit"], "444ff8e672213a6a39a4f52deca04521f714deb7")
-        self.assertIsNone(ent_066["git_main_commit"])
-        self.assertTrue(has_complete_v2_digests(ent_066))
+        ent_067 = self.releases_doc["releases"]["0.6.7"]
+        self.assertEqual(ent_067["status"], "approved_production")
+        self.assertEqual(ent_067["recommended_rollback_version"], "0.6.6")
+        self.assertEqual(ent_067["l4_frozen_commit"], "f298d41c8cc9e7f8f196df37f32643f6be036662")
+        self.assertIsNone(ent_067["git_main_commit"])
+        self.assertTrue(has_complete_v2_digests(ent_067))
+        self.assertEqual(self.releases_doc["releases"]["0.6.6"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.5"]["status"], "frozen_rollback_supported")
 
     def test_02_inspect_v2_and_v1_unified_schema_and_overlap_guard(self) -> None:

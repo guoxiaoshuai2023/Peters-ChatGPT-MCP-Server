@@ -951,14 +951,61 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             ts_clones = {}
             for tag, url in (("raw", str(trailing_bare)), ("hostless", ts_hostless), ("localhost", ts_localhost)):
                 dest = root / f"ts-clone-{tag}"
-                subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--depth=1", url, str(dest)], check=True)
+                clone_cmd = ["git", "clone", "-q", "--filter=blob:none", "--depth=1"]
+                if tag == "raw":
+                    clone_cmd.append("--no-local")
+                subprocess.run([*clone_cmd, url, str(dest)], check=True)
                 rem = gc._git_remote_urls(dest)
                 self.assertTrue(rem.complete, (tag, rem))
                 ts_clones[tag] = rem.raw_urls
             self.assertEqual(ts_clones["raw"], ts_clones["hostless"], ts_clones)
             self.assertEqual(ts_clones["raw"], ts_clones["localhost"], ts_clones)
 
-            # R3 P2a: Valid compressed IPv6 remotes (SSH URI & SCP) stay complete and match!
+            # R4 P1a: Ordinary non-repo directory `alias` beside bare `alias.git` must resolve all
+            # unsuffixed and suffixed forms to the exact same `alias.git` identity!
+            alias_dir = spaced_dir / "alias"
+            alias_dir.mkdir()
+            (alias_dir / "note.txt").write_text("not a repo\n", encoding="utf-8")
+            alias_bare, _, _ = _create_bare_two_commit_upstream(spaced_dir, "alias")
+            alias_unsuffixed_uri = alias_dir.as_uri()
+            alias_unsuffixed_lh = "file://localhost" + alias_unsuffixed_uri[len("file://"):]
+            expected_alias_id = gc._normalize_raw_remote_identity(str(alias_bare))
+            self.assertTrue(expected_alias_id.startswith("file:"))
+            for variant in (str(alias_dir), alias_unsuffixed_uri, alias_unsuffixed_lh, alias_bare.as_uri()):
+                self.assertEqual(gc._normalize_raw_remote_identity(variant), expected_alias_id, variant)
+
+            # R4 P1b: Literal Unicode line separator U+2028 in repo name must NOT split git remote -v!
+            u2028_bare = spaced_dir / "repo\u2028line"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(u2028_bare)], check=True)
+            _git(u2028_bare, "config", "uploadpack.allowFilter", "true")
+            _git(u2028_bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+            seed_u = root / "seed-u2028"
+            seed_u.mkdir()
+            fixture_git(seed_u, "init", "-b", "main")
+            (seed_u / "u.txt").write_text("u2028\n", encoding="utf-8")
+            fixture_git(seed_u, "add", "u.txt")
+            fixture_git(seed_u, "commit", "-m", "u2028")
+            fixture_git(seed_u, "remote", "add", "origin", str(u2028_bare))
+            fixture_git(seed_u, "push", "-q", "origin", "main")
+            shutil.rmtree(seed_u)
+            u_hostless = u2028_bare.as_uri()
+            u_localhost = "file://localhost" + u_hostless[len("file://"):]
+            u_clones = {}
+            for tag, url in (("raw", str(u2028_bare)), ("hostless", u_hostless), ("localhost", u_localhost)):
+                dest = root / f"u2028-clone-{tag}"
+                clone_cmd = ["git", "clone", "-q", "--filter=blob:none", "--depth=1"]
+                if tag == "raw":
+                    clone_cmd.append("--no-local")
+                subprocess.run([*clone_cmd, url, str(dest)], check=True)
+                rem = gc._git_remote_urls(dest)
+                self.assertTrue(rem.complete, (tag, rem))
+                self.assertEqual(len(rem.raw_urls), 1, (tag, rem.raw_urls))
+                u_clones[tag] = rem.raw_urls
+            self.assertEqual(u_clones["raw"], u_clones["hostless"], u_clones)
+            self.assertEqual(u_clones["raw"], u_clones["localhost"], u_clones)
+
+            # R3/R4 P2: Valid compressed & expanded IPv6 remotes match; malformed SCP/IPv6/file-port
+            # values never raise and always mark complete=False while retaining valid entries!
             ipv6_parsed = gc._parse_remote_v_output(
                 full_a, 0,
                 b"origin\tssh://git@[2001:db8::1]/org/repo.git (fetch) [blob:none]\n"
@@ -967,16 +1014,24 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             self.assertTrue(ipv6_parsed.complete)
             self.assertEqual(ipv6_parsed, frozenset({"2001:db8::1/org/repo"}))
             self.assertEqual(gc.normalize_git_url("git@[2001:db8::1]:org/repo.git"), "2001:db8::1/org/repo")
+            self.assertEqual(
+                gc.normalize_git_url("ssh://git@[2001:0db8:0000:0000:0000:0000:0000:0001]/org/repo.git"),
+                "2001:db8::1/org/repo",
+            )
 
-            # R3 P2b: Malformed remote URLs never raise ValueError; retain valid remotes and mark incomplete!
             malformed = gc._parse_remote_v_output(
                 full_a, 0,
                 b"good\thttps://github.com/example/valid.git (fetch)\n"
                 b"bad1\thttps://[unclosed-ipv6/repo.git (fetch)\n"
-                b"bad2\thttps://example.com:notaport/repo.git (fetch)\n",
+                b"bad2\thttps://example.com:notaport/repo.git (fetch)\n"
+                b"bad3\tgit@[not::valid::ipv6]:org/repo.git (fetch)\n"
+                b"bad4\tgit@[2001:db8::1:org/repo.git (fetch)\n"
+                b"bad5\tfile://localhost:8080/tmp/repo.git (fetch)\n"
+                b"bad6\tfile://localhost:badport/tmp/repo.git (fetch)\n",
             )
             self.assertFalse(malformed.complete)
             self.assertEqual(malformed, frozenset({"github.com/example/valid"}))
+            self.assertEqual(malformed.raw_urls, frozenset({"net:github.com/example/valid"}))
 
             # R3 bonus: Two distinct existing bare repos `dual` and `dual.git` stay distinct!
             dual_plain = spaced_dir / "dual"

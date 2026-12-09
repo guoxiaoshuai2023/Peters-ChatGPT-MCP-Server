@@ -1,8 +1,24 @@
 # 独立发布源码快照
 
-**当前正式稳定维护基线：[`v0.6.6`](0.6.6/RELEASE_NOTES.md)**（单 PR 发布流程：正式 Tag `v0.6.6`，独立验收冻结提交 `444ff8e672213a6a39a4f52deca04521f714deb7`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
+**当前正式稳定维护基线：[`v0.6.7`](0.6.7/RELEASE_NOTES.md)**（单 PR 发布流程：正式 Tag `v0.6.7`，独立验收冻结提交 `f298d41c8cc9e7f8f196df37f32643f6be036662`；权威版本指针见 [RELEASES.json](../RELEASES.json)，维护入口见 [MAINTAINING.md](../MAINTAINING.md)）
 
-**当前正式版本快照：[`0.6.6`](0.6.6/RELEASE_NOTES.md)**（从冻结的 `0.6.5` 派生，引入核心包 AST 解耦、外部 `PETERS_MCP_WORK_DIR` 不可变发布布局支持、`manifest.json` v2 密码学域/Schema 摘要与确定性 tarball 打包，配合零 Agent 通用生命周期 CLI [`tools/mcp_lifecycle.py`](../tools/mcp_lifecycle.py)、只读 [`ops/`](../ops/mcp_ops.py) `ACCEPTANCE_SPEC v2` 分级金丝雀与单 PR Tag 资产发布，完整保留全部授权、撤权、`exclude` 与安全边界，源码保持冻结不变）：
+**当前正式版本快照：[`0.6.7`](0.6.7/RELEASE_NOTES.md)**（从冻结的 `0.6.6` 派生，闭合 [Issue #39](https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server/issues/39) 局部克隆/浅克隆引发的 Git promisor lazy-fetch 阻塞、无界串行回退风暴与 `processing -> restart_required` 循环，并配合已合入 `main` 的 [Issue #38](https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server/issues/38) / PR #40 Probe B1 架构与 QoS 预算修复，完整保留全部授权、撤权、`exclude`、`v0.6.6` 8/11 非历史能力域隔离及工具 Schema 契约，源码保持冻结不变）：
+- **严格纯本地、协作式、三值语义 Git 连续性（`git_continuity.py`）**：全部子进程强制 `--no-pager --no-lazy-fetch --no-optional-locks` 与非交互无全局配置环境；以 `selectors` 非阻塞轮询（`0.15s` 心跳、`1.8s` 硬上限、块大小 64）和零串行回退替换同步阻塞调用；以三值语义（`True`/`False`/`None`）防故障误归属；新增纯 Python 有界句柄读取（4 KiB 指针 / 1 MiB 配置）、结构化 `git-config` 词法分析、严格网络远程 URL 规范化（`local`/`file://`/helper/畸形远程 fail-closed，按需逐工作树盘点 `worktreeConfig`/`[include]`/`[includeIf]`）、符号链接解析目标戳与 `pre_stamp == post_stamp` 扫描一致性锁，彻底根治 promisor 网络拉取与并发/缓存陈旧缺陷。
+- **传统与统一 Codex 历史协作式发现、冷读预热与诚实覆盖率传播（`history.py`、`agent_history.py`）**：将 `_find_codex_threads_iter` 改为协作式 `yield from _metadata_iter`，在冷读 `_legacy_record`/`_read_codex_thread_iter`/分叉祖先校验前预热 Git 连续性，跳过已拒/排除/现存/词法命中行的无谓预取，并将 `continuity_evidence_unavailable` 如实传播为 `coverage_unverified`（`coverage_complete=False`）；服务端通告版本升至 `0.6.7`，8/11 非历史能力域、`server_wiring_digest`、`export_protocol_digest`、`requirements_sha256` 与三档 `tool_schema_digests`（`14`/`18`/`27`）与 `v0.6.6` 逐字节一致。
+- **正式验收与发布状态**：已完成 `versions/0.6.7` 完整单元测试（含 8 项 Issue #39 专项 + 15 项消费端生命周期 + 17 项 `v0.6.2` 耐久分页 + 31 项 `v0.6.0`/`v0.6.5` 回归，共 71/71 通过）、`tools/tests` Issue #38 专项（PR #40 已合入 `0c95ff6`，CI Run `#94` 12/12 绿灯）、13 版本 `RELEASES.json` 一致性校验（`0.5.5`–`0.6.7`）、双次确定性 tarball 逐字节复构校验（`393,827 B`，SHA-256 `207b3d1e5f66cc8ad463f87948eff15c101b72740a8a2ab87daf54f4e32994ad`）及 Mini Codex R1–R12 独立工程与安全验收 **PASS**（`f298d41c8cc9e7f8f196df37f32643f6be036662`，0 P0 / 0 P1 / 0 P2 遗留），按单 PR 发布流程正式确立为当前稳定维护基线（推荐安全回滚版本 `v0.6.6`）。[构建清单](0.6.7/BUILD_SPEC.json)
+
+| `v0.6.7` 正式固定包 | SHA-256 |
+| --- | --- |
+| `source_content_fingerprint` | `e32465fdeae5c4162287639cf7a5fbd25990be53b94945b5d388d676584b1a80` |
+| `candidate_fingerprint`（70 文件，正式生产运行包） | `1ba26ea2c20529dd67d994ab333f078f0c76a5824d52bfe44ba5adbfbf5b110c` |
+| `rollback_fingerprint`（70 文件，生成检查包） | `31590eb1dfb230ac51983c0cd976a1c123846d1987311962c248574a6e8f5b2e` |
+| `code_fingerprint` | `ce398666385de4857de44eadde102f3e0b150641f61fff63495111545b8b92a6` |
+| `requirements_sha256` | `211a7842c586149c1545c3669138bd1f84b570ef98802e384ac11290723fceae` |
+| `server_wiring_digest` | `644a0d26a9a371502b50f57ff9b8a7896dbe38702aa811d0ba44192ac6adc553` |
+| `history_core_digest` | `fd06c2b74155f69e5bef6b3f5932b1311efa35230c7fcb2b53dd3db186f8241c` |
+| `export_protocol_digest` | `c2d43d9098f9aa4d24bbfb37b65e7b044056795bef06152e1dcfcf8f3ec87e0d` |
+
+**冻结推荐回滚快照：[`0.6.6`](0.6.6/RELEASE_NOTES.md)**（从冻结的 `0.6.5` 派生，引入核心包 AST 解耦、外部 `PETERS_MCP_WORK_DIR` 不可变发布布局支持、`manifest.json` v2 密码学域/Schema 摘要与确定性 tarball 打包，配合零 Agent 通用生命周期 CLI [`tools/mcp_lifecycle.py`](../tools/mcp_lifecycle.py)、只读 [`ops/`](../ops/mcp_ops.py) `ACCEPTANCE_SPEC v2` 分级金丝雀与单 PR Tag 资产发布，现作为 `v0.6.7` 推荐安全回滚基线，源码保持冻结不变）：
 - **AST 验证外科手术式包解耦与按需延迟导入（`_canonical.py`、`_version.py`、`history_redaction.py`、`cloudflare_auth.py`、`server.py`、`project_guard.py` 等）**：抽离零依赖公共叶子 `_canonical.py`、`VERSION = "0.6.6"` 独立模块 `_version.py`、纯公开正文脱敏模块 `history_redaction.py` 及 `cloudflare_auth.py`，消除全部跨能力传递导入污染（`core_auth` 收敛为 3 个叶子模块，五类文件能力 AST 闭包零历史/无关候选依赖），并在 `cloudflare.py`/`cloudflare_auth.py`/`project_guard.py` 延迟导入重型 ASGI/MCP 依赖以降低 `--check` 预检耗时。
 - **外部化 `PETERS_MCP_WORK_DIR` 不可变目录隔离（`cloudflare.py`）**：支持经严格校验的 `PETERS_MCP_WORK_DIR`（要求规范非软链、本用户属主 `0700` 目录且严格位于全部授权项目/worktree/历史/控制/spool 根之外），统一接入 `audit_dir` 与导出 `protected_paths`，未设置时默认回退至 `base / "work"` 保持与既有可写 `runtime/` 及 `v0.6.5` 回滚 100% 兼容。
 - **扩展 `manifest.json` v2 与确定性 tarball 打包（`tools/build_file_release.py`、`BUILD_SPEC.json`）**：在保持 `format_version: 1` 与 `content_fingerprint` 向后兼容的基础上新增 `manifest_schema_version: 2`、`code_fingerprint`、`requirements_sha256`、`server_wiring_digest`、`history_core_digest`、`export_protocol_digest`、三档沙箱 `tool_schema_digests`（`14`/`18`/`27`）及 11 个能力/安全域 `domain_code_digests` / `domain_code_modules`，并支持 `tarfile` + `gzip.GzipFile(mtime=0)` 逐字节确定性归档与校验。

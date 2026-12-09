@@ -14,21 +14,21 @@
 
 ## 1. 当前正式稳定维护基线
 
-以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.6`**：
+以 [`RELEASES.json`](RELEASES.json) 为准，当前批准的正式推荐版本为 **`v0.6.7`**：
 
 | 项 | 权威核定值 |
 | --- | --- |
-| 正式版本 / Tag / Release | **`v0.6.6`**（单 PR 发布流程：正式 Tag `v0.6.6` 触发 `.github/workflows/release-asset.yml` 自动构建并附带确定性候选归档；独立验收冻结提交 `444ff8e672213a6a39a4f52deca04521f714deb7`，`versions/0.6.6` 版本树逐字节一致） |
-| 正式源码目录 | `versions/0.6.6/`（冻结只读） |
-| `source_content_fingerprint`（源码内容指纹） | `d1489b4b873dfbecf3ba119000042b8a779ed900717a65ac275e6d27de2e9d65` |
-| `candidate_fingerprint`（70 文件，正式生产运行包） | `f7454a84d934d290c04601469f9167eb20a48b8a359d05b2ced4518701ee541c` |
-| `rollback_fingerprint`（70 文件，生成检查包） | `248812d977a84b8f8a57237b21aa61b5b4b4519a041a9dee831cfd7ff999491d` |
-| 推荐安全回滚版本 | `0.6.5`（`candidate_fingerprint = cccf97c4575e87972c58e7d9d5e6c5f38e66ba956eb200499bf58704b3931b5d`） |
-| 依赖锁定文件 | `versions/0.6.6/requirements.lock`（Python 3.12 / macOS arm64） |
+| 正式版本 / Tag / Release | **`v0.6.7`**（单 PR 发布流程：正式 Tag `v0.6.7` 触发 `.github/workflows/release-asset.yml` 自动构建并附带确定性候选归档；独立验收冻结提交 `f298d41c8cc9e7f8f196df37f32643f6be036662`，`versions/0.6.7` 版本树逐字节一致；同时包含已合入 `main` 的 Issue #38 / PR #40 Probe B1 架构与 QoS 预算修复） |
+| 正式源码目录 | `versions/0.6.7/`（冻结只读） |
+| `source_content_fingerprint`（源码内容指纹） | `e32465fdeae5c4162287639cf7a5fbd25990be53b94945b5d388d676584b1a80` |
+| `candidate_fingerprint`（70 文件，正式生产运行包） | `1ba26ea2c20529dd67d994ab333f078f0c76a5824d52bfe44ba5adbfbf5b110c` |
+| `rollback_fingerprint`（70 文件，生成检查包） | `31590eb1dfb230ac51983c0cd976a1c123846d1987311962c248574a6e8f5b2e` |
+| 推荐安全回滚版本 | `0.6.6`（`candidate_fingerprint = f7454a84d934d290c04601469f9167eb20a48b8a359d05b2ced4518701ee541c`） |
+| 依赖锁定文件 | `versions/0.6.7/requirements.lock`（Python 3.12 / macOS arm64） |
 | 历史实验线（勿用于生产） | 根目录 `peters_mcp/` 仅为早期独立实验线，保留供查阅 |
 
 > **冻结与分离原则**：
-> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.6/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
+> 1. 绝不原地修改已发布的 `versions/0.5.5/`–`0.6.7/` 及其 `BUILD_SPEC.json`，确保所有历史指纹与 Tag 永久可复现。
 > 2. 独立运维层（`ops/`、`RELEASES.json`、`ACCEPTANCE_SPEC.md`、`MAINTAINING.md`）不改动 MCP 业务运行包时，无需人为派生新运行版本号；自 `v0.6.6` 起采用单 PR 发布流程（`RELEASES.json` 中 `git_main_commit` 为可选字段，由 `l4_frozen_commit` 与正式 Tag 精确绑定获验版本树）。
 > 3. **正式版本 ≠ 全机全项目已验收**：每台主机的实际部署指纹、生效权限及真实 ChatGPT 验收状态由本机运行态快照与独立验收账本分别追踪。
 

@@ -1,10 +1,16 @@
-name: Verification CI (v0.5.5-v0.6.4 frozen & v0.6.5 candidate/stable)
+name: Verification CI (frozen-dir diff guard & active candidate/stable)
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_frozen_audit:
+        description: "Rebuild all frozen versions and privacy-scan every tracked file"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -22,57 +28,240 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up Python 3.12
+      - name: Resolve active version & frozen-dir immutability guard (10ms git diff)
+        id: version_guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def semver_key(name: str) -> tuple[int, ...]:
+              return tuple(int(p) for p in name.split("."))
+
+          def git_out(args: list[str]) -> str:
+              proc = subprocess.run(["git", *args], capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"FROZEN_DIR_DIFF_GUARD_ERROR: git {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()}"
+                  )
+              return proc.stdout
+
+          ver_dirs = sorted(
+              (
+                  p for p in Path("versions").iterdir()
+                  if p.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", p.name) and (p / "BUILD_SPEC.json").is_file()
+              ),
+              key=lambda p: semver_key(p.name),
+          )
+          if not ver_dirs:
+              raise SystemExit("No versions/<x.y.z>/BUILD_SPEC.json found")
+          active_dir = ver_dirs[-1]
+          all_older_head_dirs = {
+              p.as_posix().rstrip("/")
+              for p in Path("versions").iterdir()
+              if p.is_dir() and p != active_dir
+          }
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+          base_ref = os.environ.get("GITHUB_BASE_REF", "").strip()
+          before_sha = os.environ.get("GITHUB_EVENT_BEFORE", "").strip()
+
+          # P2-06: Resolve base commit explicitly (never swallow unreadable base refs!).
+          base_commit: str | None = None
+          if event == "pull_request":
+              if not base_ref:
+                  raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: pull_request event missing GITHUB_BASE_REF")
+              base_commit = git_out(["merge-base", f"origin/{base_ref}", "HEAD"]).strip()
+          elif event == "push":
+              if not before_sha:
+                  raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: push event missing GITHUB_EVENT_BEFORE")
+              if before_sha != "0" * 40:
+                  base_commit = git_out(["rev-parse", "--verify", "--quiet", f"{before_sha}^{{commit}}"]).strip()
+
+          diff_range = f"{base_commit}..HEAD" if base_commit else None
+          frozen_dirs = set(all_older_head_dirs)
+
+          if base_commit:
+              # Derive ALL frozen version directories directly from the BASE Git tree (covers complete
+              # deletion and rename of pre-registry versions/0.4* directories absent from HEAD!).
+              base_version_dirs: set[str] = set()
+              if git_out(["ls-tree", "-d", "--name-only", base_commit, "versions"]).strip():
+                  for line in git_out(["ls-tree", "-d", "--name-only", base_commit, "versions/"]).splitlines():
+                      rel_dir = line.strip().rstrip("/")
+                      if rel_dir.startswith("versions/"):
+                          base_version_dirs.add(rel_dir)
+
+              base_registered_dirs: set[str] = set()
+              if git_out(["ls-tree", "--name-only", base_commit, "RELEASES.json"]).strip():
+                  try:
+                      base_rel = json.loads(git_out(["show", f"{base_commit}:RELEASES.json"]))
+                  except json.JSONDecodeError as exc:
+                      raise SystemExit(
+                          f"FROZEN_DIR_DIFF_GUARD_ERROR: invalid RELEASES.json at base {base_commit}: {exc}"
+                      ) from exc
+                  for entry in (base_rel.get("releases") or {}).values():
+                      vdir = entry.get("version_dir")
+                      if isinstance(vdir, str) and vdir.startswith("versions/"):
+                          base_registered_dirs.add(vdir.rstrip("/"))
+
+              frozen_dirs |= base_registered_dirs
+              frozen_dirs |= {d for d in base_version_dirs if d != active_dir.as_posix().rstrip("/")}
+
+              # Use --no-renames -z so deletions, additions, modifications, and renames are all caught cleanly.
+              raw_diff = subprocess.run(
+                  ["git", "diff", "--name-status", "--no-renames", "-z", diff_range],
+                  capture_output=True,
+              )
+              if raw_diff.returncode != 0:
+                  raise SystemExit(
+                      f"FROZEN_DIR_DIFF_GUARD_ERROR: git diff failed: {raw_diff.stderr.decode('utf-8', 'replace').strip()}"
+                  )
+              tokens = [t for t in raw_diff.stdout.decode("utf-8", "surrogateescape").split("\x00") if t]
+              changed_entries: list[tuple[str, str]] = []
+              idx = 0
+              while idx < len(tokens):
+                  status = tokens[idx]
+                  idx += 1
+                  if status.startswith(("R", "C")):
+                      if idx + 1 >= len(tokens):
+                          raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: malformed rename diff record")
+                      changed_entries.append((status, tokens[idx]))
+                      changed_entries.append((status, tokens[idx + 1]))
+                      idx += 2
+                  else:
+                      if idx >= len(tokens):
+                          raise SystemExit("FROZEN_DIR_DIFF_GUARD_ERROR: malformed diff record")
+                      changed_entries.append((status, tokens[idx]))
+                      idx += 1
+
+              frozen_violations = [
+                  f"{status} {rel}"
+                  for status, rel in changed_entries
+                  if any(rel == fd or rel.startswith(fd + "/") for fd in frozen_dirs)
+              ]
+              if frozen_violations:
+                  print("FROZEN_VERSION_IMMUTABILITY_VIOLATION:")
+                  for v in frozen_violations[:25]:
+                      print(f"  - {v}")
+                  raise SystemExit(1)
+              print(
+                  f"FROZEN_DIR_DIFF_GUARD: OK ({len(frozen_dirs)} frozen dirs untouched across "
+                  f"{len(changed_entries)} diff entries vs base {base_commit[:12]})"
+              )
+          else:
+              print(f"FROZEN_DIR_DIFF_GUARD: SKIPPED_NO_BASE ({len(frozen_dirs)} frozen dirs, active={active_dir.as_posix()})")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"active_dir={active_dir.as_posix()}\n")
+                  fh.write(f"active_version={active_dir.name}\n")
+                  fh.write(f"diff_range={diff_range or ''}\n")
+          PY
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+
+      - name: Set up Python 3.12 (with pip wheel cache)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "versions/*/requirements.lock"
 
       - name: Install locked dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r versions/0.6.5/requirements.lock
+          python -m pip install -r "${{ steps.version_guard.outputs.active_dir }}/requirements.lock"
 
-      - name: Run synthetic unit and security regression suite (versions/0.6.5)
-        working-directory: versions/0.6.5
+      - name: Run synthetic unit and security regression suite in parallel (${{ steps.version_guard.outputs.active_dir }})
         shell: bash
         run: |
           set -euo pipefail
+          ACTIVE_DIR="${{ steps.version_guard.outputs.active_dir }}"
           # Exclude only the 5 bare-metal micro-timing / RSS-allocator modules on shared
           # hosted macOS VMs; they remain mandatory in bare-metal pre-release verification.
+          # Also split out QoS/timing-sensitive subprocess tests (which spawn real `taskpolicy -b`
+          # children that macOS intentionally throttles whenever Normal-QoS siblings compete for CPU)
+          # into a dedicated zero-contention serial pass right after the parallel batch.
           TARGETS=()
-          for f in tests/test_*.py; do
+          for f in "$ACTIVE_DIR"/tests/test_*.py; do
             base="$(basename "$f" .py)"
             case "$base" in
-              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery)
+              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration|test_v065_workspace_discovery_availability|test_unified_native_file_rights)
                 continue
                 ;;
             esac
             TARGETS+=("$base")
           done
-          TARGETS+=(
+          SERIAL_TARGETS=(
+            "test_history_integration"
+            "test_unified_native_file_rights"
+            "test_v065_workspace_discovery_availability"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_capture_iter_emits_multiple_cooperative_scanning_checkpoints"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
           )
-          echo "Running ${#TARGETS[@]} deterministic unittest targets (v0.6.5)..."
-          PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${TARGETS[@]}"
+          CI_WORKERS="$(python -c 'import os; print(max(1, min(3, (os.cpu_count() or 2) - 1)))')"
+          echo "Running ${#TARGETS[@]} deterministic unittest targets in parallel ($ACTIVE_DIR, workers=$CI_WORKERS)..."
+          PYTHONDONTWRITEBYTECODE=1 python -B ops/parallel_unittest.py \
+            --cwd "$ACTIVE_DIR" \
+            --pythonpath ".:tests" \
+            --workers "$CI_WORKERS" \
+            "${TARGETS[@]}"
+          echo "Running ${#SERIAL_TARGETS[@]} QoS/timing-sensitive targets serially (zero sibling Normal-QoS contention)..."
+          (cd "$ACTIVE_DIR" && PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${SERIAL_TARGETS[@]}")
 
-      - name: Run independent ops layer tests & validate RELEASES.json
+      - name: Run independent ops & lifecycle CLI tests and validate RELEASES.json
+        shell: bash
         run: |
+          set -euo pipefail
           PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s ops/tests -v
+          if [ -d "tools/tests" ]; then
+            PYTHONPATH="." PYTHONDONTWRITEBYTECODE=1 python -B -m unittest discover -s tools/tests -v
+          fi
           PYTHONDONTWRITEBYTECODE=1 python -B ops/mcp_ops.py validate-releases
 
-      - name: Verify reproducible candidate & rollback build fingerprints (v0.5.5-v0.6.5)
+      - name: Verify reproducible build fingerprints (active version on PR/push; all frozen on full audit)
+        env:
+          ACTIVE_DIR: ${{ steps.version_guard.outputs.active_dir }}
+          FULL_AUDIT: ${{ github.event_name == 'workflow_dispatch' && inputs.full_frozen_audit != false }}
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
           import json
+          import os
+          import re
           import subprocess
           import sys
           import tempfile
           from pathlib import Path
 
-          for version_dir in ("versions/0.5.5", "versions/0.5.6", "versions/0.5.7", "versions/0.5.8", "versions/0.5.9", "versions/0.6.0", "versions/0.6.1", "versions/0.6.2", "versions/0.6.3", "versions/0.6.4", "versions/0.6.5"):
+          def semver_key(name: str) -> tuple[int, ...]:
+              return tuple(int(p) for p in name.split("."))
+
+          full_audit = os.environ.get("FULL_AUDIT", "").lower() == "true"
+          if full_audit:
+              version_dirs = [
+                  p.as_posix()
+                  for p in sorted(
+                      (
+                          p for p in Path("versions").iterdir()
+                          if p.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", p.name) and (p / "BUILD_SPEC.json").is_file()
+                      ),
+                      key=lambda p: semver_key(p.name),
+                  )
+              ]
+          else:
+              version_dirs = [os.environ["ACTIVE_DIR"]]
+
+          for version_dir in version_dirs:
               src = Path(version_dir).resolve()
               spec = json.loads((src / "BUILD_SPEC.json").read_text(encoding="utf-8"))
               with tempfile.TemporaryDirectory(prefix=f"ci-build-{src.name}-") as tmp:
@@ -97,29 +286,58 @@ jobs:
                       assert verified["content_fingerprint"] == built[mode]
                   manifest = json.loads((out / "candidate" / "manifest.json").read_text(encoding="utf-8"))
                   assert manifest["source_content_fingerprint"] == spec["source_content_fingerprint"]
+                  if manifest.get("manifest_schema_version") == 2:
+                      for key in ("code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest", "tool_schema_digests", "domain_code_digests"):
+                          if key in spec:
+                              assert manifest.get(key) == spec[key], (version_dir, key)
               print(f"BUILD_AND_FINGERPRINT_VERIFIED ({version_dir}): OK")
           PY
 
       - name: Public repository privacy & bytecode hygiene scan
+        env:
+          ACTIVE_DIR: ${{ steps.version_guard.outputs.active_dir }}
+          DIFF_RANGE: ${{ steps.version_guard.outputs.diff_range }}
+          FULL_AUDIT: ${{ github.event_name == 'workflow_dispatch' && inputs.full_frozen_audit != false }}
         run: |
           PYTHONDONTWRITEBYTECODE=1 python -B - <<'PY'
+          import os
           import re
           import subprocess
           from pathlib import Path
 
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          active_dir = os.environ["ACTIVE_DIR"].rstrip("/")
+          diff_range = os.environ.get("DIFF_RANGE", "").strip()
+          full_audit = os.environ.get("FULL_AUDIT", "").lower() == "true"
+
+          artifact_rx = re.compile(r"(?:^|/)(?:__pycache__/|\.DS_Store$)|\.pyc$")
           rules = [
-              ("pycache", re.compile(r"(?:^|/)__pycache__/|\.pyc$")),
               ("personal_home", re.compile(r"/(?:Users|home)/(?!user\b|alice\b|example\b|synthetic-person\b|demo\b|someone\b|operator\b|runner\b|tester\b|<)[^\s/\"'`<>]+")),
               ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
               ("provider_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b")),
               ("jwt_value", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
           ]
+
           violations = []
+          # 1. Always check 100% of tracked filenames for bytecode / .DS_Store (~2ms).
           for rel in tracked:
-              if rules[0][1].search(rel):
-                  violations.append((rel, "pycache"))
-                  continue
+              if artifact_rx.search(rel):
+                  violations.append((rel, "bytecode_or_ds_store"))
+
+          # 2. Content scan: full tracked tree on workflow_dispatch; active version + ops/tools/docs/.github/root + changed files on PR/push.
+          if full_audit or not diff_range:
+              scan_targets = tracked
+          else:
+              changed = set(subprocess.check_output(["git", "diff", "--name-only", diff_range], text=True).splitlines())
+              scoped_prefixes = (active_dir + "/", "ops/", "tools/", "docs/", ".github/")
+              scan_targets = [
+                  rel for rel in tracked
+                  if rel in changed
+                  or "/" not in rel
+                  or rel.startswith(scoped_prefixes)
+              ]
+
+          for rel in scan_targets:
               path = Path(rel)
               if not path.is_file():
                   continue
@@ -127,7 +345,7 @@ jobs:
                   text = path.read_text(encoding="utf-8")
               except UnicodeDecodeError:
                   continue
-              for name, rx in rules[1:]:
+              for name, rx in rules:
                   for m in rx.finditer(text):
                       val = m.group(0)
                       if rel.endswith("test_history.py") and val == ("sk-" + "test1234567890123456"):
@@ -135,9 +353,11 @@ jobs:
                       if rel.endswith("test_file_release.py") and name == "private_key":
                           continue
                       violations.append((rel, name))
+
           if violations:
               for rel, name in violations[:20]:
                   print(f"VIOLATION: path={rel} rule={name}")
               raise SystemExit(1)
-          print(f"PRIVACY_HYGIENE_SCAN: OK ({len(tracked)} tracked files, 0 violations)")
+          mode = "full" if (full_audit or not diff_range) else "scoped"
+          print(f"PRIVACY_HYGIENE_SCAN: OK ({mode}, {len(scan_targets)}/{len(tracked)} files scanned, 0 violations)")
           PY

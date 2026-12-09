@@ -5,5 +5,6 @@ Strictly separate from frozen runtime snapshots under versions/:
 - Uses zero external dependencies (Python 3.12 standard library only).
 """
 
-ACCEPTANCE_CONTRACT_VERSION = "v1"
+ACCEPTANCE_CONTRACT_VERSION = "v2"
+COMPATIBLE_ACCEPTANCE_CONTRACTS = frozenset({"v1", "v2"})
 SCHEMA_VERSION = 1

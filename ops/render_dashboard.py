@@ -6,9 +6,8 @@ Security & trust properties:
 - All JSON embedded safely (`</` escaped) and rendered via safe textContent / escaping.
 - Live browser JS (`computeEffectiveModel`) evaluates `Date.now()` against BOTH `rendered_at_utc`
   and every host's `captured_at_utc` on initial load, tab focus/visibilitychange, and a 30s tick,
-  consistently downgrading matrix cells, counts, capabilities, negative security checks, evidence
-  drawer status, attention filters, and pending queue to `stale` whenever expired — eliminating
-  any contradiction between top banners and green cells.
+  updating host-level `telemetry_freshness` warnings and `all_hosts_match_stable` honestly WITHOUT
+  falsely wiping unchanged verified cells (`passed_real` / `consumer_verified`) to `stale`.
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     --muted: #656d76;
     --accent: #0969da;
     --green-bg: #dafbe1; --green-fg: #116329; --green-bd: #4ac26b;
+    --teal-bg: #daf5f0; --teal-fg: #0b6e69; --teal-bd: #39c5bb;
     --blue-bg: #ddf4ff; --blue-fg: #0550ae; --blue-bd: #54aeff;
     --amber-bg: #fff8c5; --amber-fg: #9a6700; --amber-bd: #d4a72c;
     --orange-bg: #fff1e5; --orange-fg: #bc4c00; --orange-bd: #fb8f44;
@@ -88,6 +88,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   .pill-btn { cursor: pointer; background: inherit; }
   .pill-btn:hover { filter: brightness(0.95); }
   .st-passed_real { background: var(--green-bg); color: var(--green-fg); border-color: var(--green-bd); }
+  .st-consumer_verified { background: var(--teal-bg); color: var(--teal-fg); border-color: var(--teal-bd); }
   .st-passed_controlled { background: var(--blue-bg); color: var(--blue-fg); border-color: var(--blue-bd); }
   .st-verified_no_sample { background: var(--gray-bg); color: var(--gray-fg); border-color: var(--gray-bd); }
   .st-coverage_unconfirmed { background: var(--purple-bg); color: var(--purple-fg); border-color: var(--purple-bd); }
@@ -178,14 +179,15 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   const RAW_MODEL = JSON.parse(document.getElementById("dashboard-data").textContent);
 
   const STATUS_META = {
-    passed_real:          { icon: "🟢", label: "真实已通过",     desc: "真实 ChatGPT 业务验收通过，版本与权限完全一致" },
-    passed_controlled:    { icon: "🔵", label: "受控已通过",     desc: "真实 ChatGPT 受控样本通过（非真实业务会话）" },
-    verified_no_sample:   { icon: "⚪", label: "核实无样本",     desc: "独立原生核实确无合法真实业务会话" },
-    coverage_unconfirmed: { icon: "🟣", label: "覆盖未确认",     desc: "受资源限制/未核验候选/覆盖缺口影响，尚无法确认" },
-    stale:                { icon: "🟡", label: "需重验",         desc: "版本、权限、运行健康、同步或快照时效已变，旧结果已失效" },
-    unverified:           { icon: "🟠", label: "已授权待验收",   desc: "现网已开放，尚未完成独立验收或原生样本确认" },
-    failed:               { icon: "🔴", label: "验收失败",       desc: "当前版本/权限下存在真实失败记录（含本地有会话但 MCP 未发现）" },
-    not_authorized:       { icon: "⬛", label: "未授权",         desc: "现网未开放该项目、来源或能力" }
+    passed_real:          { icon: "🟢", label: "真实已通过",       desc: "真实 ChatGPT 业务验收通过，版本/域代码与权限完全一致" },
+    consumer_verified:    { icon: "💠", label: "消费端已自动核验", desc: "消费端主机已通过 Layer B 自动契约与安全自检并匹配 Mini 独立签发正式版（区别于本机真实人工绿灯）" },
+    passed_controlled:    { icon: "🔵", label: "受控已通过",       desc: "真实 ChatGPT 受控样本通过（非真实业务会话）" },
+    verified_no_sample:   { icon: "⚪", label: "核实无样本",       desc: "独立原生核实确无合法真实业务会话" },
+    coverage_unconfirmed: { icon: "🟣", label: "覆盖未确认",       desc: "受资源限制/未核验候选/覆盖缺口影响，尚无法确认" },
+    stale:                { icon: "🟡", label: "需重验",           desc: "代码域、权限、运行健康或同步状态已变，旧结果已失效" },
+    unverified:           { icon: "🟠", label: "已授权待验收",     desc: "现网已开放，尚未完成独立验收或原生样本确认" },
+    failed:               { icon: "🔴", label: "验收失败",         desc: "当前版本/权限下存在真实失败记录（含本地有会话但 MCP 未发现）" },
+    not_authorized:       { icon: "⬛", label: "未授权",           desc: "现网未开放该项目、来源或能力" }
   };
 
   const CAP_LABELS = {
@@ -204,7 +206,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     deepseek: "DeepSeek"
   };
 
-  const POSITIVE_STATUSES = new Set(["passed_real", "passed_controlled", "verified_no_sample"]);
+  const POSITIVE_STATUSES = new Set(["passed_real", "consumer_verified", "passed_controlled", "verified_no_sample"]);
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -251,8 +253,8 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     return el(clickable ? "button" : "span", attrs, `${meta.icon} ${meta.label}`);
   }
 
-  // Pure live-clock projection: guarantees banner, host card, counts, matrix, drawer,
-  // attention filter, and pending queue NEVER contradict each other on expired offline HTML!
+  // Pure live-clock projection (ACCEPTANCE_SPEC v2): updates host-level telemetry_freshness
+  // and global readiness honestly WITHOUT wiping unchanged verified cells to stale on idle sleep!
   function computeEffectiveModel() {
     const m = JSON.parse(JSON.stringify(RAW_MODEL));
     const staleHours = m.snapshot_stale_hours || 24;
@@ -261,13 +263,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
     m._renderAgeH = renderAgeH;
     m._pageExpired = pageExpired;
 
-    const liveTargets = [];
     let allKnownHealthyAndStable = m.hosts.length > 0;
     const targetFp = m.current_stable ? m.current_stable.candidate_fingerprint : null;
 
     for (const h of m.hosts) {
       if (h.snapshot_missing) {
         h._expiredNow = true;
+        h.telemetry_freshness = { stale: true, age_hours: null, threshold_hours: staleHours };
         allKnownHealthyAndStable = false;
         continue;
       }
@@ -275,16 +277,18 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const expiredNow = Boolean(h.snapshot_expired || pageExpired || hostAgeH > staleHours);
       h._hostAgeH = hostAgeH;
       h._expiredNow = expiredNow;
-      const staleReason = pageExpired
-        ? `offline_page_expired:${renderAgeH.toFixed(1)}h`
-        : `host_snapshot_stale_live:${hostAgeH.toFixed(1)}h`;
+      h.telemetry_freshness = {
+        stale: expiredNow,
+        age_hours: Number(hostAgeH.toFixed(2)),
+        threshold_hours: staleHours
+      };
 
       if (expiredNow || h.sync_degraded || !h.health || !h.health.ok || !h.runtime || !h.runtime.runtime_binding_verified || h.runtime.content_fingerprint !== targetFp) {
         allKnownHealthyAndStable = false;
       }
 
       const counts = {
-        passed_real: 0, passed_controlled: 0, verified_no_sample: 0,
+        passed_real: 0, consumer_verified: 0, passed_controlled: 0, verified_no_sample: 0,
         coverage_unconfirmed: 0, failed: 0, stale: 0, unverified: 0, not_authorized: 0
       };
       for (const proj of (h.projects || [])) {
@@ -292,70 +296,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
         for (const sid of ["codex", "antigravity", "codeg", "deepseek"]) {
           const cell = row[sid];
           if (!cell) continue;
-          if (expiredNow && POSITIVE_STATUSES.has(cell.status)) {
-            cell.status = "stale";
-            cell.stale_reasons = [...(cell.stale_reasons || []), staleReason];
-          }
           counts[cell.status] = (counts[cell.status] || 0) + 1;
-          if (isAttention(cell.status)) {
-            liveTargets.push({
-              host_id: h.host_id,
-              display_name: h.display_name,
-              target_type: "repo_agent",
-              project_id: proj.id,
-              project_name: proj.name || proj.id,
-              source_id: sid,
-              current_status: cell.status,
-              stale_reasons: cell.stale_reasons || [],
-              expected_item_scope_digest: cell.item_scope_digest || ""
-            });
-          }
         }
       }
       h.counts = counts;
-
-      for (const [cid, cap] of Object.entries(h.capabilities || {})) {
-        if (expiredNow && POSITIVE_STATUSES.has(cap.acceptance_status)) {
-          cap.acceptance_status = "stale";
-          cap.stale_reasons = [...(cap.stale_reasons || []), staleReason];
-        }
-        if (cid !== "agent_history" && cap.enabled && isAttention(cap.acceptance_status)) {
-          liveTargets.push({
-            host_id: h.host_id,
-            display_name: h.display_name,
-            target_type: "capability",
-            capability_id: cid,
-            current_status: cap.acceptance_status,
-            stale_reasons: cap.stale_reasons || [],
-            expected_item_scope_digest: cap.capability_scope_digest || ""
-          });
-        }
-      }
-
-      for (const sec of (h.negative_security || [])) {
-        if (expiredNow && POSITIVE_STATUSES.has(sec.status)) {
-          sec.status = "stale";
-          sec.stale_reasons = [...(sec.stale_reasons || []), staleReason];
-        }
-        if (isAttention(sec.status)) {
-          liveTargets.push({
-            host_id: h.host_id,
-            display_name: h.display_name,
-            target_type: "negative_security",
-            check_id: sec.check_id,
-            label: sec.label,
-            current_status: sec.status,
-            stale_reasons: sec.stale_reasons || [],
-            expected_item_scope_digest: (h.policy && (h.policy.host_security_boundary_digest || h.policy.full_policy_digest)) || ""
-          });
-        }
-      }
     }
 
-    const prio = { failed: 0, unverified: 1, coverage_unconfirmed: 2, stale: 3 };
-    liveTargets.sort((a, b) => (prio[a.current_status] ?? 9) - (prio[b.current_status] ?? 9));
-    m.acceptance_targets = liveTargets;
-    m.summary.pending_target_count = liveTargets.length;
+    m.summary.pending_target_count = (m.acceptance_targets || []).length;
     m.summary.all_hosts_match_stable = allKnownHealthyAndStable;
     return m;
   }
@@ -390,6 +337,10 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       ...(extraRows || []),
     ];
     if (cell.failure_reason) rows.push(["失败分类", cell.failure_reason]);
+    if (cell.consumer_verification) {
+      const cv = cell.consumer_verification;
+      rows.push(["消费端自动核验依据 (Layer B)", `tier=${cv.tier} · probe=${cv.attestation_captured_at_utc}` + (cv.canary_record_id ? ` · canary=${cv.canary_record_id}` : " · Tier 0 零阻塞")]);
+    }
     if (cell.stale_reasons && cell.stale_reasons.length > 0) rows.push(["失效/需重验原因", cell.stale_reasons.join("\n")]);
     if (cell.mcp_probe) rows.push(["可选 MCP 轻量探测提示（非原生核实结论）", JSON.stringify(cell.mcp_probe, null, 2)]);
     const ev = cell.latest_evidence;
@@ -428,17 +379,17 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       el("div", null, "验收契约版本：", el("strong", { className: "mono" }, MODEL.acceptance_contract_version), " · 待验项：", el("strong", null, String(MODEL.summary.pending_target_count)))
     );
 
-    // 2. Live stale banner
+    // 2. Live telemetry freshness banner (decoupled from per-cell acceptance verdicts)
     const liveBanner = document.getElementById("live-stale-banner");
     liveBanner.innerHTML = "";
     const liveStaleHosts = MODEL.hosts.filter(h => !h.snapshot_missing && h._expiredNow);
     if (MODEL._pageExpired || liveStaleHosts.length > 0) {
       const msgs = [];
-      if (MODEL._pageExpired) msgs.push(`当前打开的离线看板已渲染于 ${ageText(MODEL.rendered_at_utc)}（超过 ${staleHours} 小时阈值），所有正面结果已实时降级为“需重验”，请运行 mcp_ops.py refresh 刷新。`);
+      if (MODEL._pageExpired) msgs.push(`当前离线看板渲染于 ${ageText(MODEL.rendered_at_utc)}（超过 ${staleHours} 小时遥测阈值），请运行 mcp_ops.py refresh 刷新实时遥测。`);
       for (const h of liveStaleHosts) {
-        msgs.push(`主机 ${h.display_name} (${h.host_id}) 快照采集于 ${ageText(h.captured_at_utc)}，历史验收不可当作当前实时绿灯。`);
+        msgs.push(`主机 ${h.display_name} (${h.host_id}) 遥测快照采集于 ${ageText(h.captured_at_utc)}（代码与权限未变动的已验收结论保持不变，建议刷新遥测）。`);
       }
-      liveBanner.appendChild(el("div", { className: "banner banner-warn" }, el("strong", null, "时效提醒："), msgs.join(" ")));
+      liveBanner.appendChild(el("div", { className: "banner banner-warn" }, el("strong", null, "遥测时效提醒："), msgs.join(" ")));
     }
 
     // 3. Global banners
@@ -487,10 +438,13 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const rel = h.release_check || {};
       const badge = (!h.health.ok || h.sync_degraded || !h.runtime.runtime_binding_verified)
         ? el("span", { className: "pill st-failed" }, "🔴 健康/绑定/同步异常")
-        : (h._expiredNow ? el("span", { className: "pill st-stale" }, "🟡 快照已过期") : el("span", { className: "pill st-passed_real" }, "🟢 运行态健康"));
+        : (h._expiredNow ? el("span", { className: "pill st-stale" }, "🟡 遥测已过时") : el("span", { className: "pill st-passed_real" }, "🟢 运行态健康"));
 
+      const roleTag = h.host_role === "consumer" ? "消费端 (consumer)" : "研发主控端 (producer)";
+      const subBits = [roleTag];
+      if (h.chatgpt_plugin_name) subBits.push(`ChatGPT 插件：${h.chatgpt_plugin_name}`);
       card.appendChild(el("div", { className: "card-head" },
-        el("div", null, el("div", { className: "card-title" }, `${h.display_name} (${h.host_id})`), el("div", { className: "small muted" }, h.chatgpt_plugin_name ? `ChatGPT 插件：${h.chatgpt_plugin_name}` : "")),
+        el("div", null, el("div", { className: "card-title" }, `${h.display_name} (${h.host_id})`), el("div", { className: "small muted" }, subBits.join(" · "))),
         badge
       ));
       const bchk = h.boundary_check || {};
@@ -498,12 +452,20 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       const toolText = toolInfo.ops_files_sha256
         ? `ops=${toolInfo.ops_files_sha256.slice(0, 12)}` + (toolInfo.git_commit ? ` · git=${toolInfo.git_commit.slice(0, 12)}` + (toolInfo.git_dirty ? " (dirty)" : "") : "")
         : "未记录";
+      const att = h.host_probe_attestation;
+      const rc = h.release_canary || {};
+      const attText = att
+        ? `${att.all_passed ? "⚙️ 通过" : "⚠️ 失败"} · tier=${att.upgrade_tier} · tools=${att.observed_tool_count}(${att.tool_tier}) · canary=${rc.status || "not_required"}`
+        : (rel.upgrade_classification ? `待升级分类=${rel.upgrade_classification.tier}` : "未采集 Layer B 证明");
+      const tf = h.telemetry_freshness || {};
+      const tfText = `${h.captured_at_utc}（${ageText(h.captured_at_utc)}，seq=#${h.snapshot_seq} · ${tf.stale ? "遥测过时" : "遥测新鲜"}）`;
       const kv = el("div", { className: "kv" },
         el("div", { className: "k" }, "运行版本"), el("div", { className: "mono" }, `v${rel.live_version || "?"} · ${(h.runtime.content_fingerprint || "missing").slice(0, 12)} · 活进程绑定=${String(h.runtime.runtime_binding_verified)} ${rel.up_to_date ? "✅" : "⚠️ " + (rel.action_required || "")}`),
         el("div", { className: "k" }, "权限模式"), el("div", { className: "mono" }, `${h.policy.mode || "?"} · 安全边界 ${(h.policy.host_security_boundary_digest || h.policy.full_policy_digest || "none").slice(0, 12)} · lint=${(h.policy.lint_findings || []).length}`),
         el("div", { className: "k" }, "活进程 / 端口"), el("div", { className: "mono" }, `PID=${h.runtime.pid ?? "N/A"} · HTTP=${h.runtime.http_status ?? "N/A"} · CWD核实=${String(h.runtime.live_cwd_matches_runtime_dir)} · 隧道PID=${h.runtime.tunnel_pid ?? "N/A"}`),
+        el("div", { className: "k" }, "Layer B / 分级"), el("div", { className: "mono" }, attText),
         el("div", { className: "k" }, "输出隔离校验"), el("div", { className: "mono" }, `已核查 ${bchk.checked_project_roots_count ?? "?"} 项目 / ${bchk.checked_worktree_roots_count ?? "?"} 工作树 · state隔离=${String(bchk.state_dir_outside_all_worktrees)} · output保护=${String(bchk.output_dir_protected_from_mcp)}`),
-        el("div", { className: "k" }, "最后成功采集"), el("div", { className: "mono" }, `${h.captured_at_utc}（${ageText(h.captured_at_utc)}，seq=#${h.snapshot_seq}）`),
+        el("div", { className: "k" }, "遥测采集"), el("div", { className: "mono" }, tfText),
         el("div", { className: "k" }, "采集工具出处"), el("div", { className: "mono" }, toolText),
         el("div", { className: "k" }, "授权规模"), el("div", null, `${(h.projects || []).length} 个登记项目 · 已启来源：${Object.entries(h.sources || {}).filter(([,s]) => s.enabled).map(([k]) => SOURCE_LABELS[k] || k).join(" / ") || "无"}`)
       );
@@ -524,7 +486,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       const cntRow = el("div", { className: "count-row" });
-      for (const key of ["passed_real", "passed_controlled", "verified_no_sample", "stale", "unverified", "coverage_unconfirmed", "failed"]) {
+      for (const key of ["passed_real", "consumer_verified", "passed_controlled", "verified_no_sample", "stale", "unverified", "coverage_unconfirmed", "failed"]) {
         const n = (h.counts || {})[key] || 0;
         if (n > 0) cntRow.appendChild(el("span", { className: `pill st-${key}` }, `${STATUS_META[key].icon} ${STATUS_META[key].label}: ${n}`));
       }
@@ -727,7 +689,11 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       for (const t of filteredTargets) {
         const objLabel = t.target_type === "repo_agent"
           ? `${t.project_name} (${t.project_id}) × ${SOURCE_LABELS[t.source_id] || t.source_id}`
-          : (t.target_type === "capability" ? (CAP_LABELS[t.capability_id] || t.capability_id) : (t.label || t.check_id));
+          : (t.target_type === "capability"
+            ? (CAP_LABELS[t.capability_id] || t.capability_id)
+            : (t.target_type === "release_canary"
+              ? `🎯 消费端发布金丝雀（${t.canary_tier || "?"} · 覆盖 ${t.covered_target_count || 0} 项 · 变更域：${(t.canary_domains || []).join(", ") || "all"}）`
+              : (t.label || t.check_id)));
         tBody.appendChild(el("tr", null,
           el("td", null, `${t.display_name}`),
           el("td", { className: "mono small" }, t.target_type),
@@ -804,6 +770,7 @@ def write_dashboard_outputs(
         "hosts": [
             {
                 "host_id": h["host_id"],
+                "host_role": h.get("host_role") or "producer",
                 "display_name": h.get("display_name"),
                 "chatgpt_plugin_name": h.get("chatgpt_plugin_name"),
                 "ops_tool": h.get("ops_tool"),
@@ -812,12 +779,17 @@ def write_dashboard_outputs(
                 "snapshot_self_sha256": h.get("snapshot_self_sha256"),
                 "captured_at_utc": h.get("captured_at_utc"),
                 "snapshot_expired": h.get("snapshot_expired"),
+                "telemetry_freshness": h.get("telemetry_freshness"),
+                "host_probe_attestation": h.get("host_probe_attestation"),
+                "release_canary": h.get("release_canary"),
                 "local_inspect_status": h.get("local_inspect_status"),
                 "host_level_unscoped_grants": h.get("host_level_unscoped_grants") or [],
                 "health_ok": (h.get("health") or {}).get("ok"),
                 "sync_degraded": h.get("sync_degraded"),
                 "runtime_fingerprint": (h.get("runtime") or {}).get("content_fingerprint"),
                 "runtime_binding_verified": (h.get("runtime") or {}).get("runtime_binding_verified"),
+                "manifest_schema_version": (h.get("runtime") or {}).get("manifest_schema_version"),
+                "active_tool_tier": (h.get("runtime") or {}).get("active_tool_tier"),
                 "policy_mode": (h.get("policy") or {}).get("mode"),
                 "policy_digest": (h.get("policy") or {}).get("full_policy_digest"),
                 "security_boundary_digest": (h.get("policy") or {}).get("host_security_boundary_digest"),

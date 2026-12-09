@@ -1,11 +1,47 @@
 # Peters ChatGPT MCP Server
 
-[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.5`](versions/0.6.5/AGENT_HISTORY.md)**（正式 Tag `v0.6.5`，`main` 代码合并提交 `86c7e366108f801905992bddffd657eb59d556d3`，独立验收冻结提交 `380bb693ae2db369c21c5ca482613e5e575e5b6a`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [Gemini 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
+[MIT License](LICENSE) · **当前正式稳定维护基线：[`v0.6.6`](versions/0.6.6/RELEASE_NOTES.md)**（单 PR 发布：正式 Tag `v0.6.6`，独立验收冻结提交 `444ff8e672213a6a39a4f52deca04521f714deb7`） · [长期产品与 Agent 指令](AGENTS.md) · [权威版本注册表](RELEASES.json) · [长期维护与多机运维入口](MAINTAINING.md) · [消费端优化方案](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md) · [Gemini 接入指南](GEMINI_CLIENT.md) · [统一验收规范](ACCEPTANCE_SPEC.md) · [发布索引](versions/README.md)
 
 > **正式生产与维护基线说明**
-> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.5/`](versions/0.6.5/)**（`source_content_fingerprint` `a4e17e69979f998b76dd89f392c34d5fa45e101d447c0049a70b80964684274c`；正式生产候选包 `candidate_fingerprint` `cccf97c4575e87972c58e7d9d5e6c5f38e66ba956eb200499bf58704b3931b5d`；生成检查用回滚包 `rollback_fingerprint` `49d97f26a2646c6130d63ca9257024cca378109603f53506492e72a33b8aa8d6`；推荐安全回滚版本 `v0.6.4` `candidate_fingerprint` `42ab3b4b5ea130e6d3474ea8a8a5ca4f09e5d299526d065a269dd920c25cb962`）。
-> - `v0.6.5` 从冻结的 `v0.6.4` 派生，闭合 [Issue #33](https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server/issues/33)：通过协作式相对 `dir_fd` 无符号链接目录扫描、零 TTL 实时 `lstat` 目录见证与交付回执目录成员校验（含 `exclude` 显式放行子项无符号链接核查与受保护目录零枚举剪枝）、按仓库粒度实时戳与无损 `HEAD`/`reftable` 一致校验缓存、`scope_policy` 进程内 `WeakKeyDictionary` 共享发现缓存、热 `v2` 策略激活 `Catalog._generation_views` 复用、解耦父进程 `topology_seconds` 全拓扑复核预算，以及单项目 Codex 游标隔离配合全项目 `ProjectGitIndex` 与跨项目 Git 连续性终验/交付拓扑复核，消除正常目录增长、热激活与 Worktree 增减在 macOS `ProcessType=Background` 下造成的跨项目超时与 `processing -> restart_required` 循环，完整保留既有授权、撤权、`exclude`、跨项目重叠与 FD 预算边界。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
+> - 本仓库唯一机器可读版本指针为 **[`RELEASES.json`](RELEASES.json)**，当前正式稳定运行源码目录为 **[`versions/0.6.6/`](versions/0.6.6/)**（`source_content_fingerprint` `d1489b4b873dfbecf3ba119000042b8a779ed900717a65ac275e6d27de2e9d65`；正式生产候选包 `candidate_fingerprint` `f7454a84d934d290c04601469f9167eb20a48b8a359d05b2ced4518701ee541c`，70 文件；生成检查用回滚包 `rollback_fingerprint` `248812d977a84b8f8a57237b21aa61b5b4b4519a041a9dee831cfd7ff999491d`；推荐安全回滚版本 `v0.6.5` `candidate_fingerprint` `cccf97c4575e87972c58e7d9d5e6c5f38e66ba956eb200499bf58704b3931b5d`）。
+> - `v0.6.6` 从冻结的 `v0.6.5` 派生，完成面向快速消费端生命周期的核心包 AST 解耦（`_canonical.py`/`_version.py`/`history_redaction.py`/`cloudflare_auth.py` 与延迟导入）、支持不可变软链布局的外部 `PETERS_MCP_WORK_DIR` 隔离、扩展 `manifest.json` v2 密码学域/Schema 摘要与确定性 tarball 打包，并配套零 Agent 通用生命周期 CLI [`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py)、只读 [`ops/mcp_ops.py`](ops/mcp_ops.py) `ACCEPTANCE_SPEC v2` 分级金丝雀与 `consumer_verified` 状态机、快速 `git diff` 冻结防线 CI 与单 PR Tag 资产自动发布，完整保留既有授权、撤权、`exclude` 与安全边界。各主机的实际部署状态、权限配置及真实验收覆盖由独立只读运维层 [`ops/mcp_ops.py`](ops/mcp_ops.py) 分机追踪。
 > - **根目录 `peters_mcp/` 为早期独立实验开发线，已停止向生产推进，请勿用于生产部署或作为新功能基线**；所有后续维护与多机同步请直接遵循 [MAINTAINING.md](MAINTAINING.md) 与 [RELEASES.json](RELEASES.json)。
+
+---
+
+## 一键安装与升级（零 AI Agent 依赖，适用于任意新/旧 macOS 主机）
+
+无需 AI Agent 编排或多步手工命令：直接克隆仓库后使用统一生命周期工具 [`tools/mcp_lifecycle.py`](tools/mcp_lifecycle.py) 即可完成**首次安装**、**日常一键原子升级**、**健康体检**与**安全回滚**（完整架构与性能方案见 [`docs/DEPLOYMENT_OPTIMIZATION_PLAN.md`](docs/DEPLOYMENT_OPTIMIZATION_PLAN.md) 与 [`MAINTAINING.md`](MAINTAINING.md)）：
+
+```sh
+# 1) 克隆公开仓库（仅含程序、测试与模板，不含任何个人路径、凭据或项目绑定）
+git clone https://github.com/guoxiaoshuai2023/Peters-ChatGPT-MCP-Server.git
+cd Peters-ChatGPT-MCP-Server
+
+# 2) 新机器首次安装（自动校验 Python 3.12+、建 .venv、建 0700 隔离私有配置、部署不可变运行包、配置后台服务并自检）
+PYTHONDONTWRITEBYTECODE=1 python3.12 -B tools/mcp_lifecycle.py install \
+  --base-dir "/Users/<operator>/Peters-MCP" \
+  --project "/Users/<operator>/path/to/my-project" \
+  --host-role consumer
+
+# 3) 日常一键幂等升级（优先拉取 GitHub Release 预构建包并验签，自动离线回退本地构建；失败自动回滚，绝不触动策略与 Cloudflare 隧道）
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py upgrade \
+  --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json" --yes
+
+# 4) 状态查看、独立只读核验、全量体检与一键安全回滚
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py status --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py verify --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py doctor --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json"
+PYTHONDONTWRITEBYTECODE=1 "/Users/<operator>/Peters-MCP/.venv/bin/python" -B \
+  tools/mcp_lifecycle.py rollback --profile "/Users/<operator>/Peters-MCP/private/host-profile.local.json" --yes
+```
+
+> - 全部 8 个子命令（`install` / `upgrade` / `rollback` / `status` / `doctor` / `verify` / `migrate-layout` / `rollback-legacy`）均支持 `--json`（输出结构化耗时拆解，明确区分本地机械执行时间与外部网络/依赖下载等待时间）；写操作子命令支持 `--dry-run`（仅预览不改动）。
+> - `ops/mcp_ops.py` 继续保持对运行包、LaunchAgent 与策略的 **100% 严格只读边界**（`AGENTS.md` §3）；升级、安装与回滚写操作统一收敛于 `tools/mcp_lifecycle.py`。
 
 ---
 

@@ -29,14 +29,7 @@ _SCP_GIT = re.compile(r'^(?:[^@\s:/\[\]]+@)?(?:\[([^\[\]\s]+)\]|([^:/\[\]\s]+)):
 _VALID_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$')
 _PORT_RE = re.compile(r'^[1-9][0-9]{0,4}$')
 _VALID_NETWORK_SCHEMES = frozenset({'http', 'https', 'ssh', 'git'})
-_PARTIAL_CONFIG_RE = re.compile(
-    r'(?:(?:^|[\]\s])(?:promisor|partialclonefilter|partialclone)(?=\s*(?:=|$|[#;]))|\[\s*include(?:if)?\b)',
-    re.IGNORECASE | re.MULTILINE,
-)
-_WORKTREE_VARYING_CONFIG_RE = re.compile(
-    r'(?:(?:^|[\]\s])worktreeconfig(?=\s*(?:=|$|[#;]))|\[\s*include(?:if)?\b)',
-    re.IGNORECASE | re.MULTILINE,
-)
+_GIT_BOOL_FALSE_VALUES = frozenset({'false', 'no', 'off', '0'})
 _GIT_LOCAL_FLAGS = (
     '--no-pager',
     '--no-lazy-fetch',
@@ -577,35 +570,293 @@ def _worktree_config_paths(common_dir: str) -> tuple[tuple[Path, ...], bool]:
     return tuple(found), True
 
 
-def _common_dir_may_vary_by_worktree(common_dir: str) -> bool:
-    """Return True if effective Git config can vary across worktrees sharing common_dir.
+def _scan_git_config_bytes(raw: bytes) -> tuple[bool, bool, bool, bool]:
+    """Lex a bounded Git config file according to `git-config` syntax.
+
+    Returns `(has_partial, has_worktree_config, has_include, syntax_ok)`.
+    Comments (`#`, `;`) and variable values (including quoted strings and `\\` line
+    continuations) are skipped structurally so literal text such as `[include]` or `promisor`
+    inside descriptions, URLs, or comments is NEVER mistaken for directives or keys.
+    Any malformed or uncertain syntax fails closed as `(True, True, True, False)`.
+    """
+    try:
+        text = raw.decode('utf-8', errors='strict')
+    except UnicodeDecodeError:
+        return True, True, True, False
+    if text.startswith('\ufeff'):
+        text = text[1:]
+
+    has_partial = False
+    has_worktree_config = False
+    has_include = False
+    section: str | None = None
+    n = len(text)
+    i = 0
+
+    while i < n:
+        while i < n and text[i] in ' \t\r\n':
+            i += 1
+        if i >= n:
+            break
+        ch = text[i]
+        if ch in '#;':
+            nl = text.find('\n', i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == '[':
+            i += 1
+            sec_start = i
+            while i < n and (
+                ('A' <= text[i] <= 'Z')
+                or ('a' <= text[i] <= 'z')
+                or ('0' <= text[i] <= '9')
+                or text[i] == '-'
+            ):
+                i += 1
+            sec_name = text[sec_start:i].casefold()
+            if not sec_name or i >= n:
+                return True, True, True, False
+            if text[i] == ']':
+                i += 1
+            elif text[i] == '.':
+                # Deprecated `[section.subsection]` form
+                i += 1
+                sub_start = i
+                while i < n and text[i] not in ']\n\r':
+                    i += 1
+                if i == sub_start or i >= n or text[i] != ']':
+                    return True, True, True, False
+                i += 1
+            elif text[i] in ' \t':
+                while i < n and text[i] in ' \t':
+                    i += 1
+                if i >= n or text[i] != '"':
+                    return True, True, True, False
+                i += 1
+                while True:
+                    if i >= n or text[i] == '\n':
+                        return True, True, True, False
+                    if text[i] == '\\':
+                        i += 1
+                        if i >= n or text[i] == '\n':
+                            return True, True, True, False
+                        i += 1
+                    elif text[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                if i >= n or text[i] != ']':
+                    return True, True, True, False
+                i += 1
+            else:
+                return True, True, True, False
+            section = sec_name
+            if section in ('include', 'includeif'):
+                has_include = True
+            continue
+
+        if section is None:
+            return True, True, True, False
+        if not (('A' <= ch <= 'Z') or ('a' <= ch <= 'z')):
+            return True, True, True, False
+        key_start = i
+        i += 1
+        while i < n and (
+            ('A' <= text[i] <= 'Z')
+            or ('a' <= text[i] <= 'z')
+            or ('0' <= text[i] <= '9')
+            or text[i] == '-'
+        ):
+            i += 1
+        key = text[key_start:i].casefold()
+        while i < n and text[i] in ' \t':
+            i += 1
+
+        has_value = False
+        val = ''
+        if i >= n or text[i] in '\r\n#;':
+            if i < n and text[i] in '#;':
+                nl = text.find('\n', i)
+                i = n if nl < 0 else nl + 1
+            elif i < n:
+                i += 1
+        elif text[i] == '=':
+            has_value = True
+            i += 1
+            in_quote = False
+            chars: list[str] = []
+            while i < n:
+                c = text[i]
+                if in_quote:
+                    if c == '"':
+                        in_quote = False
+                        i += 1
+                    elif c == '\\':
+                        i += 1
+                        if i >= n:
+                            return True, True, True, False
+                        esc = text[i]
+                        i += 1
+                        if esc == '\r' and i < n and text[i] == '\n':
+                            i += 1
+                        elif esc == '\n':
+                            pass
+                        elif esc in ('"', '\\'):
+                            chars.append(esc)
+                        elif esc == 'n':
+                            chars.append('\n')
+                        elif esc == 't':
+                            chars.append('\t')
+                        elif esc == 'b':
+                            chars.append('\b')
+                        else:
+                            return True, True, True, False
+                    elif c == '\n':
+                        return True, True, True, False
+                    else:
+                        chars.append(c)
+                        i += 1
+                else:
+                    if c == '\n':
+                        i += 1
+                        break
+                    if c == '\r':
+                        if i + 1 < n and text[i + 1] == '\n':
+                            i += 2
+                            break
+                        chars.append(c)
+                        i += 1
+                    elif c in '#;':
+                        nl = text.find('\n', i)
+                        i = n if nl < 0 else nl + 1
+                        break
+                    elif c == '"':
+                        in_quote = True
+                        i += 1
+                    elif c == '\\':
+                        i += 1
+                        if i >= n:
+                            return True, True, True, False
+                        esc = text[i]
+                        i += 1
+                        if esc == '\r' and i < n and text[i] == '\n':
+                            i += 1
+                        elif esc == '\n':
+                            pass
+                        elif esc in ('"', '\\'):
+                            chars.append(esc)
+                        elif esc == 'n':
+                            chars.append('\n')
+                        elif esc == 't':
+                            chars.append('\t')
+                        elif esc == 'b':
+                            chars.append('\b')
+                        else:
+                            return True, True, True, False
+                    else:
+                        chars.append(c)
+                        i += 1
+            if in_quote:
+                return True, True, True, False
+            val = ''.join(chars).strip(' \t')
+        else:
+            return True, True, True, False
+
+        is_definitely_false = has_value and val.casefold() in _GIT_BOOL_FALSE_VALUES
+        if section == 'extensions' and key == 'worktreeconfig':
+            if not is_definitely_false:
+                has_worktree_config = True
+        elif section == 'extensions' and key == 'partialclone':
+            if (not has_value) or bool(val):
+                has_partial = True
+        elif section == 'remote' and key == 'promisor':
+            if not is_definitely_false:
+                has_partial = True
+        elif section == 'remote' and key == 'partialclonefilter':
+            if (not has_value) or bool(val):
+                has_partial = True
+
+    return has_partial, has_worktree_config, has_include, True
+
+
+def _stat_sig(path: Path):
+    """Return a cheap non-reading lstat signature tuple, None if absent, or 'err' on OSError."""
+    try:
+        st = path.lstat()
+        return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 'err'
+
+
+def _pack_promisor_sig(pack_dir: Path):
+    """Return lstat signature of objects/pack plus any *.promisor entries."""
+    dsig = _stat_sig(pack_dir)
+    if dsig is None or dsig == 'err':
+        return dsig
+    promisors: list[tuple[str, object]] = []
+    try:
+        if pack_dir.is_dir():
+            with os.scandir(pack_dir) as it:
+                for entry in it:
+                    if entry.name.endswith('.promisor'):
+                        promisors.append((entry.name, _stat_sig(Path(entry.path))))
+    except OSError:
+        return 'err'
+    promisors.sort()
+    return (dsig, tuple(promisors))
+
+
+def _common_dir_config_flags(common_dir: str) -> tuple[bool, bool]:
+    """Return `(may_vary_by_worktree, has_include_or_uncertain)` for common_dir.
 
     With GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null, linked worktrees sharing a
     common_dir share identical effective remotes unless `config.worktree` exists,
-    `extensions.worktreeConfig` is set, `[include]`/`[includeIf]` is present, or reading
-    `<common_dir>/config` fails or exceeds _CONFIG_MAX_BYTES.
+    `extensions.worktreeConfig` is enabled, `[include]`/`[includeIf]` is present, or reading
+    or parsing `<common_dir>/config` / `config.worktree` fails or exceeds _CONFIG_MAX_BYTES.
     """
     wt_cfgs, wt_scan_ok = _worktree_config_paths(common_dir)
-    if not wt_scan_ok or wt_cfgs:
-        return True
-    cfg = Path(common_dir) / 'config'
-    try:
-        if not cfg.is_file():
-            return True
-    except OSError:
-        return True
-    raw, truncated = _read_bounded_bytes(cfg, _CONFIG_MAX_BYTES)
-    if raw is None or truncated:
-        return True
-    return bool(_WORKTREE_VARYING_CONFIG_RE.search(raw.decode('utf-8', errors='replace')))
+    if not wt_scan_ok:
+        return True, True
+    may_vary = bool(wt_cfgs)
+    has_include = False
+    cfg_paths: list[Path] = [Path(common_dir) / 'config', *wt_cfgs]
+    for idx_pos, cfg in enumerate(cfg_paths):
+        try:
+            exists = cfg.is_file()
+        except OSError:
+            return True, True
+        if not exists:
+            if idx_pos == 0:
+                return True, True
+            continue
+        raw, truncated = _read_bounded_bytes(cfg, _CONFIG_MAX_BYTES)
+        if raw is None or truncated:
+            return True, True
+        _has_partial, has_wt_cfg, cfg_include, syntax_ok = _scan_git_config_bytes(raw)
+        if not syntax_ok:
+            return True, True
+        if has_wt_cfg or cfg_include:
+            may_vary = True
+        if cfg_include:
+            has_include = True
+    return may_vary, has_include
+
+
+def _common_dir_may_vary_by_worktree(common_dir: str) -> bool:
+    may_vary, _ = _common_dir_config_flags(common_dir)
+    return may_vary
 
 
 def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = None) -> tuple[bool, bool]:
     """Detect partial-clone (promisor) and shallow Git repositories without spawning git.
 
     Returns (is_partial, is_shallow). Fails closed (is_partial=True) if any config file
-    (shared `config` or any main/linked `config.worktree`) exceeds _CONFIG_MAX_BYTES or
-    cannot be read.
+    (shared `config` or any main/linked `config.worktree`) contains an active promisor /
+    partial-clone key, an `[include]` / `[includeIf]` directive, uncertain syntax, exceeds
+    _CONFIG_MAX_BYTES, or cannot be read.
     """
     cdir = Path(common_dir)
     is_partial = False
@@ -659,7 +910,8 @@ def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = N
                 if raw is None or truncated:
                     is_partial = True
                     break
-                if _PARTIAL_CONFIG_RE.search(raw.decode('utf-8', errors='replace')):
+                has_partial_cfg, _has_wt_cfg, has_include_cfg, syntax_ok = _scan_git_config_bytes(raw)
+                if has_partial_cfg or has_include_cfg or not syntax_ok:
                     is_partial = True
                     break
     return is_partial, is_shallow
@@ -760,7 +1012,8 @@ class ProjectGitIndex:
         self._remotes_loaded = False
         self._loaded_projects: set[str] = set()
         self._remote_cache: dict[tuple[str, str], _RemoteUrlSet] = {}
-        self._common_dir_varies: dict[str, bool] = {}
+        self._common_dir_flags: dict[str, tuple[bool, bool]] = {}
+        self._project_stamps: dict[str, object] = {}
         for pid, project in (catalog.projects or {}).items():
             snap = self.snapshots.get(pid) or {}
             root = Path(project.root).resolve()
@@ -810,30 +1063,86 @@ class ProjectGitIndex:
                 'common_dirs': frozenset(),
                 'has_partial_or_shallow': False,
                 'metadata_incomplete': False,
+                'has_include_config': False,
                 'repository_id': snap.get('repository_id'),
             }
 
+    def _compute_project_stamp(self, pid: str):
+        """Compute a cheap lstat-only stamp of all Git config/worktree/completeness inputs for pid."""
+        info = self._projects[pid]
+        repo_sigs = []
+        seen_cdirs: set[str] = set()
+        cdir_sigs = []
+        for repo in info['git_repos']:
+            rkey = str(repo)
+            dotgit_sig = _stat_sig(repo / '.git')
+            cdir = self._repo_cdir_cache.get(rkey) or _fast_git_common_dir(repo)
+            repo_sigs.append((rkey, dotgit_sig, cdir))
+            if cdir and cdir not in seen_cdirs:
+                seen_cdirs.add(cdir)
+                cpath = Path(cdir)
+                gitdirs, ok = _all_worktree_gitdirs(cdir)
+                wt_cfg_sigs = tuple(
+                    (g, _stat_sig(Path(g) / 'config.worktree'), _stat_sig(Path(g) / 'HEAD'))
+                    for g in sorted(gitdirs)
+                )
+                cdir_sigs.append((
+                    cdir,
+                    _stat_sig(cpath / 'config'),
+                    _stat_sig(cpath / 'shallow'),
+                    _pack_promisor_sig(cpath / 'objects' / 'pack'),
+                    _stat_sig(cpath / 'worktrees'),
+                    ok,
+                    wt_cfg_sigs,
+                ))
+        return (tuple(repo_sigs), tuple(cdir_sigs))
+
+    def _invalidate_project(self, pid: str):
+        info = self._projects[pid]
+        self._loaded_projects.discard(pid)
+        self._project_stamps.pop(pid, None)
+        for url in info.get('remotes') or ():
+            pids = self._url_to_projects.get(url)
+            if pids is not None:
+                pids.discard(pid)
+                if not pids:
+                    self._url_to_projects.pop(url, None)
+        for repo in info.get('git_repos') or ():
+            rkey = str(repo)
+            self._repo_cdir_cache.pop(rkey, None)
+            self._repo_completeness.pop(rkey, None)
+            self._remote_cache.pop(('repo', rkey), None)
+        for cdir in info.get('common_dirs') or ():
+            self._common_dir_flags.pop(cdir, None)
+            self._remote_cache.pop(('common', cdir), None)
+            stale_commits = [k for k in self._commit_cache if k[0] == cdir]
+            for ck in stale_commits:
+                self._commit_cache.pop(ck, None)
+        info['remotes'] = frozenset()
+        info['common_dirs'] = frozenset()
+        info['has_partial_or_shallow'] = False
+        info['metadata_incomplete'] = False
+        info['has_include_config'] = False
+        self._remotes_loaded = False
+
+    def _invalidate_stale_projects(self, *, include_uncertain_includes: bool = False):
+        """Invalidate any loaded project whose Git config/worktree/completeness inputs changed."""
+        if not self._loaded_projects:
+            return
+        for pid in list(self._loaded_projects):
+            info = self._projects[pid]
+            if include_uncertain_includes and (info.get('metadata_incomplete') or info.get('has_include_config')):
+                self._invalidate_project(pid)
+                continue
+            if self._compute_project_stamp(pid) != self._project_stamps.get(pid):
+                self._invalidate_project(pid)
+
     def reset_transient_failures(self):
-        """Clear request-local transient Git failures when reusing a scope-cached index."""
+        """Clear request-local transient Git failures and revalidate cached config stamps."""
         self._failed_stores.clear()
         self._failed_commits.clear()
         self.last_evidence_unavailable = False
-        incomplete_pids = [pid for pid, info in self._projects.items() if info.get('metadata_incomplete')]
-        if incomplete_pids:
-            for pid in incomplete_pids:
-                self._loaded_projects.discard(pid)
-                for repo in self._projects[pid].get('git_repos') or ():
-                    rkey = ('repo', str(repo))
-                    cached = self._remote_cache.get(rkey)
-                    if cached is not None and not getattr(cached, 'complete', True):
-                        self._remote_cache.pop(rkey, None)
-                for cdir in self._projects[pid].get('common_dirs') or ():
-                    self._common_dir_varies.pop(cdir, None)
-                    ckey = ('common', cdir)
-                    cached = self._remote_cache.get(ckey)
-                    if cached is not None and not getattr(cached, 'complete', True):
-                        self._remote_cache.pop(ckey, None)
-            self._remotes_loaded = False
+        self._invalidate_stale_projects(include_uncertain_includes=True)
 
     def _repo_common_dir(self, repo: Path) -> str:
         rkey = str(repo)
@@ -872,7 +1181,15 @@ class ProjectGitIndex:
             self._repo_completeness[rkey] = res
         return res
 
+    def _cdir_flags(self, cdir: str) -> tuple[bool, bool]:
+        flags = self._common_dir_flags.get(cdir)
+        if flags is None:
+            flags = _common_dir_config_flags(cdir)
+            self._common_dir_flags[cdir] = flags
+        return flags
+
     def ensure_git_metadata_loaded_iter(self):
+        self._invalidate_stale_projects(include_uncertain_includes=False)
         if self._remotes_loaded:
             return
         for pid, info in self._projects.items():
@@ -883,6 +1200,7 @@ class ProjectGitIndex:
             covered_gitdirs: set[str] = set()
             has_partial_or_shallow = False
             metadata_incomplete = False
+            has_include_config = False
             for repo in info['git_repos']:
                 rkey = str(repo)
                 cdir = yield from self._repo_common_dir_iter(repo)
@@ -900,13 +1218,13 @@ class ProjectGitIndex:
                     metadata_incomplete = True
                 # Deduplicate `git remote -v` by common_dir ONLY when `<common_dir>/config`
                 # cannot vary across worktrees (no `config.worktree`, no `worktreeConfig`,
-                # no `[include]`/`[includeIf]`, and readable within cap). Otherwise inventory
-                # effective remotes per checkout so worktree-specific config is never hidden.
+                # no `[include]`/`[includeIf]`, and valid syntax within cap). Otherwise
+                # inventory effective remotes per checkout so worktree-specific config is
+                # never hidden.
                 if cdir:
-                    varies = self._common_dir_varies.get(cdir)
-                    if varies is None:
-                        varies = _common_dir_may_vary_by_worktree(cdir)
-                        self._common_dir_varies[cdir] = varies
+                    varies, inc_flag = self._cdir_flags(cdir)
+                    if inc_flag:
+                        has_include_config = True
                     cache_key = ('repo', rkey) if varies else ('common', cdir)
                 else:
                     cache_key = ('repo', rkey)
@@ -929,10 +1247,9 @@ class ProjectGitIndex:
             # must have been inventoried above; otherwise fail closed on completeness so an
             # omitted/excluded checkout's conditional remote or config.worktree cannot be missed.
             for cdir in common_dirs:
-                varies = self._common_dir_varies.get(cdir)
-                if varies is None:
-                    varies = _common_dir_may_vary_by_worktree(cdir)
-                    self._common_dir_varies[cdir] = varies
+                varies, inc_flag = self._cdir_flags(cdir)
+                if inc_flag:
+                    has_include_config = True
                 if varies:
                     expected_gitdirs, ok = _all_worktree_gitdirs(cdir)
                     if not ok or not expected_gitdirs.issubset(covered_gitdirs):
@@ -941,10 +1258,13 @@ class ProjectGitIndex:
             info['common_dirs'] = frozenset(common_dirs)
             info['has_partial_or_shallow'] = has_partial_or_shallow
             info['metadata_incomplete'] = metadata_incomplete
+            info['has_include_config'] = has_include_config
+            self._project_stamps[pid] = self._compute_project_stamp(pid)
             self._loaded_projects.add(pid)
         self._remotes_loaded = True
 
     def _ensure_git_metadata_loaded(self):
+        self._invalidate_stale_projects(include_uncertain_includes=False)
         if self._remotes_loaded:
             return
         for _ in self.ensure_git_metadata_loaded_iter():

@@ -1097,6 +1097,88 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 is_p, is_s = gc._inspect_common_dir_completeness(str((brepo / ".git").resolve()), repo_root=brepo)
                 self.assertTrue(is_p, f"Expected partial=True for {btag}")
                 self.assertFalse(is_s)
+
+            # 7. R8 P1 & P2 regressions:
+            # (a) Ordinary config values & comments containing `promisor` or `[include]` must NOT
+            #     trigger false partial/varying/incomplete status or defeat 1-call worktree dedup!
+            val_main = root / "val-main"
+            _init_repo(val_main, remote_url="https://github.com/example/val-repo.git")
+            val_excl_parent = val_main / "excluded-val"
+            val_excl_parent.mkdir()
+            val_linked_excl = val_excl_parent / "wt-excl"
+            val_linked_vis = root / "val-linked-vis"
+            _git(val_main, "worktree", "add", "-q", "-b", "val-excl-br", str(val_linked_excl))
+            _git(val_main, "worktree", "add", "-q", "-b", "val-vis-br", str(val_linked_vis))
+            _git(val_main, "config", "branch.main.description", "branch mentions promisor and [include]")
+            _git(val_main, "remote", "add", "mirror", "https://github.com/example/[include]/promisor.git")
+            with (val_main / ".git" / "config").open("a", encoding="utf-8") as fh:
+                fh.write("\n# [include]\n; promisor = true\n# worktreeConfig = true\n")
+            is_p_val, is_s_val = gc._inspect_common_dir_completeness(str((val_main / ".git").resolve()), repo_root=val_main)
+            self.assertFalse(is_p_val)
+            self.assertFalse(is_s_val)
+            self.assertFalse(gc._common_dir_may_vary_by_worktree(str((val_main / ".git").resolve())))
+            cat_val = Catalog([Project(id="val", name="Val", root=val_main, exclude=("excluded-val/**",))])
+            idx_val = ProjectGitIndex(cat_val, cat_val.repositories.discover_all())
+            val_remote_calls = []
+            orig_remotes = gc._git_remote_urls
+
+            def spy_val_remotes(rpath):
+                val_remote_calls.append(str(rpath))
+                return orig_remotes(rpath)
+
+            with patch.object(gc, "_git_remote_urls", side_effect=spy_val_remotes):
+                list(idx_val.ensure_git_metadata_loaded_iter())
+            self.assertEqual(len(val_remote_calls), 1, "Non-directive [include] in values/comments must keep 1-call dedup")
+            self.assertFalse(idx_val._projects["val"]["has_partial_or_shallow"])
+            self.assertFalse(idx_val._projects["val"]["metadata_incomplete"])
+
+            # (b) R8 P1: Cached HistoryAccess._git_index MUST invalidate stale complete metadata
+            #     when Git config or worktreeConfig changes on disk, while comment-only edits
+            #     remain complete and deduplicated!
+            cache_main = root / "cache-main"
+            _init_repo(cache_main, remote_url="https://github.com/example/cache-repo.git")
+            cache_linked = root / "cache-linked"
+            _git(cache_main, "worktree", "add", "-q", "-b", "cache-wt-br", str(cache_linked))
+            codex_home_c = root / "codex_home_cache"
+            codex_home_c.mkdir()
+            _write_codex_thread(codex_home_c, str(uuid.uuid4()), str(cache_main), "Cache Thread", turns=1)
+            _, policy_c, catalog_c = _setup_v2_policy(
+                root / "cache-policy",
+                [{"id": "cache-proj", "name": "Cache", "root": str(cache_main)}],
+                codex_home_c,
+            )
+            legacy_c = HistoryAccess(None, tuple(catalog_c.projects), catalog_c, unified_policy=policy_c)
+            with local_tool_scope(catalog_c):
+                epoch_c = policy_c.snapshot()
+                caller_c = {"actor": "c" * 64, "policy_actor": "local", "policy_digest": epoch_c[1]}
+                cfg1 = legacy_c._drain(legacy_c._configuration_iter(caller=caller_c, project_id="cache-proj"))
+                idx1 = legacy_c._git_index(cfg1)
+                idx1._ensure_git_metadata_loaded()
+                self.assertFalse(idx1._projects["cache-proj"]["metadata_incomplete"])
+
+                # Comment-only edit keeps complete & 1-call dedup on reload
+                with (cache_main / ".git" / "config").open("a", encoding="utf-8") as fh:
+                    fh.write("\n# benign comment edit\n")
+                cfg2 = legacy_c._drain(legacy_c._configuration_iter(caller=caller_c, project_id="cache-proj"))
+                idx2 = legacy_c._git_index(cfg2)
+                self.assertIs(idx1, idx2)
+                c_calls = []
+                with patch.object(gc, "_git_remote_urls", side_effect=lambda p: (c_calls.append(str(p)), orig_remotes(p))[1]):
+                    idx2._ensure_git_metadata_loaded()
+                self.assertEqual(len(c_calls), 1)
+                self.assertFalse(idx2._projects["cache-proj"]["metadata_incomplete"])
+
+                # Now enable worktreeConfig + add local file:// remote on linked checkout!
+                _git(cache_main, "config", "extensions.worktreeConfig", "true")
+                _git(cache_linked, "config", "--worktree", "remote.localwt.url", bare_a.as_uri())
+                cfg3 = legacy_c._drain(legacy_c._configuration_iter(caller=caller_c, project_id="cache-proj"))
+                idx3 = legacy_c._git_index(cfg3)
+                self.assertIs(idx1, idx3)
+                idx3._ensure_git_metadata_loaded()
+                self.assertTrue(
+                    idx3._projects["cache-proj"]["metadata_incomplete"],
+                    "Reused cached ProjectGitIndex must detect worktreeConfig + linked local remote edit",
+                )
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

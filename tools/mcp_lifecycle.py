@@ -29,6 +29,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -2262,12 +2263,17 @@ def _drain_bounded(gen, deadline):
         try:
             next(gen)
         except StopIteration as done:
+            if time.monotonic() >= deadline:
+                return None, True
             return done.value, False
 
 def main():
+    import math
     runtime_dir = Path(sys.argv[1]).resolve()
     server_argv = json.loads(sys.argv[2])
     per_source_timeout = float(sys.argv[3])
+    if not math.isfinite(per_source_timeout) or per_source_timeout <= 0.0:
+        raise ValueError(f"per_source_timeout must be a finite positive number, got {sys.argv[3]!r}")
     sys.path.insert(0, str(runtime_dir))
     ns = _extract_args(server_argv)
 
@@ -2430,6 +2436,9 @@ def main():
                             break
                         try:
                             found = legacy.find_codex_threads(query="", project_id=proj["id"], limit=5)
+                            if time.monotonic() >= src_deadline:
+                                timed_out = True
+                                break
                             found_warnings = found.get("warnings") or ()
                             if found.get("coverage_complete") is not True or bool(found_warnings):
                                 saw_unavailable = True
@@ -2442,8 +2451,14 @@ def main():
                             title_scanned = True
                             redaction_leaks += len(_scan_text_leaks(t0.get("title")))
                             tid = t0.get("thread_id")
-                            if tid and time.monotonic() < src_deadline:
+                            if tid:
+                                if time.monotonic() >= src_deadline:
+                                    timed_out = True
+                                    break
                                 read_res = legacy.read_codex_thread(thread_id=tid, limit=20)
+                                if time.monotonic() >= src_deadline:
+                                    timed_out = True
+                                    break
                                 for ent in (read_res.get("entries") or ()):
                                     txt = ent.get("text") if isinstance(ent, dict) else getattr(ent, "text", None)
                                     if isinstance(txt, str):
@@ -2452,6 +2467,9 @@ def main():
                             if bodies_scanned > 0:
                                 break
                         except AccessError as exc:
+                            if time.monotonic() >= src_deadline:
+                                timed_out = True
+                                break
                             if exc.code not in ("unauthorized", "scope_revoked"):
                                 saw_unavailable = True
                                 report_warnings.add(str(exc.code or "access_error"))
@@ -2473,13 +2491,16 @@ def main():
                             continue
                         try:
                             sess, to1 = _drain_bounded(core._start_browse(scope, source_id, ""), src_deadline)
-                            if to1 or sess is None:
+                            if to1 or sess is None or time.monotonic() >= src_deadline:
                                 timed_out = True
                                 break
                             _, to2 = _drain_bounded(
                                 core._advance_browse(sess, scope, 1, page_seconds=max(0.1, src_deadline - time.monotonic())),
                                 src_deadline,
                             )
+                            if to2 or time.monotonic() >= src_deadline:
+                                timed_out = True
+                                break
                             browse_rep = core._browse_report(sess) if hasattr(core, "_browse_report") else {}
                             rep_warnings = list(browse_rep.get("warnings") or ())
                             rep_unverified = int(browse_rep.get("unverified_project_candidates") or 0)
@@ -2514,12 +2535,15 @@ def main():
                                 title_scanned = True
                                 redaction_leaks += len(_scan_text_leaks(summary.get("title")))
                                 thread_ref = summary.get("thread_ref")
-                                if thread_ref and time.monotonic() < src_deadline:
+                                if thread_ref:
+                                    if time.monotonic() >= src_deadline:
+                                        timed_out = True
+                                        break
                                     prepared, to3 = _drain_bounded(
                                         core._read(thread_ref, "all", "", "", 20, 40000, actor, "local"),
                                         src_deadline,
                                     )
-                                    if to3:
+                                    if to3 or time.monotonic() >= src_deadline:
                                         timed_out = True
                                         break
                                     if isinstance(prepared, dict):
@@ -2530,10 +2554,10 @@ def main():
                                                 bodies_scanned += 1
                                 if bodies_scanned > 0:
                                     break
-                            if to2:
+                        except AccessError as exc:
+                            if time.monotonic() >= src_deadline:
                                 timed_out = True
                                 break
-                        except AccessError as exc:
                             if exc.code not in ("unauthorized", "scope_revoked"):
                                 saw_unavailable = True
                                 report_warnings.add(str(exc.code or "access_error"))
@@ -2541,10 +2565,10 @@ def main():
 
                 total_scanned_bodies += bodies_scanned
                 absent_reason = None
-                if bodies_scanned > 0:
-                    sample_state = "inspected"
-                elif timed_out:
+                if timed_out:
                     sample_state = "timed_out"
+                elif bodies_scanned > 0:
+                    sample_state = "inspected"
                 elif saw_unavailable:
                     # Honest fail-closed distinction for uninitialized local Codeg store:
                     # When adapter=="codeg" has no codeg.db (nor -wal/-shm sidecars) on disk
@@ -3280,20 +3304,46 @@ DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S = 8.0
 BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER = 2.5
 
 
+def resolve_probe_b1_outer_timeout(eff_timeout: float) -> float:
+    """Compute a guaranteed-finite outer subprocess timeout for Probe B1."""
+    if isinstance(eff_timeout, bool) or not isinstance(eff_timeout, (int, float)):
+        raise ValueError(f"per_source_timeout must be a finite positive number, got {eff_timeout!r}")
+    val = float(eff_timeout)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"per_source_timeout must be a finite positive number, got {eff_timeout!r}")
+    outer = max(45.0, val * 4.0 + 30.0)
+    if not math.isfinite(outer):
+        raise ValueError(f"per_source_timeout overflows outer probe timeout: {eff_timeout!r}")
+    return outer
+
+
 def resolve_probe_b1_source_timeout(per_source_timeout: float | None = None) -> float:
     """Resolve effective per-source browse timeout for Probe B1 (Issue #38).
 
     Uses a bounded QoS-aware default (8.0s normal QoS, 20.0s under macOS Background QoS)
-    while honoring any positive explicit override so tight stall tests remain deterministic.
+    while honoring any finite positive explicit override whose derived outer timeout is
+    also finite, so invalid inputs fail upfront and tight stall tests remain deterministic.
     """
     if per_source_timeout is not None:
+        if isinstance(per_source_timeout, bool) or not isinstance(per_source_timeout, (int, float)):
+            raise ValueError(f"per_source_timeout must be a finite positive number, got {per_source_timeout!r}")
         val = float(per_source_timeout)
-        if val <= 0.0:
-            raise ValueError(f"per_source_timeout must be > 0, got {per_source_timeout!r}")
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"per_source_timeout must be a finite positive number, got {per_source_timeout!r}")
+        resolve_probe_b1_outer_timeout(val)
         return val
     if detect_qos() == "background":
         return DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S * BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER
     return DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S
+
+
+def _parse_probe_source_timeout(raw: str) -> float:
+    """Strict argparse validator rejecting <=0, NaN, inf, and outer-timeout overflows upfront."""
+    try:
+        val = float(raw)
+        return resolve_probe_b1_source_timeout(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def run_probe_b1(
@@ -3305,7 +3355,7 @@ def run_probe_b1(
     per_source_timeout: float | None = None,
 ) -> dict[str, Any]:
     eff_timeout = resolve_probe_b1_source_timeout(per_source_timeout)
-    outer_timeout = max(45.0, eff_timeout * 4.0 + 30.0)
+    outer_timeout = resolve_probe_b1_outer_timeout(eff_timeout)
     proc = subprocess.run(
         [
             str(python_bin),
@@ -3803,6 +3853,7 @@ def _bootstrap_starter_file_config(
 
 
 def cmd_install(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
+    resolve_probe_b1_source_timeout(getattr(args, "probe_source_timeout", None))
     timing = TimingTracker("install", scenario="first_install")
     svc = service or ServiceController(dry_run=bool(args.dry_run))
     interactive = (not args.yes) and sys.stdin.isatty() and (not args.json)
@@ -4460,6 +4511,7 @@ def _preview_git_main_readonly(repo_dir: Path, timing: TimingTracker) -> tuple[P
 
 
 def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
+    resolve_probe_b1_source_timeout(getattr(args, "probe_source_timeout", None))
     timing = TimingTracker("upgrade", scenario="noop")
     svc = service or ServiceController(dry_run=bool(args.dry_run))
     profile_path = Path(args.profile).expanduser().resolve()
@@ -5570,6 +5622,7 @@ def cmd_status(args: argparse.Namespace, *, service: ServiceController | None = 
 # ---------------------------------------------------------------------------
 
 def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
+    resolve_probe_b1_source_timeout(getattr(args, "probe_source_timeout", None))
     timing = TimingTracker("doctor", scenario="noop")
     svc = service or ServiceController(dry_run=True)
     checks: list[dict[str, Any]] = []
@@ -5740,6 +5793,7 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
 
 def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
     """Read-only verification of payload v2 auth, plist, live service binding, Split Layer B, and external HTTPS/OAuth."""
+    resolve_probe_b1_source_timeout(getattr(args, "probe_source_timeout", None))
     timing = TimingTracker("verify", scenario="noop")
     svc = service or ServiceController(dry_run=True)
     checks: list[dict[str, Any]] = []
@@ -6393,7 +6447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-launchd", action="store_true", help="Stage plist without loading into launchd")
     p_inst.add_argument("--skip-venv", action="store_true", help="Reuse --python directly without creating .venv")
     p_inst.add_argument("--skip-external-https", action="store_true", help="Skip external Cloudflare HTTPS 401 probe")
-    p_inst.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
+    p_inst.add_argument("--probe-source-timeout", type=_parse_probe_source_timeout, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_inst.add_argument("--offline", action="store_true", help="Build locally from git without GitHub Releases fetch")
     p_inst.add_argument("--dry-run", action="store_true")
     p_inst.add_argument("--json", action="store_true")
@@ -6410,7 +6464,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--offline", action="store_true", help="Skip GitHub Releases and build locally from git")
     p_up.add_argument("--skip-git-sync", action="store_true", help="Do not run git fetch before resolving")
     p_up.add_argument("--skip-external-https", action="store_true", help="Skip external Cloudflare HTTPS 401 probe")
-    p_up.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
+    p_up.add_argument("--probe-source-timeout", type=_parse_probe_source_timeout, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_up.add_argument("--skip-launchd", action="store_true", help="Sandbox mode without launchctl restart")
     p_up.add_argument("--force", action="store_true", help="Re-apply even if already on target fingerprint")
     p_up.add_argument("--yes", action="store_true")
@@ -6440,7 +6494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--profile")
     p_doc.add_argument("--releases", help="Path to RELEASES.json")
     p_doc.add_argument("--deep", action="store_true", help="Also run Split Layer B probes (B1 + B2 + HTTPS)")
-    p_doc.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
+    p_doc.add_argument("--probe-source-timeout", type=_parse_probe_source_timeout, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_doc.add_argument("--skip-external-https", action="store_true")
     p_doc.add_argument("--skip-launchd", action="store_true")
     p_doc.add_argument("--json", action="store_true")
@@ -6449,7 +6503,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Read-only payload, service binding, Split Layer B & HTTPS/OAuth verification")
     p_ver.add_argument("--profile", required=True)
     p_ver.add_argument("--releases", help="Path to RELEASES.json")
-    p_ver.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
+    p_ver.add_argument("--probe-source-timeout", type=_parse_probe_source_timeout, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_ver.add_argument("--skip-external-https", action="store_true")
     p_ver.add_argument("--skip-launchd", action="store_true")
     p_ver.add_argument("--json", action="store_true")

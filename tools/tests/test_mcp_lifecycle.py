@@ -3473,6 +3473,180 @@ class McpLifecycleTests(unittest.TestCase):
             parsed = lc.build_parser().parse_args([subcmd, *extra])
             self.assertEqual(parsed.probe_source_timeout, 12.0)
 
+    def test_issue38_r1_deadline_overrun_fail_closed_and_upfront_timeout_validation(self) -> None:
+        # 1. Upfront rejection of 0, negative, NaN, inf, -inf, bool, and outer-timeout overflow
+        for bad_val in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), 1e308, True, False):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_val!r}"):
+                lc.resolve_probe_b1_source_timeout(bad_val)
+
+        # CLI parser rejects all invalid values before any preview or filesystem write across all 4 subcommands
+        for bad_str in ("0", "-1", "nan", "inf", "-inf", "1e308"):
+            for argv in (
+                ["install", f"--probe-source-timeout={bad_str}", "--dry-run", "--yes"],
+                ["upgrade", "--profile", "/tmp/none.json", f"--probe-source-timeout={bad_str}", "--dry-run"],
+                ["doctor", f"--probe-source-timeout={bad_str}"],
+                ["verify", "--profile", "/tmp/none.json", f"--probe-source-timeout={bad_str}"],
+            ):
+                with self.assertRaises(SystemExit) as c_ex:
+                    lc.build_parser().parse_args(argv)
+                self.assertNotEqual(c_ex.exception.code, 0, argv)
+
+        # Even direct cmd_install invocation with invalid Namespace writes ZERO files/directories
+        fresh_base = self.root / "issue38-r1-invalid-install-base"
+        fresh_la = self.root / "issue38-r1-invalid-la"
+        releases_path = self._write_test_releases_json("0.6.6")
+        for bad_val in (0.0, float("nan"), float("inf"), 1e308):
+            ns = lc.build_parser().parse_args([
+                "install", "--base-dir", str(fresh_base), "--launch-agents-dir", str(fresh_la),
+                "--releases", str(releases_path), "--version", "0.6.6",
+                "--candidate-dir", str(self.v066_cand), "--skip-venv", "--no-launchd",
+                "--skip-external-https", "--yes", "--json",
+            ])
+            ns.probe_source_timeout = bad_val
+            with self.assertRaises(ValueError):
+                lc.cmd_install(ns)
+            self.assertFalse(fresh_base.exists(), f"cmd_install mutated base_dir on invalid {bad_val!r}")
+            self.assertFalse(fresh_la.exists(), f"cmd_install mutated launch_agents_dir on invalid {bad_val!r}")
+
+        # 2. v2 final-slice synchronous overrun inside _read MUST fail closed as timed_out (not inspected/ok=True)
+        profile_path, base_dir, _ = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+        codex_dir = base_dir / "private" / "history-sources" / "codex"
+        (codex_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        env = lc._py_env({"PYTHONPATH": str(runtime_dir)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))["document"]
+        show_doc["sources"]["codex"]["enabled"] = True
+        cg_dir = base_dir / "private" / "history-sources" / "codeg-r1"
+        (cg_dir / "cache").mkdir(parents=True, exist_ok=True)
+        show_doc["sources"]["codeg"] = {
+            "adapter": "codeg", "root": str(cg_dir), "format": "0.45.0",
+            "enabled": True, "instance_id": "probe-r1-codeg", "denied_threads": [],
+        }
+        mod_doc = self.root / "enable-r1-v2.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))
+        prev_file = self.root / "enable-r1-v2-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
+        )
+        synth_tid = "-".join(("77665544", "3322", "4111", "8222", "aabbccddeeff"))
+        rollout = codex_dir / "sessions" / f"rollout-r1-{synth_tid}.jsonl"
+        ts = "2026-12-09T07:00:00+00:00"
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "R1 overrun user prompt"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "R1 overrun assistant reply"}]}}),
+        ]) + "\n", encoding="utf-8")
+        with sqlite3.connect(codex_dir / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            db.execute("INSERT INTO threads VALUES (?,?,?,?,?,0)", (synth_tid, str(rollout), str(proj_dir.resolve()), "R1 Overrun Thread", 999999))
+            db.commit()
+
+        inject_site = self.root / "issue38-r1-inject-site"
+        inject_site.mkdir(mode=0o700)
+        (inject_site / "sitecustomize.py").write_text(
+            "import os, time\n"
+            "mode = os.environ.get('ISSUE38_R1_OVERRUN_MODE', '')\n"
+            "delay = float(os.environ.get('ISSUE38_R1_OVERRUN_DELAY_S', '0') or '0')\n"
+            "if mode == 'v2_read_final' and delay > 0:\n"
+            "    import peters_mcp.agent_history as _ah\n"
+            "    _orig_read = _ah.AgentHistoryCore._read\n"
+            "    def _wrapped_read(self, *a, **kw):\n"
+            "        res = (yield from _orig_read(self, *a, **kw))\n"
+            "        time.sleep(delay)\n"
+            "        return res\n"
+            "    _ah.AgentHistoryCore._read = _wrapped_read\n"
+            "elif mode in ('v1_find', 'v1_read') and delay > 0:\n"
+            "    import peters_mcp.history as _h\n"
+            "    if mode == 'v1_find':\n"
+            "        _orig = _h.HistoryAccess.find_codex_threads\n"
+            "        def _w(self, *a, **kw):\n"
+            "            res = _orig(self, *a, **kw)\n"
+            "            time.sleep(delay)\n"
+            "            return res\n"
+            "        _h.HistoryAccess.find_codex_threads = _w\n"
+            "    else:\n"
+            "        _orig = _h.HistoryAccess.read_codex_thread\n"
+            "        def _w(self, *a, **kw):\n"
+            "            res = _orig(self, *a, **kw)\n"
+            "            time.sleep(delay)\n"
+            "            return res\n"
+            "        _h.HistoryAccess.read_codex_thread = _w\n",
+            encoding="utf-8",
+        )
+        base_env = dict(plist_doc.get("EnvironmentVariables") or {})
+        v2_env = {
+            **base_env,
+            "PYTHONPATH": f"{inject_site}{os.pathsep}{runtime_dir}",
+            "ISSUE38_R1_OVERRUN_MODE": "v2_read_final",
+            "ISSUE38_R1_OVERRUN_DELAY_S": "0.65",
+        }
+        with self.assertRaises(lc.ProbeB1Error) as c_v2:
+            lc.run_probe_b1(
+                runtime_dir=runtime_dir,
+                server_argv=plist_doc["ProgramArguments"],
+                python_bin=Path(profile["python_bin"]),
+                env_overrides=v2_env,
+                per_source_timeout=0.45,
+            )
+        r_v2 = c_v2.exception.result
+        self.assertFalse(r_v2["ok"], r_v2)
+        self.assertEqual(r_v2["source_sample_states"]["codex"], "timed_out", r_v2)
+        self.assertTrue(r_v2["history_notes"]["codex"]["bounded_timeout"], r_v2)
+        self.assertFalse(r_v2["history_notes"]["codex"]["coverage_complete"], r_v2)
+        self.assertEqual(r_v2["source_sample_states"]["codeg"], "absent", r_v2)
+
+        # 3. v1 discovery overrun & v1 body-read overrun MUST both fail closed as timed_out (ok=False)
+        v1_dir = self.root / "issue38-r1-v1"
+        v1_dir.mkdir(mode=0o700)
+        v1_projects = v1_dir / "projects.json"
+        v1_projects.write_text(json.dumps({"projects": [{"id": "alpha", "name": "Alpha", "root": str(proj_dir.resolve())}]}), encoding="utf-8")
+        v1_history = v1_dir / "history.json"
+        v1_history.write_text(json.dumps({
+            "version": 2, "codex_home": str(codex_dir.resolve()),
+            "state_db": "state_5.sqlite", "inherit_projects": True, "threads": [], "denied_threads": [],
+        }), encoding="utf-8")
+        v1_access = base_dir / "private" / "access.local.json"
+        v1_file_cfg = plist_doc["ProgramArguments"][plist_doc["ProgramArguments"].index("--file-config") + 1]
+        v1_argv = [
+            profile["python_bin"], "-B", str(runtime_dir / "run_release.py"),
+            "--config", str(v1_projects), "--access-config", str(v1_access),
+            "--file-config", v1_file_cfg,
+            "--history-config", str(v1_history), "--history-policy-mode", "v1", "--port", "8766",
+        ]
+        for v1_mode in ("v1_find", "v1_read"):
+            v1_env = {
+                **base_env,
+                "PYTHONPATH": f"{inject_site}{os.pathsep}{runtime_dir}",
+                "ISSUE38_R1_OVERRUN_MODE": v1_mode,
+                "ISSUE38_R1_OVERRUN_DELAY_S": "0.65",
+            }
+            with self.assertRaises(lc.ProbeB1Error, msg=f"v1 mode {v1_mode} must fail closed") as c_v1:
+                lc.run_probe_b1(
+                    runtime_dir=runtime_dir,
+                    server_argv=v1_argv,
+                    python_bin=Path(profile["python_bin"]),
+                    env_overrides=v1_env,
+                    per_source_timeout=0.45,
+                )
+            r_v1 = c_v1.exception.result
+            self.assertFalse(r_v1["ok"], r_v1)
+            self.assertEqual(r_v1["source_sample_states"]["codex"], "timed_out", r_v1)
+            self.assertTrue(r_v1["history_notes"]["codex"]["bounded_timeout"], r_v1)
+            self.assertFalse(r_v1["history_notes"]["codex"]["coverage_complete"], r_v1)
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

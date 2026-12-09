@@ -3165,6 +3165,139 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("serving_confirmed=False", str(err))
         self.assertNotIn("serving confirmed", str(err).lower())
 
+    def test_live_probe_b1_codeg_unsupported_types_and_uninitialized_vs_corrupted_db(self) -> None:
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+        codeg_dir = base_dir / "private" / "history-sources" / "codeg"
+        codeg_dir.mkdir(parents=True, exist_ok=True)
+        (codeg_dir / "cache").mkdir(exist_ok=True)
+        (codeg_dir / "skills").mkdir(exist_ok=True)
+
+        env = lc._py_env({"PYTHONPATH": str(runtime_dir)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))["document"]
+        show_doc["sources"]["codeg"] = {
+            "adapter": "codeg",
+            "root": str(codeg_dir),
+            "format": "0.45.0",
+            "enabled": True,
+            "instance_id": "probe-codeg-test",
+            "denied_threads": [],
+        }
+        mod_doc = self.root / "enable-codeg-live.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))
+        prev_file = self.root / "enable-codeg-live-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
+        )
+
+        # Case A: Uninitialized Codeg root (cache/skills only, no codeg.db) -> absent (uninitialized_local_store)
+        b1_uninit = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_uninit["ok"], b1_uninit)
+        self.assertEqual(b1_uninit["source_sample_states"]["codeg"], "absent")
+        self.assertEqual(b1_uninit["history_notes"]["codeg"].get("absent_reason"), "uninitialized_local_store")
+        self.assertFalse(b1_uninit["history_notes"]["codeg"]["sampled_thread"])
+
+        # Case B: Healthy codeg.db containing ONLY unsupported third-party agent_type -> absent (only_unsupported_agent_types)
+        db_path = codeg_dir / "codeg.db"
+        with sqlite3.connect(db_path) as db:
+            db.execute(
+                "CREATE TABLE folder (id INTEGER PRIMARY KEY, path TEXT, parent_id INTEGER, kind TEXT, deleted_at TEXT)"
+            )
+            db.execute(
+                "CREATE TABLE conversation (id INTEGER PRIMARY KEY, folder_id INTEGER, parent_id INTEGER, kind TEXT, "
+                "deleted_at TEXT, title TEXT, updated_at TEXT, agent_type TEXT, external_id TEXT, origin_cwd TEXT)"
+            )
+            db.execute("INSERT INTO folder VALUES (1, ?, NULL, 'regular', NULL)", (str(proj_dir.resolve()),))
+            db.execute(
+                "INSERT INTO conversation VALUES (1, 1, NULL, 'regular', NULL, 'AG thread', '2026-12-08T00:00:00Z', 'antigravity', 'ext-1', ?)",
+                (str(proj_dir.resolve()),),
+            )
+            db.commit()
+        b1_unsup = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_unsup["ok"], b1_unsup)
+        self.assertEqual(b1_unsup["source_sample_states"]["codeg"], "absent")
+        self.assertEqual(b1_unsup["history_notes"]["codeg"].get("absent_reason"), "only_unsupported_agent_types")
+        self.assertEqual(b1_unsup["history_notes"]["codeg"].get("unsupported_agent_types"), ["antigravity"])
+        self.assertFalse(b1_unsup["history_notes"]["codeg"]["sampled_thread"])
+
+        # Case C: Corrupted codeg.db on disk MUST still fail closed as unavailable (ok=False)!
+        db_path.write_bytes(b"not a valid sqlite database file at all")
+        with self.assertRaises(lc.ProbeB1Error) as c_bad:
+            lc.run_probe_b1(
+                runtime_dir=runtime_dir,
+                server_argv=plist_doc["ProgramArguments"],
+                python_bin=Path(profile["python_bin"]),
+                env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+            )
+        self.assertFalse(c_bad.exception.result["ok"])
+        self.assertEqual(c_bad.exception.result["source_sample_states"]["codeg"], "unavailable")
+
+    def test_live_probe_b2_large_directory_project_with_exclude_and_over_4096_dirs(self) -> None:
+        ws_root = self.root / "large-dir-proj"
+        ws_root.mkdir(mode=0o700)
+        excl_dir = ws_root / "excluded_assets"
+        excl_dir.mkdir()
+        for i in range(60):
+            (excl_dir / f"ex_{i}").mkdir()
+        # Create 4,150 ordinary subdirs (> old 4096 cap) under a clean subdir + 1 nested git repo with linked worktree
+        bulk = ws_root / "research"
+        bulk.mkdir()
+        for b in range(42):
+            sub = bulk / f"bucket_{b:02d}"
+            sub.mkdir()
+            for j in range(100):
+                (sub / f"d_{j:03d}").mkdir()
+        nested_repo = ws_root / "nested_repo"
+        nested_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested_repo)], check=True)
+        subprocess.run(["git", "-C", str(nested_repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(nested_repo), "config", "user.name", "Test"], check=True)
+        (nested_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(nested_repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(nested_repo), "commit", "-q", "-m", "init"], check=True)
+        linked_wt = self.root / "large-dir-linked-wt"
+        subprocess.run(["git", "-C", str(nested_repo), "worktree", "add", "-q", "-b", "wt-large", str(linked_wt)], check=True)
+
+        v1_cfg = self.root / "large-dir-v1-projects.json"
+        v1_cfg.write_text(
+            json.dumps({"projects": [{"id": "large-dir", "name": "Large", "root": str(ws_root), "exclude": ["excluded_assets"]}]}),
+            encoding="utf-8",
+        )
+        v1_argv = [sys.executable, "-B", "run_release.py", "--config", str(v1_cfg), "--port", "8766"]
+        loaded = [str(p) for p in lc._load_trusted_host_project_roots(v1_argv)]
+        self.assertIn(str(ws_root.resolve()), loaded)
+        self.assertIn(str(nested_repo.resolve()), loaded)
+        self.assertIn(str(linked_wt.resolve()), loaded)
+
+        # Verify scan budget guard still fails closed when exceeded
+        with patch.object(lc, "_MAX_CONTAINED_SCAN_DIRS", 50):
+            with self.assertRaises(RuntimeError) as c_cap:
+                lc._load_trusted_host_project_roots(v1_argv)
+            self.assertIn("probe_b2_unavailable:directory_project_scan_budget_exceeded", str(c_cap.exception))
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

@@ -18,6 +18,7 @@ import re
 import selectors
 import subprocess
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
 from .catalog import path_excluded
@@ -25,11 +26,16 @@ from .catalog import path_excluded
 
 _HEX_SHA = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
 _SCP_GIT = re.compile(r'^(?:[^@\s:/\[\]]+@)?(?:\[([^\[\]\s]+)\]|([^:/\[\]\s]+)):(.+)$')
-_VALID_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$')
+_VALID_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$')
+_PORT_RE = re.compile(r'^[1-9][0-9]{0,4}$')
 _VALID_NETWORK_SCHEMES = frozenset({'http', 'https', 'ssh', 'git'})
 _PARTIAL_CONFIG_RE = re.compile(
-    r'^\s*(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
-    re.IGNORECASE | re.MULTILINE,
+    r'\b(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
+    re.IGNORECASE,
+)
+_WORKTREE_VARYING_CONFIG_RE = re.compile(
+    r'(?:\bworktreeconfig\s*=|\[\s*include(?:if)?\b)',
+    re.IGNORECASE,
 )
 _GIT_LOCAL_FLAGS = (
     '--no-pager',
@@ -258,16 +264,28 @@ def _run_git_local(
 _REMOTE_HELPER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+.-]*::')
 
 
+def _has_disallowed_url_char(text: str) -> bool:
+    """Return True if text contains any whitespace or control/format/surrogate codepoint."""
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7f or ch.isspace() or unicodedata.category(ch)[0] == 'C':
+            return True
+    return False
+
+
 def _normalize_network_host(host: str, *, bracketed: bool = False) -> str:
-    """Validate and canonicalize a network hostname / IPv4 / IPv6 literal (compressed)."""
-    if not host or any(c in host for c in '[]') or any(ch.isspace() for ch in host):
+    """Validate and canonicalize a network hostname / IPv4 / IPv6 literal (compressed, unscoped)."""
+    if not host or '%' in host or any(c in host for c in '[]') or _has_disallowed_url_char(host):
         return ''
     if bracketed or ':' in host:
         try:
-            return ipaddress.IPv6Address(host).compressed.casefold()
+            addr = ipaddress.IPv6Address(host)
         except ValueError:
             return ''
-    if not _VALID_HOST_RE.fullmatch(host):
+        if addr.scope_id is not None:
+            return ''
+        return addr.compressed.casefold()
+    if not _VALID_HOST_RE.fullmatch(host) or '..' in host:
         return ''
     return host.casefold()
 
@@ -275,45 +293,89 @@ def _normalize_network_host(host: str, *, bracketed: bool = False) -> str:
 def normalize_git_url(raw: str | None) -> str:
     """Normalize HTTPS / HTTP / SSH / GIT / SCP network remote URLs to `host/path`.
 
-    Local `file://` URIs, filesystem paths, Git remote helpers (`<helper>::...`), query/fragment
-    URLs, relative/percent-encoded path tricks, and malformed hosts/ports/brackets return ''
-    without raising so callers fail closed (`complete=False`).
+    Rejects outer/inner whitespace, control/format chars, bare or non-empty `?` query / `#`
+    fragment delimiters, `%` anywhere (percent-encoded paths or scoped IPv6), backslashes,
+    local `file://` URIs, filesystem paths, Git remote helpers (`<helper>::...`), relative or
+    empty path segments, and malformed hosts/ports/brackets without raising so callers fail
+    closed (`complete=False`).
     """
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or not raw:
         return ''
-    text = raw.strip()
-    if not text or any(ch.isspace() for ch in text) or _REMOTE_HELPER_RE.match(text):
+    if (
+        _has_disallowed_url_char(raw)
+        or '?' in raw
+        or '#' in raw
+        or '%' in raw
+        or '\\' in raw
+        or _REMOTE_HELPER_RE.match(raw)
+    ):
         return ''
-    if '://' in text:
+    if '://' in raw:
         try:
-            parts = urlsplit(text)
-            scheme = (parts.scheme or '').casefold()
-            if scheme not in _VALID_NETWORK_SCHEMES:
-                return ''
-            if parts.query or parts.fragment:
-                return ''
-            _ = parts.port
-            raw_host = parts.hostname or ''
-            path = (parts.path or '').strip('/')
+            parts = urlsplit(raw)
         except ValueError:
             return ''
-        host = _normalize_network_host(raw_host)
-    else:
-        if text.startswith(('/', './', '../')):
+        scheme = (parts.scheme or '').casefold()
+        if scheme not in _VALID_NETWORK_SCHEMES:
             return ''
-        match = _SCP_GIT.fullmatch(text)
+        netloc = parts.netloc
+        if not netloc or netloc.count('@') > 1:
+            return ''
+        hostport = netloc
+        if '@' in netloc:
+            userinfo, hostport = netloc.split('@', 1)
+            if not userinfo or not hostport:
+                return ''
+        if hostport.startswith('['):
+            close = hostport.find(']')
+            if close < 0:
+                return ''
+            raw_host = hostport[1:close]
+            rest = hostport[close + 1:]
+            if rest:
+                if not rest.startswith(':') or not _PORT_RE.fullmatch(rest[1:]):
+                    return ''
+                if not (1 <= int(rest[1:]) <= 65535):
+                    return ''
+            host = _normalize_network_host(raw_host, bracketed=True)
+        else:
+            if '[' in hostport or ']' in hostport:
+                return ''
+            if ':' in hostport:
+                raw_host, port_str = hostport.rsplit(':', 1)
+                if ':' in raw_host or not _PORT_RE.fullmatch(port_str):
+                    return ''
+                if not (1 <= int(port_str) <= 65535):
+                    return ''
+            else:
+                raw_host = hostport
+            host = _normalize_network_host(raw_host, bracketed=False)
+        raw_path = parts.path or ''
+        if not raw_path.startswith('/') or raw_path.startswith('//') or raw_path.endswith('//'):
+            return ''
+        path = raw_path[1:]
+        if path.endswith('/'):
+            path = path[:-1]
+    else:
+        if raw.startswith(('/', './', '../')):
+            return ''
+        match = _SCP_GIT.fullmatch(raw)
         if not match:
             return ''
         if match.group(1) is not None:
             host = _normalize_network_host(match.group(1), bracketed=True)
         else:
             host = _normalize_network_host(match.group(2) or '', bracketed=False)
-        path = match.group(3).strip('/')
-    if not host or not path or '%' in path:
+        raw_path = match.group(3)
+        if raw_path.startswith('//') or raw_path.endswith('//'):
+            return ''
+        path = raw_path[1:] if raw_path.startswith('/') else raw_path
+        if path.endswith('/'):
+            path = path[:-1]
+    if not host or not path:
         return ''
     if path.endswith('.git'):
         path = path[:-4]
-    path = path.strip('/')
     if not path or any(seg in ('', '.', '..') for seg in path.split('/')):
         return ''
     return f'{host}/{path}'
@@ -325,9 +387,9 @@ _REMOTE_V_SUFFIX_RE = re.compile(r' \((?:fetch|push)\)(?: \[[^\]]+\])?$')
 def _parse_remote_v_line(line: str) -> str:
     """Extract the complete literal remote URL from an ASCII-LF `git remote -v` record without
     stripping significant characters or splitting on Unicode line separators."""
-    clean = line.rstrip('\r')
+    clean = line[:-1] if line.endswith('\r') else line
     tab = clean.find('\t')
-    if tab < 0:
+    if tab <= 0:
         return ''
     rest = clean[tab + 1:]
     match = _REMOTE_V_SUFFIX_RE.search(rest)
@@ -341,13 +403,18 @@ def _parse_remote_v_output(repo_root: Path, rc: int | None, raw: bytes | None) -
         return _RemoteUrlSet((), complete=False)
     urls = set()
     complete = True
-    # Split strictly on ASCII LF (0x0A) so filename characters like U+2028/U+2029/U+0085
-    # are NEVER treated as record separators. Any non-network (local/file://), helper,
-    # unparseable, or malformed remote marks `complete=False` (fail closed).
+    # Split strictly on ASCII LF (0x0A) and decode strictly as UTF-8 so non-UTF-8 bytes,
+    # control characters, Unicode line separators (U+2028/U+2029/U+0085), local/file://
+    # remotes, remote helpers, and malformed URLs mark `complete=False` (fail closed)
+    # while retaining valid recognized network entries from the same list.
     for raw_line in raw.split(b'\n'):
         if not raw_line:
             continue
-        line = raw_line.decode('utf-8', errors='replace')
+        try:
+            line = raw_line.decode('utf-8', errors='strict')
+        except UnicodeDecodeError:
+            complete = False
+            continue
         raw_url = _parse_remote_v_line(line)
         if not raw_url:
             complete = False
@@ -458,11 +525,75 @@ def _git_common_dir(path: Path) -> str:
 _DEFAULT_GIT_COMMON_DIR = _git_common_dir
 
 
+def _gitdir_for_repo(repo_root: Path) -> str:
+    """Resolve the checkout-specific gitdir (`.git` dir or linked `.git` pointer target)."""
+    dotgit = repo_root / '.git'
+    try:
+        if dotgit.is_dir():
+            return str(dotgit.resolve())
+        if dotgit.is_file():
+            gitdir = _resolve_linked_gitdir(repo_root)
+            return str(gitdir) if gitdir is not None else ''
+    except OSError:
+        return ''
+    return ''
+
+
+def _worktree_config_paths(common_dir: str) -> tuple[tuple[Path, ...], bool]:
+    """Return all existing `config.worktree` files under common_dir (main + linked worktrees)."""
+    cdir = Path(common_dir)
+    found: list[Path] = []
+    try:
+        main_wt_cfg = cdir / 'config.worktree'
+        if main_wt_cfg.exists() or main_wt_cfg.is_symlink():
+            if not main_wt_cfg.is_file():
+                return tuple(found), False
+            found.append(main_wt_cfg)
+        wt_root = cdir / 'worktrees'
+        if wt_root.is_dir():
+            with os.scandir(wt_root) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    cfg = Path(entry.path) / 'config.worktree'
+                    if cfg.exists() or cfg.is_symlink():
+                        if not cfg.is_file():
+                            return tuple(found), False
+                        found.append(cfg)
+    except OSError:
+        return tuple(found), False
+    return tuple(found), True
+
+
+def _common_dir_may_vary_by_worktree(common_dir: str) -> bool:
+    """Return True if effective Git config can vary across worktrees sharing common_dir.
+
+    With GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null, linked worktrees sharing a
+    common_dir share identical effective remotes unless `config.worktree` exists,
+    `extensions.worktreeConfig` is set, `[include]`/`[includeIf]` is present, or reading
+    `<common_dir>/config` fails or exceeds _CONFIG_MAX_BYTES.
+    """
+    wt_cfgs, wt_scan_ok = _worktree_config_paths(common_dir)
+    if not wt_scan_ok or wt_cfgs:
+        return True
+    cfg = Path(common_dir) / 'config'
+    try:
+        if not cfg.is_file():
+            return True
+    except OSError:
+        return True
+    raw, truncated = _read_bounded_bytes(cfg, _CONFIG_MAX_BYTES)
+    if raw is None or truncated:
+        return True
+    return bool(_WORKTREE_VARYING_CONFIG_RE.search(raw.decode('utf-8', errors='replace')))
+
+
 def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = None) -> tuple[bool, bool]:
     """Detect partial-clone (promisor) and shallow Git repositories without spawning git.
 
-    Returns (is_partial, is_shallow). Fails closed (is_partial=True) if config exceeds
-    _CONFIG_MAX_BYTES or cannot be read.
+    Returns (is_partial, is_shallow). Fails closed (is_partial=True) if any config file
+    (shared `config` or any main/linked `config.worktree`) exceeds _CONFIG_MAX_BYTES or
+    cannot be read.
     """
     cdir = Path(common_dir)
     is_partial = False
@@ -486,15 +617,23 @@ def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = N
         is_partial = True
 
     if not is_partial:
-        cfg_paths = [cdir / 'config']
-        if repo_root is not None:
-            gitdir = _resolve_linked_gitdir(repo_root)
-            if gitdir is not None:
-                try:
-                    if (gitdir / 'config.worktree').is_file():
-                        cfg_paths.append(gitdir / 'config.worktree')
-                except OSError:
+        wt_cfgs, wt_scan_ok = _worktree_config_paths(common_dir)
+        if not wt_scan_ok:
+            is_partial = True
+        cfg_paths: list[Path] = [cdir / 'config', *wt_cfgs]
+        if not is_partial and repo_root is not None:
+            dotgit = repo_root / '.git'
+            try:
+                is_dotgit_file = dotgit.is_file()
+            except OSError:
+                is_partial = True
+                is_dotgit_file = False
+            if is_dotgit_file:
+                gitdir = _resolve_linked_gitdir(repo_root)
+                if gitdir is None:
                     is_partial = True
+                elif (gitdir / 'config.worktree') not in cfg_paths:
+                    cfg_paths.append(gitdir / 'config.worktree')
         if not is_partial:
             for cfg in cfg_paths:
                 try:
@@ -595,7 +734,7 @@ class ProjectGitIndex:
         self._failed_commits: set[tuple[str, str]] = set()
         self._common_dir_cache: dict[str, str] = {}
         self._repo_cdir_cache: dict[str, str] = {}
-        self._common_dir_completeness: dict[str, tuple[bool, bool]] = {}
+        self._repo_completeness: dict[str, tuple[bool, bool]] = {}
         self._url_to_projects: dict[str, set[str]] = {}
         self.last_evidence_unavailable: bool = False
 
@@ -608,7 +747,8 @@ class ProjectGitIndex:
 
         self._remotes_loaded = False
         self._loaded_projects: set[str] = set()
-        self._common_dir_remotes: dict[str, _RemoteUrlSet] = {}
+        self._remote_cache: dict[tuple[str, str], _RemoteUrlSet] = {}
+        self._common_dir_varies: dict[str, bool] = {}
         for pid, project in (catalog.projects or {}).items():
             snap = self.snapshots.get(pid) or {}
             root = Path(project.root).resolve()
@@ -670,10 +810,17 @@ class ProjectGitIndex:
         if incomplete_pids:
             for pid in incomplete_pids:
                 self._loaded_projects.discard(pid)
-                for cdir in self._projects[pid].get('common_dirs') or ():
-                    cached = self._common_dir_remotes.get(cdir)
+                for repo in self._projects[pid].get('git_repos') or ():
+                    rkey = ('repo', str(repo))
+                    cached = self._remote_cache.get(rkey)
                     if cached is not None and not getattr(cached, 'complete', True):
-                        self._common_dir_remotes.pop(cdir, None)
+                        self._remote_cache.pop(rkey, None)
+                for cdir in self._projects[pid].get('common_dirs') or ():
+                    self._common_dir_varies.pop(cdir, None)
+                    ckey = ('common', cdir)
+                    cached = self._remote_cache.get(ckey)
+                    if cached is not None and not getattr(cached, 'complete', True):
+                        self._remote_cache.pop(ckey, None)
             self._remotes_loaded = False
 
     def _repo_common_dir(self, repo: Path) -> str:
@@ -706,10 +853,11 @@ class ProjectGitIndex:
         cdir = self._repo_common_dir(repo)
         if not cdir:
             return False, False
-        res = self._common_dir_completeness.get(cdir)
+        rkey = str(repo)
+        res = self._repo_completeness.get(rkey)
         if res is None:
             res = _inspect_common_dir_completeness(cdir, repo_root=repo)
-            self._common_dir_completeness[cdir] = res
+            self._repo_completeness[rkey] = res
         return res
 
     def ensure_git_metadata_loaded_iter(self):
@@ -720,35 +868,66 @@ class ProjectGitIndex:
                 continue
             remotes: set[str] = set()
             common_dirs: set[str] = set()
+            covered_gitdirs: set[str] = set()
             has_partial_or_shallow = False
             metadata_incomplete = False
             for repo in info['git_repos']:
+                rkey = str(repo)
                 cdir = yield from self._repo_common_dir_iter(repo)
                 if cdir:
                     common_dirs.add(cdir)
                     is_partial, is_shallow = self._store_completeness(repo)
                     if is_partial or is_shallow:
                         has_partial_or_shallow = True
-                    cached_urls = self._common_dir_remotes.get(cdir)
-                    if cached_urls is None:
-                        if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
-                            cached_urls = yield from _git_remote_urls_iter(repo)
-                        else:
-                            cached_urls = _git_remote_urls(repo)
-                        self._common_dir_remotes[cdir] = cached_urls
-                    repo_urls = cached_urls
                 else:
                     metadata_incomplete = True
+                gdir = _gitdir_for_repo(repo)
+                if gdir:
+                    covered_gitdirs.add(gdir)
+                else:
+                    metadata_incomplete = True
+                # Deduplicate `git remote -v` by common_dir ONLY when `<common_dir>/config`
+                # cannot vary across worktrees (no `config.worktree`, no `worktreeConfig`,
+                # no `[include]`/`[includeIf]`, and readable within cap). Otherwise inventory
+                # effective remotes per checkout so worktree-specific config is never hidden.
+                if cdir:
+                    varies = self._common_dir_varies.get(cdir)
+                    if varies is None:
+                        varies = _common_dir_may_vary_by_worktree(cdir)
+                        self._common_dir_varies[cdir] = varies
+                    cache_key = ('repo', rkey) if varies else ('common', cdir)
+                else:
+                    cache_key = ('repo', rkey)
+                repo_urls = self._remote_cache.get(cache_key)
+                if repo_urls is None:
                     if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
                         repo_urls = yield from _git_remote_urls_iter(repo)
                     else:
                         repo_urls = _git_remote_urls(repo)
+                    self._remote_cache[cache_key] = repo_urls
                 if not getattr(repo_urls, 'complete', True):
                     metadata_incomplete = True
                 for url in repo_urls:
                     remotes.add(url)
                     self._url_to_projects.setdefault(url, set()).add(pid)
                 yield {'phase': 'scanning'}
+            # If any worktree under a project's common_dir has a `config.worktree` whose
+            # checkout was not inventoried above (e.g., unregistered or excluded worktree),
+            # fail closed on completeness so uninspected checkout-specific remotes cannot
+            # weaken cross-project disjointness checks.
+            for cdir in common_dirs:
+                wt_cfgs, wt_scan_ok = _worktree_config_paths(cdir)
+                if not wt_scan_ok:
+                    metadata_incomplete = True
+                    continue
+                for wt_cfg in wt_cfgs:
+                    try:
+                        wt_gdir = str(wt_cfg.parent.resolve())
+                    except OSError:
+                        metadata_incomplete = True
+                        continue
+                    if wt_gdir not in covered_gitdirs:
+                        metadata_incomplete = True
             info['remotes'] = frozenset(remotes)
             info['common_dirs'] = frozenset(common_dirs)
             info['has_partial_or_shallow'] = has_partial_or_shallow

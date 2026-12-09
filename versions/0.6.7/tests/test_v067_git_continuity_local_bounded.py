@@ -979,10 +979,76 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 b"bad9\thttps://github.com/org/repo.git?x=1 (fetch)\n"
                 b"bad10\thttps://github.com/org/../repo.git (fetch)\n"
                 b"bad11\t/tmp/repo\xe2\x80\xa8line (fetch) [blob:none]\n"
-                b"bad12\tnot-a-valid-record-without-suffix\n",
+                b"bad12\tnot-a-valid-record-without-suffix\n"
+                b"bad13\t https://github.com/org/leading-space.git (fetch)\n"
+                b"bad14\thttps://github.com/org/trailing-space.git  (fetch)\n"
+                b"bad15\thttps://github.com/org/bare-query.git? (fetch)\n"
+                b"bad16\thttps://github.com/org/bare-frag.git# (fetch)\n"
+                b"bad17\thttps://github.com/org/ctrl\x07char.git (fetch)\n"
+                b"bad18\thttps://github.com/org/invalid\xffutf8.git (fetch)\n"
+                b"bad19\tssh://git@[fe80::1%en0]/org/scoped.git (fetch)\n"
+                b"bad20\tssh://git@[fe80::1%25en0]/org/scoped25.git (fetch)\n"
+                b"bad21\thttps://github.com:/org/empty-port.git (fetch)\n"
+                b"bad22\thttps://github.com:0/org/zero-port.git (fetch)\n"
+                b"bad23\thttps://github.com//org/double-slash.git (fetch)\n",
             )
             self.assertFalse(malformed.complete)
             self.assertEqual(malformed, frozenset({"github.com/example/valid"}))
+
+            # Verify every R6 P2 malformed spelling individually rejects with complete=False
+            for bad_url in (
+                " https://github.com/org/repo.git",
+                "https://github.com/org/repo.git ",
+                "https://github.com/org/repo.git?",
+                "https://github.com/org/repo.git#",
+                "git@github.com:org/repo.git?",
+                "git@github.com:org/repo.git#",
+                "https://github.com/org/\x07repo.git",
+                "https://github.com/org/\x7frepo.git",
+                "ssh://git@[fe80::1%en0]/org/repo.git",
+                "ssh://git@[fe80::1%25en0]/org/repo.git",
+                "git@[fe80::1%en0]:org/repo.git",
+                "https://github.com:/org/repo.git",
+                "https://github.com:0/org/repo.git",
+                "https://@github.com/org/repo.git",
+                "https://github.com//org/repo.git",
+                "https://github.com/org/repo.git//",
+            ):
+                self.assertEqual(gc.normalize_git_url(bad_url), "", f"Must reject malformed URL: {bad_url!r}")
+            self.assertFalse(gc._parse_remote_v_output(full_net, 0, b"bad\thttps://github.com/a/\xffb.git (fetch)\n").complete)
+
+            # 5. R6 P1 regression: linked worktree with `extensions.worktreeConfig=true` adding a
+            # checkout-specific local/file:// remote (or config.worktree promisor setting) MUST NOT
+            # be hidden by main checkout's cached remote/completeness entry!
+            wt_cfg_main = root / "wtcfg-main"
+            _init_repo(wt_cfg_main, remote_url="https://github.com/example/wtcfg-repo.git")
+            wt_cfg_linked = root / "wtcfg-linked"
+            _git(wt_cfg_main, "worktree", "add", "-q", "-b", "wtcfg-branch", str(wt_cfg_linked))
+            _git(wt_cfg_main, "config", "extensions.worktreeConfig", "true")
+            _git(wt_cfg_linked, "config", "--worktree", "remote.localwt.url", bare_a.as_uri())
+            _git(wt_cfg_linked, "config", "--worktree", "remote.localwt.fetch", "+refs/heads/*:refs/remotes/localwt/*")
+            _git(wt_cfg_linked, "config", "--worktree", "remote.localwt.promisor", "true")
+            main_rem = gc._git_remote_urls(wt_cfg_main)
+            linked_rem = gc._git_remote_urls(wt_cfg_linked)
+            self.assertTrue(main_rem.complete)
+            self.assertFalse(linked_rem.complete)
+            cat_wtcfg = Catalog([
+                Project(id="full-a", name="A", root=full_net),
+                Project(id="wtcfg", name="WtCfg", root=wt_cfg_main),
+            ])
+            idx_wtcfg = ProjectGitIndex(cat_wtcfg, cat_wtcfg.repositories.discover_all())
+            idx_wtcfg._ensure_git_metadata_loaded()
+            self.assertTrue(idx_wtcfg._projects["wtcfg"]["metadata_incomplete"])
+            self.assertTrue(idx_wtcfg._projects["wtcfg"]["has_partial_or_shallow"])
+            self.assertTrue(idx_wtcfg._partial_repo_may_share_history("full-a", "wtcfg"))
+            self.assertIsNone(idx_wtcfg.match_by_git_continuity(str(root / "gone-wtcfg"), (), (c1_a,), project_id="full-a"))
+            self.assertTrue(idx_wtcfg.last_evidence_unavailable)
+            # Even when the linked worktree is absent from snapshots, uninventoried config.worktree fails closed!
+            idx_wtcfg_unlisted = ProjectGitIndex(cat_wtcfg, {})
+            idx_wtcfg_unlisted._ensure_git_metadata_loaded()
+            self.assertTrue(idx_wtcfg_unlisted._projects["wtcfg"]["metadata_incomplete"])
+            self.assertTrue(idx_wtcfg_unlisted._projects["wtcfg"]["has_partial_or_shallow"])
+            self.assertTrue(idx_wtcfg_unlisted._partial_repo_may_share_history("full-a", "wtcfg"))
             self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

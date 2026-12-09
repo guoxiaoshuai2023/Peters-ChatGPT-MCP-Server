@@ -1,0 +1,998 @@
+"""Objective Git & path continuity for moved worktrees and deleted subdirectories (v0.6.7).
+
+Strictly respects:
+- Authorized project scope (revoked projects are never indexed or matched).
+- Explicit project `exclude` rules (excluded subtrees are NEVER rescued by continuity).
+- Live unrelated repositories (a live directory belonging to another git repo is never matched).
+- Strictly local-only, bounded, cooperative Git inspection (never triggers promisor lazy fetch
+  or network I/O, never falls back to unbounded sequential subprocess storms, and never conflates
+  unavailable/partial Git evidence with definitive commit absence).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import selectors
+import subprocess
+import time
+from urllib.parse import urlsplit
+
+from .catalog import path_excluded
+
+
+_HEX_SHA = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
+_SCP_GIT = re.compile(r'^(?:[^@\s]+@)?([^:/\s]+):(.+)$')
+_PARTIAL_CONFIG_RE = re.compile(
+    r'^\s*(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
+    re.IGNORECASE | re.MULTILINE,
+)
+_GIT_LOCAL_FLAGS = (
+    '--no-pager',
+    '--no-lazy-fetch',
+    '--no-optional-locks',
+    '-c', 'core.fsmonitor=false',
+    '-c', f'core.hooksPath={os.devnull}',
+    '-c', 'maintenance.auto=false',
+    '-c', 'gc.auto=0',
+)
+_GIT_LOCAL_MAX_SECONDS = 1.8
+_GIT_POLL_SECONDS = 0.15
+_GIT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_COMMIT_BATCH_CHUNK_SIZE = 64
+
+
+class _RemoteUrlSet(frozenset):
+    """frozenset of normalized remote URLs carrying completeness & raw identity metadata."""
+
+    def __new__(cls, iterable=(), *, complete: bool = True, raw_urls: frozenset[str] | None = None):
+        obj = super().__new__(cls, iterable)
+        obj.complete = complete
+        obj.raw_urls = raw_urls if raw_urls is not None else frozenset(f'net:{u}' for u in obj)
+        return obj
+
+
+def _git_local_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env.update(
+        GIT_CONFIG_NOSYSTEM='1',
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_OPTIONAL_LOCKS='0',
+        GIT_TERMINAL_PROMPT='0',
+        GIT_ATTR_NOSYSTEM='1',
+        LC_ALL='C',
+    )
+    return env
+
+
+def _run_git_local_iter(
+    repo_root: Path,
+    args: tuple[str, ...],
+    *,
+    stdin_bytes: bytes | None = None,
+    max_seconds: float = _GIT_LOCAL_MAX_SECONDS,
+    poll_seconds: float = _GIT_POLL_SECONDS,
+):
+    """Run one hardened local-only git subprocess with cooperative heartbeat yields.
+
+    Returns (returncode, stdout_bytes), or (None, None) on timeout, OSError, or oversized output.
+    Always cleans up pipes, selector, and child process on exit or generator close.
+    """
+    deadline = time.monotonic() + max(0.05, float(max_seconds))
+    cmd = ['git', *_GIT_LOCAL_FLAGS, '-C', str(repo_root), *args]
+    proc = None
+    sel = None
+    stdin_open = False
+    stdout_open = False
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_git_local_env(),
+        )
+        sel = selectors.DefaultSelector()
+        out_buf = bytearray()
+        write_view = None
+        written = 0
+
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            sel.register(proc.stdout, selectors.EVENT_READ, data='stdout')
+            stdout_open = True
+
+        if stdin_bytes is not None and proc.stdin is not None:
+            if not stdin_bytes:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                os.set_blocking(proc.stdin.fileno(), False)
+                sel.register(proc.stdin, selectors.EVENT_WRITE, data='stdin')
+                stdin_open = True
+                write_view = memoryview(stdin_bytes)
+
+        last_yield = time.monotonic()
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None
+            events = sel.select(timeout=min(poll_seconds, remaining))
+            for key, _ in events:
+                if key.data == 'stdin' and stdin_open and proc.stdin is not None:
+                    try:
+                        n = os.write(proc.stdin.fileno(), write_view[written:])
+                    except BlockingIOError:
+                        continue
+                    except (BrokenPipeError, OSError):
+                        try:
+                            sel.unregister(proc.stdin)
+                        except (KeyError, ValueError):
+                            pass
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        stdin_open = False
+                        continue
+                    written += n
+                    if written >= len(stdin_bytes):
+                        try:
+                            sel.unregister(proc.stdin)
+                        except (KeyError, ValueError):
+                            pass
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        stdin_open = False
+                elif key.data == 'stdout' and stdout_open and proc.stdout is not None:
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        try:
+                            sel.unregister(proc.stdout)
+                        except (KeyError, ValueError):
+                            pass
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                        stdout_open = False
+                        continue
+                    if not chunk:
+                        try:
+                            sel.unregister(proc.stdout)
+                        except (KeyError, ValueError):
+                            pass
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                        stdout_open = False
+                    else:
+                        out_buf.extend(chunk)
+                        if len(out_buf) > _GIT_MAX_OUTPUT_BYTES:
+                            return None, None
+            now = time.monotonic()
+            if sel.get_map() and now - last_yield >= poll_seconds:
+                last_yield = now
+                yield {'phase': 'scanning'}
+
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None
+            try:
+                proc.wait(timeout=min(poll_seconds, remaining))
+            except subprocess.TimeoutExpired:
+                yield {'phase': 'scanning'}
+
+        return proc.returncode, bytes(out_buf)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
+        if proc is not None:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.5)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+
+def _run_git_local(
+    repo_root: Path,
+    args: tuple[str, ...],
+    *,
+    stdin_bytes: bytes | None = None,
+    max_seconds: float = _GIT_LOCAL_MAX_SECONDS,
+) -> tuple[int | None, bytes | None]:
+    gen = _run_git_local_iter(repo_root, args, stdin_bytes=stdin_bytes, max_seconds=max_seconds)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as done:
+            return done.value
+
+
+def normalize_git_url(raw: str | None) -> str:
+    """Normalize HTTPS / SSH / SCP git remote URLs to a canonical host/path string."""
+    if not isinstance(raw, str):
+        return ''
+    text = raw.strip()
+    if not text:
+        return ''
+    if '://' in text:
+        parts = urlsplit(text)
+        host = (parts.hostname or '').casefold()
+        path = (parts.path or '').strip('/')
+    else:
+        match = _SCP_GIT.fullmatch(text)
+        if not match:
+            return ''
+        host = match.group(1).casefold()
+        path = match.group(2).strip('/')
+    if not host or not path:
+        return ''
+    if path.endswith('.git'):
+        path = path[:-4]
+    path = path.strip('/')
+    if not path:
+        return ''
+    return f'{host}/{path}'
+
+
+def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = None) -> str:
+    """Internal remote identity normalization including file:// and local paths."""
+    norm = normalize_git_url(raw)
+    if norm:
+        return f'net:{norm}'
+    if not isinstance(raw, str):
+        return ''
+    text = raw.strip()
+    if not text:
+        return ''
+    local_target = ''
+    if text.startswith('file://'):
+        parts = urlsplit(text)
+        local_target = parts.path or ''
+    elif '://' not in text and (text.startswith('/') or text.startswith('./') or text.startswith('../')):
+        local_target = text
+    if not local_target:
+        return ''
+    try:
+        candidate = Path(local_target)
+        if not candidate.is_absolute() and repo_root is not None:
+            candidate = repo_root / candidate
+        resolved = str(candidate.resolve()) if candidate.exists() else os.path.normpath(str(candidate))
+    except OSError:
+        resolved = os.path.normpath(local_target)
+    if resolved.endswith('.git') and len(resolved) > 4:
+        resolved = resolved[:-4]
+    resolved = resolved.rstrip('/')
+    return f'file:{resolved}' if resolved else ''
+
+
+def _git_remote_urls(repo_root: Path) -> _RemoteUrlSet:
+    rc, raw = _run_git_local(repo_root, ('remote', '-v'))
+    if rc != 0 or raw is None:
+        return _RemoteUrlSet((), complete=False, raw_urls=frozenset())
+    urls = set()
+    raw_ids = set()
+    for line in raw.decode('utf-8', errors='replace').splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            norm = normalize_git_url(parts[1])
+            if norm:
+                urls.add(norm)
+            raw_id = _normalize_raw_remote_identity(parts[1], repo_root=repo_root)
+            if raw_id:
+                raw_ids.add(raw_id)
+    return _RemoteUrlSet(urls, complete=True, raw_urls=frozenset(raw_ids))
+
+
+def _resolve_linked_gitdir(repo_root: Path) -> Path | None:
+    """Resolve .git pointer file to its gitdir Path without spawning git."""
+    dotgit = repo_root / '.git'
+    try:
+        if not dotgit.is_file():
+            return None
+        raw = dotgit.read_bytes()[:4097]
+    except OSError:
+        return None
+    if len(raw) > 4096 or b'\0' in raw:
+        return None
+    text = raw.decode('utf-8', errors='replace').rstrip('\r\n')
+    if not text.startswith('gitdir: ') or '\n' in text:
+        return None
+    target = Path(text[8:])
+    try:
+        return (target if target.is_absolute() else (repo_root / target)).resolve()
+    except OSError:
+        return None
+
+
+def _fast_git_common_dir(path: Path) -> str:
+    """Resolve git common dir directly from .git layout without spawning a subprocess."""
+    dotgit = path / '.git'
+    try:
+        if dotgit.is_dir():
+            gitdir = dotgit.resolve()
+        elif dotgit.is_file():
+            gitdir = _resolve_linked_gitdir(path)
+            if gitdir is None:
+                return ''
+        else:
+            return ''
+        commondir_file = gitdir / 'commondir'
+        if commondir_file.is_file():
+            raw = commondir_file.read_bytes()[:4097]
+            if len(raw) <= 4096 and b'\0' not in raw:
+                rel = raw.decode('utf-8', errors='replace').strip()
+                if rel and '\n' not in rel:
+                    p = Path(rel)
+                    cdir = (p if p.is_absolute() else (gitdir / p)).resolve()
+                else:
+                    cdir = gitdir
+            else:
+                cdir = gitdir
+        else:
+            cdir = gitdir
+        if (cdir / 'HEAD').exists() or (cdir / 'objects').is_dir():
+            return str(cdir)
+    except OSError:
+        return ''
+    return ''
+
+
+def _git_common_dir(path: Path) -> str:
+    fast = _fast_git_common_dir(path)
+    if fast:
+        return fast
+    rc, raw = _run_git_local(path, ('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    if rc != 0 or raw is None:
+        return ''
+    out = raw.decode('utf-8', errors='replace').strip()
+    if not out:
+        return ''
+    try:
+        return str(Path(out).resolve())
+    except OSError:
+        return ''
+
+
+def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = None) -> tuple[bool, bool]:
+    """Detect partial-clone (promisor) and shallow Git repositories without spawning git.
+
+    Returns (is_partial, is_shallow). Fails closed (is_partial=True) if config cannot be read.
+    """
+    cdir = Path(common_dir)
+    is_partial = False
+    is_shallow = False
+    try:
+        shallow = cdir / 'shallow'
+        if shallow.is_file() and shallow.stat().st_size > 0:
+            is_shallow = True
+    except OSError:
+        is_shallow = True
+
+    pack_dir = cdir / 'objects' / 'pack'
+    try:
+        if pack_dir.is_dir():
+            with os.scandir(pack_dir) as it:
+                for entry in it:
+                    if entry.name.endswith('.promisor'):
+                        is_partial = True
+                        break
+    except OSError:
+        is_partial = True
+
+    if not is_partial:
+        cfg_paths = [cdir / 'config']
+        if repo_root is not None:
+            gitdir = _resolve_linked_gitdir(repo_root)
+            if gitdir is not None and (gitdir / 'config.worktree').is_file():
+                cfg_paths.append(gitdir / 'config.worktree')
+        for cfg in cfg_paths:
+            try:
+                if cfg.is_file():
+                    raw = cfg.read_bytes()[:1024 * 1024]
+                    if _PARTIAL_CONFIG_RE.search(raw.decode('utf-8', errors='replace')):
+                        is_partial = True
+                        break
+            except OSError:
+                is_partial = True
+                break
+    return is_partial, is_shallow
+
+
+def _parse_batch_check_line(sha: str, line: str) -> bool | None:
+    stripped = line.strip()
+    if stripped == 'commit':
+        return True
+    if stripped == f'{sha}^{{commit}} missing' or stripped.endswith(' missing'):
+        return False
+    if stripped in {'blob', 'tree', 'tag'}:
+        return False
+    return None
+
+
+def _git_has_commits_batch_iter(
+    repo_root: Path,
+    shas: list[str],
+    *,
+    max_seconds: float = _GIT_LOCAL_MAX_SECONDS,
+):
+    """Cooperatively batch-check commit SHAs locally via git --no-lazy-fetch cat-file.
+
+    Returns dict[sha, bool | None]:
+      True  -> commit object exists locally
+      False -> definitively absent from local object store (rc=0, missing)
+      None  -> check failed, timed out, or returned malformed output (evidence unavailable)
+
+    Never triggers network lazy-fetch and NEVER falls back to sequential per-SHA subprocesses.
+    """
+    valid = [s for s in shas if _HEX_SHA.fullmatch(s)]
+    if not valid:
+        return {}
+    results: dict[str, bool | None] = {}
+    for idx in range(0, len(valid), _COMMIT_BATCH_CHUNK_SIZE):
+        batch = valid[idx:idx + _COMMIT_BATCH_CHUNK_SIZE]
+        payload = ''.join(f'{sha}^{{commit}}\n' for sha in batch).encode('ascii')
+        rc, raw = yield from _run_git_local_iter(
+            repo_root,
+            ('cat-file', '--batch-check=%(objecttype)'),
+            stdin_bytes=payload,
+            max_seconds=max_seconds,
+        )
+        lines = raw.decode('utf-8', errors='replace').splitlines() if (rc == 0 and raw is not None) else []
+        if rc == 0 and len(lines) == len(batch):
+            for sha, line in zip(batch, lines):
+                results[sha] = _parse_batch_check_line(sha, line)
+            yield {'phase': 'scanning'}
+            continue
+        # Fail fast for this repo without sequential amplification: mark batch + remaining unknown.
+        for sha in valid[idx:]:
+            results[sha] = None
+        yield {'phase': 'scanning'}
+        break
+    return results
+
+
+def _git_has_commits_batch(repo_root: Path, shas: list[str]) -> dict[str, bool | None]:
+    """Batch-check multiple commit SHAs locally in bounded git cat-file --batch-check chunks."""
+    gen = _git_has_commits_batch_iter(repo_root, shas)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as done:
+            return done.value
+
+
+def _git_has_commit(repo_root: Path, sha: str) -> bool | None:
+    if not _HEX_SHA.fullmatch(sha):
+        return False
+    return _git_has_commits_batch(repo_root, [sha]).get(sha)
+
+
+class ProjectGitIndex:
+    """Request-local index of authorized project roots, exclusions, aliases, and Git identities."""
+
+    def __init__(self, catalog, snapshots, path_aliases=()):
+        self.catalog = catalog
+        self.snapshots = snapshots or {}
+        self._projects: dict[str, dict] = {}
+        self._commit_cache: dict[tuple[str, str], bool] = {}
+        self._failed_stores: set[str] = set()
+        self._failed_commits: set[tuple[str, str]] = set()
+        self._common_dir_cache: dict[str, str] = {}
+        self._repo_cdir_cache: dict[str, str] = {}
+        self._common_dir_completeness: dict[str, tuple[bool, bool]] = {}
+        self._url_to_projects: dict[str, set[str]] = {}
+        self.last_evidence_unavailable: bool = False
+
+        aliases_by_project: dict[str, list[Path]] = {}
+        for alias in path_aliases or ():
+            pid = alias.get('project_id')
+            old_root = alias.get('old_root')
+            if isinstance(pid, str) and isinstance(old_root, str) and old_root.startswith('/'):
+                aliases_by_project.setdefault(pid, []).append(Path(os.path.normpath(old_root)))
+
+        self._remotes_loaded = False
+        self._loaded_projects: set[str] = set()
+        self._common_dir_remotes: dict[str, _RemoteUrlSet] = {}
+        for pid, project in (catalog.projects or {}).items():
+            snap = self.snapshots.get(pid) or {}
+            root = Path(project.root).resolve()
+            excludes = tuple(getattr(project, 'exclude', ()) or ())
+            git_repos: list[Path] = []
+            seen_repo: set[str] = set()
+
+            def _add_repo(candidate: Path):
+                try:
+                    resolved = candidate.resolve()
+                except OSError:
+                    return
+                key = str(resolved)
+                if key in seen_repo or not resolved.is_dir():
+                    return
+                if not (resolved / '.git').exists():
+                    return
+                seen_repo.add(key)
+                git_repos.append(resolved)
+
+            for wt in snap.get('worktrees', ()):
+                if wt.get('state') == 'valid' and wt.get('root'):
+                    _add_repo(Path(wt['root']))
+            _add_repo(root)
+            try:
+                for child in root.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        if not path_excluded((child.name,), excludes):
+                            _add_repo(child)
+                        elif any(p.startswith('!') for p in excludes):
+                            for pat in excludes:
+                                if pat.startswith('!'):
+                                    rel_parts = tuple(p for p in pat[1:].split('/') if p)
+                                    if rel_parts and rel_parts[0].casefold() == child.name.casefold():
+                                        target = root.joinpath(*rel_parts)
+                                        if target.is_dir() and not path_excluded(rel_parts, excludes):
+                                            _add_repo(target)
+            except OSError:
+                pass
+
+            self._projects[pid] = {
+                'root': root,
+                'excludes': excludes,
+                'aliases': tuple(aliases_by_project.get(pid, ())),
+                'git_repos': tuple(git_repos),
+                'remotes': frozenset(),
+                'raw_remotes': frozenset(),
+                'common_dirs': frozenset(),
+                'has_partial_or_shallow': False,
+                'metadata_incomplete': False,
+                'repository_id': snap.get('repository_id'),
+            }
+
+    def reset_transient_failures(self):
+        """Clear request-local transient Git failures when reusing a scope-cached index."""
+        self._failed_stores.clear()
+        self._failed_commits.clear()
+        self.last_evidence_unavailable = False
+        incomplete_pids = [pid for pid, info in self._projects.items() if info.get('metadata_incomplete')]
+        if incomplete_pids:
+            for pid in incomplete_pids:
+                self._loaded_projects.discard(pid)
+                for cdir in self._projects[pid].get('common_dirs') or ():
+                    cached = self._common_dir_remotes.get(cdir)
+                    if cached is not None and not getattr(cached, 'complete', True):
+                        self._common_dir_remotes.pop(cdir, None)
+            self._remotes_loaded = False
+
+    def _repo_common_dir(self, repo: Path) -> str:
+        rkey = str(repo)
+        cdir = self._repo_cdir_cache.get(rkey)
+        if cdir is None:
+            cdir = _git_common_dir(repo)
+            self._repo_cdir_cache[rkey] = cdir
+        return cdir
+
+    def _repo_store_key(self, repo: Path) -> str:
+        return self._repo_common_dir(repo) or str(repo)
+
+    def _store_completeness(self, repo: Path) -> tuple[bool, bool]:
+        cdir = self._repo_common_dir(repo)
+        if not cdir:
+            return False, False
+        res = self._common_dir_completeness.get(cdir)
+        if res is None:
+            res = _inspect_common_dir_completeness(cdir, repo_root=repo)
+            self._common_dir_completeness[cdir] = res
+        return res
+
+    def ensure_git_metadata_loaded_iter(self):
+        if self._remotes_loaded:
+            return
+        for pid, info in self._projects.items():
+            if pid in self._loaded_projects:
+                continue
+            remotes: set[str] = set()
+            raw_remotes: set[str] = set()
+            common_dirs: set[str] = set()
+            has_partial_or_shallow = False
+            metadata_incomplete = False
+            for repo in info['git_repos']:
+                cdir = self._repo_common_dir(repo)
+                if cdir:
+                    common_dirs.add(cdir)
+                    is_partial, is_shallow = self._store_completeness(repo)
+                    if is_partial or is_shallow:
+                        has_partial_or_shallow = True
+                    cached_urls = self._common_dir_remotes.get(cdir)
+                    if cached_urls is None:
+                        cached_urls = _git_remote_urls(repo)
+                        self._common_dir_remotes[cdir] = cached_urls
+                    repo_urls = cached_urls
+                else:
+                    metadata_incomplete = True
+                    repo_urls = _git_remote_urls(repo)
+                if not getattr(repo_urls, 'complete', True):
+                    metadata_incomplete = True
+                for url in repo_urls:
+                    remotes.add(url)
+                    self._url_to_projects.setdefault(url, set()).add(pid)
+                raw_ids = getattr(repo_urls, 'raw_urls', None)
+                if raw_ids is not None:
+                    raw_remotes.update(raw_ids)
+                else:
+                    raw_remotes.update(f'net:{u}' for u in repo_urls)
+                yield {'phase': 'scanning'}
+            info['remotes'] = frozenset(remotes)
+            info['raw_remotes'] = frozenset(raw_remotes)
+            info['common_dirs'] = frozenset(common_dirs)
+            info['has_partial_or_shallow'] = has_partial_or_shallow
+            info['metadata_incomplete'] = metadata_incomplete
+            self._loaded_projects.add(pid)
+        self._remotes_loaded = True
+
+    def _ensure_git_metadata_loaded(self):
+        if self._remotes_loaded:
+            return
+        for _ in self.ensure_git_metadata_loaded_iter():
+            pass
+
+    def is_explicitly_excluded(self, cwd: str | None) -> bool:
+        if not isinstance(cwd, str) or not cwd.startswith('/'):
+            return False
+        norm = Path(os.path.normpath(cwd))
+        for info in self._projects.values():
+            excludes = info['excludes']
+            if not excludes:
+                continue
+            for base in (info['root'], *info['aliases']):
+                try:
+                    rel = norm.relative_to(base)
+                except ValueError:
+                    continue
+                if rel.parts and path_excluded(rel.parts, excludes):
+                    return True
+        return False
+
+    def match_deleted_or_alias_subdir(self, cwd: str | None, *, project_id: str = '') -> dict | None:
+        """Match a deleted/moved subdir or alias path lexically inside an authorized project root.
+
+        Always resolves uniqueness across ALL authorized projects first before comparing with project_id.
+        """
+        if not isinstance(cwd, str) or not cwd.startswith('/'):
+            return None
+        if self.is_explicitly_excluded(cwd):
+            return None
+        norm = Path(os.path.normpath(cwd))
+        matches = []
+        for pid, info in self._projects.items():
+            for is_alias, base in [(False, info['root']), *[(True, a) for a in info['aliases']]]:
+                try:
+                    rel = norm.relative_to(base)
+                except ValueError:
+                    continue
+                if rel.parts and path_excluded(rel.parts, info['excludes']):
+                    continue
+                if not is_alias:
+                    # Only apply deleted-subdir continuity when the path does NOT currently exist
+                    # on disk (never override live symlink escapes or live foreign nested repos!).
+                    if norm.exists() or norm.is_symlink():
+                        continue
+                    # Walk existing ancestors to ensure no symlink escapes outside the authorized root.
+                    probe = norm
+                    escaped = False
+                    while probe != base and probe != probe.parent:
+                        if probe.exists() or probe.is_symlink():
+                            try:
+                                if probe.is_symlink():
+                                    escaped = True
+                                    break
+                                resolved = probe.resolve()
+                                resolved.relative_to(base)
+                            except (OSError, ValueError):
+                                escaped = True
+                            break
+                        probe = probe.parent
+                    if escaped:
+                        continue
+                matches.append((len(base.parts), pid, info, is_alias))
+        if not matches:
+            return None
+        # Prefer deepest matching project root across ALL authorized projects.
+        matches.sort(key=lambda x: x[0], reverse=True)
+        top_depth = matches[0][0]
+        top_pids = {m[1] for m in matches if m[0] == top_depth}
+        if len(top_pids) != 1:
+            return None
+        _, pid, info, is_alias = matches[0]
+        if project_id and pid != project_id:
+            return None
+        return {
+            'state': 'matched',
+            'project_id': pid,
+            'worktree_id': 'main',
+            'root': str(info['root']),
+            'repository_id': info['repository_id'],
+            'reason': 'path_alias_continuity' if is_alias else 'project_subdir_continuity',
+        }
+
+    def _live_common_dir(self, cwd: str) -> str:
+        if cwd not in self._common_dir_cache:
+            p = Path(cwd)
+            self._common_dir_cache[cwd] = _git_common_dir(p) if p.is_dir() else ''
+        return self._common_dir_cache[cwd]
+
+    def _record_batch_results(self, store_key: str, batch_res: dict[str, bool | None]):
+        for sha, present in batch_res.items():
+            if present is None:
+                self._failed_stores.add(store_key)
+                self._failed_commits.add((store_key, sha))
+            else:
+                self._commit_cache[(store_key, sha)] = bool(present)
+
+    def _lookup_commit(self, repo: Path, sha: str) -> bool | None:
+        store_key = self._repo_store_key(repo)
+        ckey = (store_key, sha)
+        if ckey in self._commit_cache:
+            return self._commit_cache[ckey]
+        if store_key in self._failed_stores or ckey in self._failed_commits:
+            return None
+        res = _git_has_commit(repo, sha)
+        if res is None:
+            self._failed_stores.add(store_key)
+            self._failed_commits.add(ckey)
+            return None
+        self._commit_cache[ckey] = bool(res)
+        return bool(res)
+
+    def prefetch_commits_iter(self, shas):
+        """Pre-warm commit existence cache via bounded local-only batch checks deduplicated by common_dir."""
+        clean = list(dict.fromkeys(
+            s.strip() for s in (shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())
+        ))
+        if not clean:
+            return
+        seen_stores: set[str] = set()
+        for info in self._projects.values():
+            for repo in info['git_repos']:
+                store_key = self._repo_store_key(repo)
+                if store_key in seen_stores or store_key in self._failed_stores:
+                    continue
+                seen_stores.add(store_key)
+                missing = [
+                    sha for sha in clean
+                    if (store_key, sha) not in self._commit_cache
+                    and (store_key, sha) not in self._failed_commits
+                ]
+                if not missing:
+                    continue
+                batch_res = yield from _git_has_commits_batch_iter(repo, missing)
+                self._record_batch_results(store_key, batch_res)
+
+    def prefetch_commits(self, shas):
+        for _ in self.prefetch_commits_iter(shas):
+            pass
+
+    def _partial_repo_may_share_history(self, winner_pid: str, other_pid: str) -> bool:
+        winner = self._projects[winner_pid]
+        other = self._projects[other_pid]
+        if winner.get('metadata_incomplete') or other.get('metadata_incomplete'):
+            return True
+        if winner['common_dirs'] & other['common_dirs']:
+            return True
+        other_raw = other.get('raw_remotes') or frozenset()
+        winner_raw = winner.get('raw_remotes') or frozenset()
+        if not other_raw:
+            return True
+        if winner_raw and (winner_raw & other_raw):
+            return True
+        winner_paths = {
+            str(winner['root']),
+            *(str(r) for r in winner['git_repos']),
+            *winner['common_dirs'],
+        }
+        for ident in other_raw:
+            if ident.startswith('file:'):
+                target = ident[5:]
+                if target in winner_paths or any(target.startswith(p.rstrip('/') + '/') for p in winner_paths):
+                    return True
+        return False
+
+    def match_by_git_continuity(
+        self,
+        cwd: str | None,
+        git_origin_urls=(),
+        git_shas=(),
+        *,
+        project_id: str = '',
+    ) -> dict | None:
+        """Match a migrated/pruned worktree thread via objective Git repo identity.
+
+        Always evaluates uniqueness across ALL registered authorized projects first so
+        cross-project shared commits, shared remotes, or unavailable/ambiguous partial-clone
+        evidence fail closed rather than being narrowed away by an expected project_id.
+        Sets self.last_evidence_unavailable=True whenever unavailable or partial/shallow local
+        Git evidence prevented proving coverage/uniqueness for the requested scope.
+        """
+        self.last_evidence_unavailable = False
+        if self.is_explicitly_excluded(cwd):
+            return None
+        self._ensure_git_metadata_loaded()
+
+        # Guard: if cwd currently exists on disk (or is a symlink), Git continuity ONLY
+        # applies when cwd itself belongs to a live checkout sharing common_dirs with the
+        # candidate project. Never match a live unrelated git repo, live non-git directory,
+        # or live symlink escape via historical Git continuity.
+        cwd_path = Path(cwd) if isinstance(cwd, str) and cwd.startswith('/') else None
+        cwd_exists = bool(cwd_path is not None and (cwd_path.exists() or cwd_path.is_symlink()))
+        live_cdir = self._live_common_dir(cwd) if (cwd_exists and not cwd_path.is_symlink()) else ''
+        if cwd_exists and not any(live_cdir and live_cdir in info['common_dirs'] for info in self._projects.values()):
+            return None
+
+        def _allowed_for_cwd(pid: str) -> bool:
+            if not cwd_exists:
+                return True
+            info = self._projects[pid]
+            return bool(live_cdir and live_cdir in info['common_dirs'])
+
+        allowed_pids = [pid for pid in self._projects if _allowed_for_cwd(pid)]
+        if not allowed_pids:
+            return None
+
+        norm_urls = list(dict.fromkeys(
+            norm for raw in (git_origin_urls or ()) if (norm := normalize_git_url(raw))
+        ))
+
+        # Evaluate ALL commit and remote observations across ALL authorized projects before
+        # deciding attribution. Any ambiguity, contradiction, or unavailable cross-project
+        # verification fails closed irrespective of input order or expected project_id.
+        observed_commit_pids: set[str] = set()
+        clean_shas = list(dict.fromkeys(
+            s.strip() for s in (git_shas or ()) if isinstance(s, str) and _HEX_SHA.fullmatch(s.strip())
+        ))
+        if len(clean_shas) > 1:
+            seen_stores: set[str] = set()
+            for pid in allowed_pids:
+                for repo in self._projects[pid]['git_repos']:
+                    store_key = self._repo_store_key(repo)
+                    if store_key in seen_stores or store_key in self._failed_stores:
+                        continue
+                    seen_stores.add(store_key)
+                    missing = [
+                        sha for sha in clean_shas
+                        if (store_key, sha) not in self._commit_cache
+                        and (store_key, sha) not in self._failed_commits
+                    ]
+                    if len(missing) > 1:
+                        self._record_batch_results(store_key, _git_has_commits_batch(repo, missing))
+
+        any_unknown_during_sha = False
+        any_relevant_unavailable = False
+        relevant_pids = [project_id] if (project_id and project_id in allowed_pids) else allowed_pids
+
+        for sha in clean_shas:
+            matched_pids: list[str] = []
+            unknown_pids: list[str] = []
+            partial_unmatched_pids: list[str] = []
+            for pid in allowed_pids:
+                info = self._projects[pid]
+                has_true = False
+                has_unknown = False
+                has_partial = False
+                for repo in info['git_repos']:
+                    val = self._lookup_commit(repo, sha)
+                    if val is True:
+                        has_true = True
+                        break
+                    if val is None:
+                        has_unknown = True
+                    else:
+                        is_partial, is_shallow = self._store_completeness(repo)
+                        if is_partial or is_shallow:
+                            has_partial = True
+                if has_true:
+                    matched_pids.append(pid)
+                elif has_unknown:
+                    unknown_pids.append(pid)
+                elif has_partial:
+                    partial_unmatched_pids.append(pid)
+
+            if unknown_pids:
+                any_unknown_during_sha = True
+
+            if len(matched_pids) > 1:
+                # Commit exists locally in multiple authorized projects -> genuinely ambiguous; fail closed!
+                return None
+            if len(matched_pids) == 1:
+                winner = matched_pids[0]
+                if unknown_pids:
+                    # Another authorized project failed local Git inspection -> cannot prove uniqueness.
+                    if not project_id or project_id == winner or project_id in unknown_pids:
+                        self.last_evidence_unavailable = True
+                    return None
+                for other_pid in partial_unmatched_pids:
+                    if self._partial_repo_may_share_history(winner, other_pid):
+                        if not project_id or project_id in (winner, other_pid):
+                            self.last_evidence_unavailable = True
+                        return None
+                observed_commit_pids.add(winner)
+            else:
+                for rpid in relevant_pids:
+                    if rpid in unknown_pids:
+                        any_relevant_unavailable = True
+                    elif rpid in partial_unmatched_pids:
+                        rinfo = self._projects[rpid]
+                        ruled_out_by_remote = bool(
+                            norm_urls
+                            and rinfo['remotes']
+                            and not rinfo.get('metadata_incomplete')
+                            and not (set(norm_urls) & rinfo['remotes'])
+                        )
+                        if not ruled_out_by_remote:
+                            any_relevant_unavailable = True
+
+        if len(observed_commit_pids) > 1:
+            return None
+
+        any_metadata_incomplete = any(self._projects[pid].get('metadata_incomplete') for pid in allowed_pids)
+        observed_url_pids: set[str] = set()
+        for norm in norm_urls:
+            candidates = [pid for pid in self._url_to_projects.get(norm, ()) if _allowed_for_cwd(pid)]
+            if len(candidates) > 1:
+                if any_relevant_unavailable:
+                    self.last_evidence_unavailable = True
+                return None
+            if len(candidates) == 1:
+                if any_metadata_incomplete:
+                    self.last_evidence_unavailable = True
+                    return None
+                observed_url_pids.add(candidates[0])
+        if len(observed_url_pids) > 1:
+            return None
+
+        if observed_url_pids and not observed_commit_pids and any_unknown_during_sha:
+            # Commit verification failed on an authorized repository -> cannot rule out conflict.
+            self.last_evidence_unavailable = True
+            return None
+
+        reconciled = observed_commit_pids | observed_url_pids
+        if len(reconciled) != 1:
+            if any_relevant_unavailable:
+                self.last_evidence_unavailable = True
+            return None
+        pid = next(iter(reconciled))
+        if project_id and pid != project_id:
+            return None
+        info = self._projects[pid]
+        return {
+            'state': 'matched',
+            'project_id': pid,
+            'worktree_id': 'migrated-worktree',
+            'root': str(info['root']),
+            'repository_id': info['repository_id'],
+            'reason': 'git_commit_continuity' if observed_commit_pids else 'git_origin_continuity',
+        }

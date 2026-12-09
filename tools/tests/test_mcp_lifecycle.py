@@ -3648,6 +3648,161 @@ class McpLifecycleTests(unittest.TestCase):
             self.assertTrue(r_v1["history_notes"]["codex"]["bounded_timeout"], r_v1)
             self.assertFalse(r_v1["history_notes"]["codex"]["coverage_complete"], r_v1)
 
+    def test_upgrade_uses_live_pre_security_digest_not_stale_cached_snapshot(self) -> None:
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        prof = json.loads(profile_path.read_text(encoding="utf-8"))
+        snap_path = Path(prof["state_dir"]) / "hosts" / prof["host_id"] / "snapshot.json"
+        cached_snap = json.loads(snap_path.read_bytes())
+        stale_sec_digest = (cached_snap.get("policy") or {}).get("host_security_boundary_digest")
+        self.assertIsNotNone(stale_sec_digest)
+
+        # Simulate normal engineering activity AFTER the last ops refresh: a linked git worktree
+        # is added to authorized repo `alpha`, legitimately changing the live
+        # host_security_boundary_digest while cached snapshot.json remains stale.
+        alpha_root = self.root / "chaos-workspaces" / "alpha"
+        wt_after = self.root / "chaos-workspaces" / "alpha-wt-after-refresh"
+        subprocess.run(
+            ["git", "-C", str(alpha_root), "worktree", "add", "-q", "-b", "wt-after-refresh", str(wt_after)],
+            check=True, capture_output=True,
+        )
+
+        live_pre = lc._compute_live_security_snapshot(prof, skip_live_service_checks=True)
+        live_sec_digest = (live_pre.get("policy") or {}).get("host_security_boundary_digest")
+        self.assertIsNotNone(live_sec_digest)
+        self.assertNotEqual(live_sec_digest, stale_sec_digest, "Added git worktree must change live security digest")
+        # Confirm cached snapshot.json is still stale before upgrade starts
+        self.assertEqual(
+            (json.loads(snap_path.read_bytes()).get("policy") or {}).get("host_security_boundary_digest"),
+            stale_sec_digest,
+        )
+
+        runtime_current = base_dir / "runtime" / "current"
+        svc = _FakeServiceController(
+            initial_runtime_dir=runtime_current.resolve(),
+            origin_port=8766,
+            tunnel_pid=88802,
+        )
+        svc.bind_runtime_link(runtime_current)
+
+        # 1) --dry-run MUST NOT invoke _compute_live_security_snapshot at all
+        dry_args = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+            "--skip-git-sync", "--skip-external-https", "--dry-run", "--yes", "--json",
+        ])
+        with patch.object(lc, "_compute_live_security_snapshot", side_effect=AssertionError("dry-run must not run live security snapshot")):
+            dry_res = lc.cmd_upgrade(dry_args, service=svc)
+        self.assertTrue(dry_res["ok"], dry_res)
+
+        # 2) Real upgrade MUST compute live pre-cutover digest (skip_live_service_checks=True),
+        #    MUST NOT false-rollback against stale cached snapshot.json, and MUST bind the signed
+        #    Layer B attestation to the live digest so ops embeds it in one pass.
+        seen_skip_flags: list[bool] = []
+        orig_compute = lc._compute_live_security_snapshot
+
+        def _spy_compute(profile_arg: dict, *, skip_live_service_checks: bool = False) -> dict:
+            seen_skip_flags.append(skip_live_service_checks)
+            return orig_compute(profile_arg, skip_live_service_checks=skip_live_service_checks)
+
+        up_args = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        with patch.object(lc, "_compute_live_security_snapshot", side_effect=_spy_compute):
+            up_res = lc.cmd_upgrade(up_args, service=svc)
+        self.assertTrue(up_res["ok"], up_res)
+        self.assertEqual(seen_skip_flags, [True])
+        att_doc = json.loads(Path(up_res["attestation_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(att_doc["host_security_boundary_digest"], live_sec_digest)
+        post_snap = json.loads(snap_path.read_bytes())
+        self.assertEqual((post_snap.get("policy") or {}).get("host_security_boundary_digest"), live_sec_digest)
+        self.assertIsNotNone(post_snap.get("host_probe_attestation"))
+        self.assertEqual(post_snap["host_probe_attestation"]["host_security_boundary_digest"], live_sec_digest)
+
+        # 3) Genuine mid-upgrade security boundary mutation between preflight and ops_publish
+        #    MUST STILL fail closed and trigger automatic rollback!
+        orig_b2 = lc.run_probe_b2
+
+        def _mutate_workspace_mid_upgrade(*a, **kw):
+            res = orig_b2(*a, **kw)
+            wt_mid = self.root / "chaos-workspaces" / "alpha-wt-mid-upgrade"
+            subprocess.run(
+                ["git", "-C", str(alpha_root), "worktree", "add", "-q", "-b", "wt-mid-upgrade", str(wt_mid)],
+                check=True, capture_output=True,
+            )
+            return res
+
+        up_mut_args = lc.build_parser().parse_args([
+            "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+            "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+            "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+        ])
+        with patch.object(lc, "run_probe_b2", side_effect=_mutate_workspace_mid_upgrade):
+            mut_res = lc.cmd_upgrade(up_mut_args, service=svc)
+        self.assertFalse(mut_res["ok"], mut_res)
+        self.assertTrue(mut_res["auto_rolled_back"], mut_res)
+        self.assertTrue(mut_res["on_disk_restored"], mut_res)
+        self.assertIn("host_security_boundary_digest mutated unexpectedly", mut_res["error"])
+        self.assertEqual(
+            lc.verify_payload(runtime_current.resolve())["content_fingerprint"],
+            self.v067_tier0_manifest["content_fingerprint"],
+        )
+
+        # 4) Missing/invalid live pre-cutover security digest MUST fail closed BEFORE cutover
+        #    (no runtime switch, no restart, no preservation attestation or snapshot mutation).
+        restarts_before_missing = len(svc.restart_history)
+        snap_bytes_before_missing = snap_path.read_bytes()
+        probe_att_path = Path(prof["output_dir"]) / ".local-host-probe.json"
+        self.assertFalse(probe_att_path.exists())
+        for bad_pre in (None, "", "not-a-sha256"):
+            bad_pre_snap = {
+                "policy": {"host_security_boundary_digest": bad_pre, "v2_pointer_sha256": None},
+                "probe_error_code": "runtime_untrusted_for_probe",
+                "runtime": {"error_code": None},
+            }
+            with patch.object(lc, "_compute_live_security_snapshot", return_value=bad_pre_snap):
+                with self.assertRaises(RuntimeError) as ctx_bad_pre:
+                    lc.cmd_upgrade(up_mut_args, service=svc)
+            self.assertIn("Unable to establish live pre-cutover host_security_boundary_digest", str(ctx_bad_pre.exception))
+            self.assertEqual(len(svc.restart_history), restarts_before_missing)
+            self.assertEqual(
+                lc.verify_payload(runtime_current.resolve())["content_fingerprint"],
+                self.v067_tier0_manifest["content_fingerprint"],
+            )
+            self.assertFalse(probe_att_path.exists())
+            self.assertEqual(snap_path.read_bytes(), snap_bytes_before_missing)
+
+        # 5) Missing post-cutover host_security_boundary_digest when valid pre baseline exists
+        #    MUST also fail closed and auto-rollback.
+        orig_refresh = lc.call_ops_refresh
+        calls_seen = {"n": 0}
+
+        def _missing_post_digest_once(*a, **kw):
+            calls_seen["n"] += 1
+            res = orig_refresh(*a, **kw)
+            if calls_seen["n"] == 1:
+                mutated = dict(res)
+                snap_copy = dict(res.get("snapshot") or {})
+                pol_copy = dict(snap_copy.get("policy") or {})
+                pol_copy["host_security_boundary_digest"] = None
+                snap_copy["policy"] = pol_copy
+                mutated["snapshot"] = snap_copy
+                return mutated
+            return res
+
+        with patch.object(lc, "call_ops_refresh", side_effect=_missing_post_digest_once):
+            miss_post_res = lc.cmd_upgrade(up_mut_args, service=svc)
+        self.assertFalse(miss_post_res["ok"], miss_post_res)
+        self.assertTrue(miss_post_res["auto_rolled_back"], miss_post_res)
+        self.assertTrue(miss_post_res["on_disk_restored"], miss_post_res)
+        self.assertIn("host_security_boundary_digest mutated unexpectedly", miss_post_res["error"])
+        self.assertFalse(probe_att_path.exists())
+        self.assertEqual(
+            lc.verify_payload(runtime_current.resolve())["content_fingerprint"],
+            self.v067_tier0_manifest["content_fingerprint"],
+        )
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

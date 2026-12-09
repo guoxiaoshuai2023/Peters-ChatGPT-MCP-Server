@@ -192,7 +192,7 @@ jobs:
           for f in "$ACTIVE_DIR"/tests/test_*.py; do
             base="$(basename "$f" .py)"
             case "$base" in
-              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery)
+              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration)
                 continue
                 ;;
             esac
@@ -203,12 +203,15 @@ jobs:
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
           )
-          echo "Running ${#TARGETS[@]} deterministic unittest targets in parallel ($ACTIVE_DIR)..."
+          CI_WORKERS="$(python -c 'import os; print(max(1, min(3, (os.cpu_count() or 2) - 1)))')"
+          echo "Running ${#TARGETS[@]} deterministic unittest targets in parallel ($ACTIVE_DIR, workers=$CI_WORKERS)..."
           PYTHONDONTWRITEBYTECODE=1 python -B ops/parallel_unittest.py \
             --cwd "$ACTIVE_DIR" \
             --pythonpath ".:tests" \
-            --workers 4 \
+            --workers "$CI_WORKERS" \
             "${TARGETS[@]}"
+          echo "Running timing-sensitive test_history_integration standalone (zero parallel CPU contention)..."
+          (cd "$ACTIVE_DIR" && PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v test_history_integration)
 
       - name: Run independent ops & lifecycle CLI tests and validate RELEASES.json
         shell: bash

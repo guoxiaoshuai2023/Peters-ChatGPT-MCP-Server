@@ -2272,8 +2272,8 @@ def main():
     runtime_dir = Path(sys.argv[1]).resolve()
     server_argv = json.loads(sys.argv[2])
     per_source_timeout = float(sys.argv[3])
-    if not math.isfinite(per_source_timeout) or per_source_timeout <= 0.0:
-        raise ValueError(f"per_source_timeout must be a finite positive number, got {sys.argv[3]!r}")
+    if not math.isfinite(per_source_timeout) or per_source_timeout <= 0.0 or per_source_timeout > 600.0:
+        raise ValueError(f"per_source_timeout must be in (0, 600.0], got {sys.argv[3]!r}")
     sys.path.insert(0, str(runtime_dir))
     ns = _extract_args(server_argv)
 
@@ -3302,15 +3302,18 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
 
 DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S = 8.0
 BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER = 2.5
+MAX_PROBE_B1_SOURCE_TIMEOUT_S = 600.0
 
 
 def resolve_probe_b1_outer_timeout(eff_timeout: float) -> float:
-    """Compute a guaranteed-finite outer subprocess timeout for Probe B1."""
+    """Compute a guaranteed-finite, OS-poll-safe outer subprocess timeout for Probe B1."""
     if isinstance(eff_timeout, bool) or not isinstance(eff_timeout, (int, float)):
         raise ValueError(f"per_source_timeout must be a finite positive number, got {eff_timeout!r}")
     val = float(eff_timeout)
-    if not math.isfinite(val) or val <= 0.0:
-        raise ValueError(f"per_source_timeout must be a finite positive number, got {eff_timeout!r}")
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_PROBE_B1_SOURCE_TIMEOUT_S:
+        raise ValueError(
+            f"per_source_timeout must be a finite number in (0, {MAX_PROBE_B1_SOURCE_TIMEOUT_S}], got {eff_timeout!r}"
+        )
     outer = max(45.0, val * 4.0 + 30.0)
     if not math.isfinite(outer):
         raise ValueError(f"per_source_timeout overflows outer probe timeout: {eff_timeout!r}")
@@ -3321,15 +3324,18 @@ def resolve_probe_b1_source_timeout(per_source_timeout: float | None = None) -> 
     """Resolve effective per-source browse timeout for Probe B1 (Issue #38).
 
     Uses a bounded QoS-aware default (8.0s normal QoS, 20.0s under macOS Background QoS)
-    while honoring any finite positive explicit override whose derived outer timeout is
-    also finite, so invalid inputs fail upfront and tight stall tests remain deterministic.
+    while honoring any finite explicit override in (0, MAX_PROBE_B1_SOURCE_TIMEOUT_S],
+    rejecting invalid, non-finite, or PollSelector-overflowing values upfront before any
+    preview or filesystem write.
     """
     if per_source_timeout is not None:
         if isinstance(per_source_timeout, bool) or not isinstance(per_source_timeout, (int, float)):
             raise ValueError(f"per_source_timeout must be a finite positive number, got {per_source_timeout!r}")
         val = float(per_source_timeout)
-        if not math.isfinite(val) or val <= 0.0:
-            raise ValueError(f"per_source_timeout must be a finite positive number, got {per_source_timeout!r}")
+        if not math.isfinite(val) or val <= 0.0 or val > MAX_PROBE_B1_SOURCE_TIMEOUT_S:
+            raise ValueError(
+                f"per_source_timeout must be a finite number in (0, {MAX_PROBE_B1_SOURCE_TIMEOUT_S}], got {per_source_timeout!r}"
+            )
         resolve_probe_b1_outer_timeout(val)
         return val
     if detect_qos() == "background":

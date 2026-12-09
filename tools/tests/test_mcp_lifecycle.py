@@ -3474,13 +3474,14 @@ class McpLifecycleTests(unittest.TestCase):
             self.assertEqual(parsed.probe_source_timeout, 12.0)
 
     def test_issue38_r1_deadline_overrun_fail_closed_and_upfront_timeout_validation(self) -> None:
-        # 1. Upfront rejection of 0, negative, NaN, inf, -inf, bool, and outer-timeout overflow
-        for bad_val in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), 1e308, True, False):
+        # 1. Upfront rejection of 0, negative, NaN, inf, -inf, bool, PollSelector-overflowing, and >600s values
+        self.assertEqual(lc.resolve_probe_b1_source_timeout(lc.MAX_PROBE_B1_SOURCE_TIMEOUT_S), lc.MAX_PROBE_B1_SOURCE_TIMEOUT_S)
+        for bad_val in (0.0, -0.5, float("nan"), float("inf"), float("-inf"), 600.1, 1_000_000.0, 1e9, 1e100, 1e308, True, False):
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_val!r}"):
                 lc.resolve_probe_b1_source_timeout(bad_val)
 
         # CLI parser rejects all invalid values before any preview or filesystem write across all 4 subcommands
-        for bad_str in ("0", "-1", "nan", "inf", "-inf", "1e308"):
+        for bad_str in ("0", "-1", "nan", "inf", "-inf", "600.1", "1000000", "1e100", "1e308"):
             for argv in (
                 ["install", f"--probe-source-timeout={bad_str}", "--dry-run", "--yes"],
                 ["upgrade", "--profile", "/tmp/none.json", f"--probe-source-timeout={bad_str}", "--dry-run"],
@@ -3495,7 +3496,7 @@ class McpLifecycleTests(unittest.TestCase):
         fresh_base = self.root / "issue38-r1-invalid-install-base"
         fresh_la = self.root / "issue38-r1-invalid-la"
         releases_path = self._write_test_releases_json("0.6.6")
-        for bad_val in (0.0, float("nan"), float("inf"), 1e308):
+        for bad_val in (0.0, float("nan"), float("inf"), 1_000_000.0, 1e308):
             ns = lc.build_parser().parse_args([
                 "install", "--base-dir", str(fresh_base), "--launch-agents-dir", str(fresh_la),
                 "--releases", str(releases_path), "--version", "0.6.6",

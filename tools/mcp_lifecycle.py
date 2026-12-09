@@ -2383,11 +2383,15 @@ def main():
                 sha_checks.append({"project_id": pid, "path": None, "status": "no_eligible_sample", "sha256_ok": None})
 
         # 2. Bounded 1-thread/source read-only history projection + ACTUAL message-body scanning (P1-04)
+        # Issue #38: Pre-warm shared per-project `core._configuration()` scopes ONCE outside the
+        # per-source deadline loop so shared catalog/workspace/policy warmup is neither duplicated
+        # across sources nor charged against any individual source's browse budget.
         sources_checked = []
         redaction_leaks = 0
         total_scanned_bodies = 0
         history_notes = {}
         source_sample_states = {}
+        config_warmup_ms = 0.0
         if enabled_sources and projects:
             from peters_mcp.agent_history import AgentHistoryCore
             actor = secrets.token_hex(32)
@@ -2395,8 +2399,21 @@ def main():
             if mode == "v2" or policy.path is not None:
                 core = AgentHistoryCore(policy, catalog, legacy, secrets.token_bytes(32))
 
+            scope_by_proj = {}
+            scope_errors = {}
+            if core is not None:
+                warmup_t0 = time.monotonic()
+                for proj in projects:
+                    pid = proj["id"]
+                    try:
+                        scope_by_proj[pid] = core._configuration(pid, actor, "local")
+                    except AccessError as exc:
+                        scope_errors[pid] = exc
+                config_warmup_ms = round((time.monotonic() - warmup_t0) * 1000.0, 2)
+
             for source_id in enabled_sources:
-                src_deadline = time.monotonic() + per_source_timeout
+                src_t0 = time.monotonic()
+                src_deadline = src_t0 + per_source_timeout
                 sources_checked.append(source_id)
                 bodies_scanned = 0
                 timed_out = False
@@ -2444,8 +2461,17 @@ def main():
                         if time.monotonic() >= src_deadline:
                             timed_out = True
                             break
+                        pid = proj["id"]
+                        if pid in scope_errors:
+                            exc = scope_errors[pid]
+                            if exc.code not in ("unauthorized", "scope_revoked"):
+                                saw_unavailable = True
+                                report_warnings.add(str(exc.code or "access_error"))
+                            continue
+                        scope = scope_by_proj.get(pid)
+                        if scope is None:
+                            continue
                         try:
-                            scope = core._configuration(proj["id"], actor, "local")
                             sess, to1 = _drain_bounded(core._start_browse(scope, source_id, ""), src_deadline)
                             if to1 or sess is None:
                                 timed_out = True
@@ -2563,6 +2589,7 @@ def main():
                     "scanned_message_bodies": bodies_scanned,
                     "title_scanned": title_scanned,
                     "bounded_timeout": timed_out,
+                    "elapsed_ms": round((time.monotonic() - src_t0) * 1000.0, 2),
                     "coverage_complete": (not saw_unavailable and not timed_out and not report_warnings),
                     "warnings": sorted(report_warnings),
                     "unverified_project_candidates": unverified_candidates_total,
@@ -2807,6 +2834,8 @@ def main():
             "scanned_message_bodies": total_scanned_bodies,
             "redaction_leaks_found": redaction_leaks,
             "negative_checks_passed": sorted(negative_passed),
+            "config_warmup_ms": config_warmup_ms,
+            "per_source_timeout_s": per_source_timeout,
         }))
     finally:
         if exports is not None:
@@ -3247,14 +3276,36 @@ def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
         raise RuntimeError(f"probe_b2_unavailable:local_project_inventory_error:{exc}") from exc
 
 
+DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S = 8.0
+BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER = 2.5
+
+
+def resolve_probe_b1_source_timeout(per_source_timeout: float | None = None) -> float:
+    """Resolve effective per-source browse timeout for Probe B1 (Issue #38).
+
+    Uses a bounded QoS-aware default (8.0s normal QoS, 20.0s under macOS Background QoS)
+    while honoring any positive explicit override so tight stall tests remain deterministic.
+    """
+    if per_source_timeout is not None:
+        val = float(per_source_timeout)
+        if val <= 0.0:
+            raise ValueError(f"per_source_timeout must be > 0, got {per_source_timeout!r}")
+        return val
+    if detect_qos() == "background":
+        return DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S * BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER
+    return DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S
+
+
 def run_probe_b1(
     *,
     runtime_dir: Path,
     server_argv: list[str],
     python_bin: Path,
     env_overrides: dict[str, str] | None = None,
-    per_source_timeout: float = 1.5,
+    per_source_timeout: float | None = None,
 ) -> dict[str, Any]:
+    eff_timeout = resolve_probe_b1_source_timeout(per_source_timeout)
+    outer_timeout = max(45.0, eff_timeout * 4.0 + 30.0)
     proc = subprocess.run(
         [
             str(python_bin),
@@ -3263,13 +3314,13 @@ def run_probe_b1(
             _PROBE_B1_SCRIPT,
             str(runtime_dir.resolve()),
             json.dumps(server_argv),
-            str(per_source_timeout),
+            str(eff_timeout),
         ],
         cwd=str(runtime_dir.resolve()),
         capture_output=True,
         text=True,
         env=_py_env(env_overrides),
-        timeout=30,
+        timeout=outer_timeout,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"Probe B1 failed: {(proc.stderr or proc.stdout).strip()}")
@@ -4067,6 +4118,7 @@ def cmd_install(args: argparse.Namespace, *, service: ServiceController | None =
             server_argv=plist_doc["ProgramArguments"],
             python_bin=active_python,
             env_overrides=plist_env,
+            per_source_timeout=getattr(args, "probe_source_timeout", None),
         )
     with timing.phase("layer_b_probe_b2"):
         probe_b2 = run_probe_b2(
@@ -4804,6 +4856,7 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
                         server_argv=active_argv,
                         python_bin=new_python_bin,
                         env_overrides=plist_env,
+                        per_source_timeout=getattr(args, "probe_source_timeout", None),
                     )
                 # Immediate v2 policy pointer preservation assertion (zero redundant git scans!)
                 if pre_v2_pointer is not None and probe_b1.get("policy_digest") is not None:
@@ -5625,6 +5678,7 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                             server_argv=plist_doc["ProgramArguments"],
                             python_bin=py_path,
                             env_overrides=plist_env,
+                            per_source_timeout=getattr(args, "probe_source_timeout", None),
                         )
                     add_check(
                         "layer_b_probe_b1",
@@ -5797,6 +5851,7 @@ def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = 
                     server_argv=plist_doc["ProgramArguments"],
                     python_bin=py_path,
                     env_overrides=plist_env,
+                    per_source_timeout=getattr(args, "probe_source_timeout", None),
                 )
             add_check(
                 "layer_b_probe_b1",
@@ -6338,6 +6393,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-launchd", action="store_true", help="Stage plist without loading into launchd")
     p_inst.add_argument("--skip-venv", action="store_true", help="Reuse --python directly without creating .venv")
     p_inst.add_argument("--skip-external-https", action="store_true", help="Skip external Cloudflare HTTPS 401 probe")
+    p_inst.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_inst.add_argument("--offline", action="store_true", help="Build locally from git without GitHub Releases fetch")
     p_inst.add_argument("--dry-run", action="store_true")
     p_inst.add_argument("--json", action="store_true")
@@ -6354,6 +6410,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--offline", action="store_true", help="Skip GitHub Releases and build locally from git")
     p_up.add_argument("--skip-git-sync", action="store_true", help="Do not run git fetch before resolving")
     p_up.add_argument("--skip-external-https", action="store_true", help="Skip external Cloudflare HTTPS 401 probe")
+    p_up.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_up.add_argument("--skip-launchd", action="store_true", help="Sandbox mode without launchctl restart")
     p_up.add_argument("--force", action="store_true", help="Re-apply even if already on target fingerprint")
     p_up.add_argument("--yes", action="store_true")
@@ -6383,6 +6440,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--profile")
     p_doc.add_argument("--releases", help="Path to RELEASES.json")
     p_doc.add_argument("--deep", action="store_true", help="Also run Split Layer B probes (B1 + B2 + HTTPS)")
+    p_doc.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_doc.add_argument("--skip-external-https", action="store_true")
     p_doc.add_argument("--skip-launchd", action="store_true")
     p_doc.add_argument("--json", action="store_true")
@@ -6391,6 +6449,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Read-only payload, service binding, Split Layer B & HTTPS/OAuth verification")
     p_ver.add_argument("--profile", required=True)
     p_ver.add_argument("--releases", help="Path to RELEASES.json")
+    p_ver.add_argument("--probe-source-timeout", type=float, default=None, help="Override Probe B1 per-source browse timeout in seconds")
     p_ver.add_argument("--skip-external-https", action="store_true")
     p_ver.add_argument("--skip-launchd", action="store_true")
     p_ver.add_argument("--json", action="store_true")

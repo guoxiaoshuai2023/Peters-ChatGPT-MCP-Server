@@ -3298,6 +3298,181 @@ class McpLifecycleTests(unittest.TestCase):
                 lc._load_trusted_host_project_roots(v1_argv)
             self.assertIn("probe_b2_unavailable:directory_project_scan_budget_exceeded", str(c_cap.exception))
 
+    def test_issue38_probe_b1_large_codex_multi_worktree_and_qos_timeout_and_stall_fail_closed(self) -> None:
+        # 1. Unit verification of QoS-aware timeout resolver & validation
+        with patch.object(lc, "detect_qos", return_value="normal"):
+            self.assertEqual(lc.resolve_probe_b1_source_timeout(None), lc.DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S)
+            self.assertEqual(lc.resolve_probe_b1_source_timeout(3.25), 3.25)
+        with patch.object(lc, "detect_qos", return_value="background"):
+            self.assertEqual(
+                lc.resolve_probe_b1_source_timeout(None),
+                lc.DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S * lc.BG_QOS_PROBE_B1_TIMEOUT_MULTIPLIER,
+            )
+            self.assertEqual(lc.resolve_probe_b1_source_timeout(0.5), 0.5)
+        with self.assertRaises(ValueError):
+            lc.resolve_probe_b1_source_timeout(0.0)
+        with self.assertRaises(ValueError):
+            lc.resolve_probe_b1_source_timeout(-1.0)
+
+        # 2. Multi-worktree + 6,500-row Codex SQLite fixture (1,200 non-archived + 5,300 archived)
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = Path(profile["runtime_dir"]).resolve()
+        proj_dir = self.root / "chaos-workspaces" / "alpha"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+        codex_dir = base_dir / "private" / "history-sources" / "codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        (codex_dir / "sessions").mkdir(parents=True, exist_ok=True)
+
+        # Add linked worktrees on the authorized repo to mirror multi-worktree consumer hosts
+        for idx in range(4):
+            wt_dir = self.root / f"issue38-wt-{idx}"
+            subprocess.run(
+                ["git", "-C", str(proj_dir), "worktree", "add", "-q", "-b", f"issue38-wt-{idx}", str(wt_dir)],
+                check=True,
+            )
+
+        # Enable codex and codeg (2 enabled sources -> verify _configuration runs ONCE per project)
+        env = lc._py_env({"PYTHONPATH": str(runtime_dir)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))["document"]
+        show_doc["sources"]["codex"]["enabled"] = True
+        cg_dir = base_dir / "private" / "history-sources" / "codeg-issue38"
+        (cg_dir / "cache").mkdir(parents=True, exist_ok=True)
+        show_doc["sources"]["codeg"] = {
+            "adapter": "codeg",
+            "root": str(cg_dir),
+            "format": "0.45.0",
+            "enabled": True,
+            "instance_id": "probe-issue38-codeg",
+            "denied_threads": [],
+        }
+        mod_doc = self.root / "enable-codex-issue38.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(runtime_dir), env=env, text=True,
+        ))
+        prev_file = self.root / "enable-codex-issue38-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(runtime_dir), env=env, check=True, capture_output=True, text=True,
+        )
+
+        # Populate 6,500 rows (5,300 archived + 1,199 non-archived outside + 1 real authorized rollout)
+        synth_tid = "-".join(("44556677", "8899", "4aaa", "bbbb", "ccddeeff0011"))
+        rollout = codex_dir / "sessions" / f"rollout-issue38-{synth_tid}.jsonl"
+        ts = "2026-12-08T20:00:00+00:00"
+        rollout.write_text("\n".join([
+            json.dumps({"timestamp": ts, "type": "session_meta", "payload": {"id": synth_tid, "cwd": str(proj_dir.resolve()), "timestamp": ts}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Issue 38 large db user prompt"}]}}),
+            json.dumps({"timestamp": ts, "type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final", "content": [{"type": "output_text", "text": "Issue 38 large db assistant reply"}]}}),
+        ]) + "\n", encoding="utf-8")
+        db_path = codex_dir / "state_5.sqlite"
+        with sqlite3.connect(db_path) as db:
+            db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER)")
+            bulk_rows = []
+            for i in range(6499):
+                tid_i = f"{i:08x}-0000-4000-8000-{i:012x}"
+                archived_flag = 1 if i < 5300 else 0
+                bulk_rows.append((tid_i, str(codex_dir / "sessions" / f"rollout-other-{tid_i}.jsonl"), "/nonexistent/unrelated/project", f"Other thread {i}", 1000 + i, archived_flag))
+            bulk_rows.append((synth_tid, str(rollout), str(proj_dir.resolve()), "Issue 38 Target Thread", 999999, 0))
+            db.executemany("INSERT INTO threads VALUES (?,?,?,?,?,?)", bulk_rows)
+            db.commit()
+
+        # Default run_probe_b1 MUST pass cleanly with pre-warmed scopes & timing metadata
+        b1_res = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=dict(plist_doc.get("EnvironmentVariables") or {}),
+        )
+        self.assertTrue(b1_res["ok"], b1_res)
+        self.assertEqual(b1_res["source_sample_states"]["codex"], "inspected")
+        self.assertEqual(b1_res["redaction_leaks_found"], 0)
+        self.assertGreaterEqual(b1_res["scanned_message_bodies"], 2)
+        self.assertIn("config_warmup_ms", b1_res)
+        self.assertGreaterEqual(b1_res["config_warmup_ms"], 0.0)
+        self.assertIn("elapsed_ms", b1_res["history_notes"]["codex"])
+        self.assertGreaterEqual(b1_res["per_source_timeout_s"], lc.DEFAULT_PROBE_B1_SOURCE_TIMEOUT_S)
+
+        # 3. Verify slow startup (>1.5s old limit) passes under default budget, _configuration runs ONCE per project,
+        # and a genuinely stalled source still fails closed!
+        slow_site = self.root / "issue38-slow-site"
+        slow_site.mkdir(mode=0o700)
+        cfg_log_path = self.root / "issue38-cfg-calls.log"
+        (slow_site / "sitecustomize.py").write_text(
+            "import os, time\n"
+            "delay = float(os.environ.get('ISSUE38_START_BROWSE_DELAY_S', '0') or '0')\n"
+            "cfg_log = os.environ.get('ISSUE38_CFG_LOG', '')\n"
+            "if delay > 0 or cfg_log:\n"
+            "    import peters_mcp.agent_history as _ah\n"
+            "    _orig_cfg = _ah.AgentHistoryCore._configuration\n"
+            "    _orig_sb = _ah.AgentHistoryCore._start_browse\n"
+            "    def _wrapped_cfg(self, project, actor, policy_actor):\n"
+            "        if cfg_log:\n"
+            "            with open(cfg_log, 'a', encoding='utf-8') as fh:\n"
+            "                fh.write(f'{project}\\n')\n"
+            "        return _orig_cfg(self, project, actor, policy_actor)\n"
+            "    def _wrapped_sb(self, scope, name, agent):\n"
+            "        if name == 'codex' and delay > 0:\n"
+            "            step = 0.2\n"
+            "            rem = delay\n"
+            "            while rem > 0:\n"
+            "                time.sleep(min(step, rem))\n"
+            "                rem -= step\n"
+            "                yield {'phase': 'scanning'}\n"
+            "        return (yield from _orig_sb(self, scope, name, agent))\n"
+            "    _ah.AgentHistoryCore._configuration = _wrapped_cfg\n"
+            "    _ah.AgentHistoryCore._start_browse = _wrapped_sb\n",
+            encoding="utf-8",
+        )
+        base_env = dict(plist_doc.get("EnvironmentVariables") or {})
+        slow_env = {
+            **base_env,
+            "PYTHONPATH": f"{slow_site}{os.pathsep}{runtime_dir}",
+            "ISSUE38_START_BROWSE_DELAY_S": "1.8",
+            "ISSUE38_CFG_LOG": str(cfg_log_path),
+        }
+        b1_slow_ok = lc.run_probe_b1(
+            runtime_dir=runtime_dir,
+            server_argv=plist_doc["ProgramArguments"],
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=slow_env,
+        )
+        self.assertTrue(b1_slow_ok["ok"], b1_slow_ok)
+        self.assertEqual(b1_slow_ok["source_sample_states"]["codex"], "inspected")
+        self.assertGreaterEqual(len(b1_slow_ok["sources_checked"]), 2)
+        alpha_cfg_calls = [ln.strip() for ln in cfg_log_path.read_text(encoding="utf-8").splitlines() if ln.strip() == "alpha"]
+        self.assertEqual(alpha_cfg_calls, ["alpha"], f"Expected 1 _configuration call for 'alpha' across all sources, got {alpha_cfg_calls}")
+
+        # Genuinely stalled source exceeding explicit budget MUST still fail closed as timed_out (ok=False)!
+        stall_env = {**base_env, "PYTHONPATH": f"{slow_site}{os.pathsep}{runtime_dir}", "ISSUE38_START_BROWSE_DELAY_S": "2.0"}
+        with self.assertRaises(lc.ProbeB1Error) as c_stall:
+            lc.run_probe_b1(
+                runtime_dir=runtime_dir,
+                server_argv=plist_doc["ProgramArguments"],
+                python_bin=Path(profile["python_bin"]),
+                env_overrides=stall_env,
+                per_source_timeout=0.35,
+            )
+        self.assertFalse(c_stall.exception.result["ok"])
+        self.assertEqual(c_stall.exception.result["source_sample_states"]["codex"], "timed_out")
+
+        # Verify CLI parser accepts --probe-source-timeout on install/upgrade/doctor/verify
+        for subcmd, extra in (
+            ("install", ["--probe-source-timeout", "12.0"]),
+            ("upgrade", ["--profile", str(profile_path), "--probe-source-timeout", "12.0"]),
+            ("doctor", ["--profile", str(profile_path), "--deep", "--probe-source-timeout", "12.0"]),
+            ("verify", ["--profile", str(profile_path), "--probe-source-timeout", "12.0"]),
+        ):
+            parsed = lc.build_parser().parse_args([subcmd, *extra])
+            self.assertEqual(parsed.probe_source_timeout, 12.0)
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

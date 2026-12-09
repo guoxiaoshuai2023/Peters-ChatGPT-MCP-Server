@@ -397,7 +397,21 @@ class HistoryAccess:
         ]
         if not unresolved:
             return
+        if not shas and row is not None and isinstance(row.get("cwd"), str):
+            rcwd = row["cwd"]
+            if rcwd in unresolved and rcwd.startswith("/"):
+                rp = Path(rcwd)
+                if not rp.exists() and not rp.is_symlink():
+                    _, p_shas = self._peek_rollout_git(config, row, expected_cwd=rcwd)
+                    for psha in p_shas:
+                        if isinstance(psha, str) and psha.strip():
+                            shas.append(psha.strip())
         yield from git_index.ensure_git_metadata_loaded_iter()
+        for ucwd in unresolved:
+            if isinstance(ucwd, str) and ucwd.startswith("/"):
+                up = Path(ucwd)
+                if up.is_dir() and not up.is_symlink():
+                    yield from git_index.warm_live_common_dir_iter(ucwd)
         if shas:
             yield from git_index.prefetch_commits_iter(shas)
 
@@ -1228,6 +1242,8 @@ class HistoryAccess:
                 except AccessError:
                     anc_rows[anc_id] = None
             anc_row = anc_rows.get(anc_id)
+            if anc_row is not None:
+                yield from self._warm_git_continuity_iter(config, row=anc_row)
             if anc_row is None or not self._eligible(config, anc_row):
                 continue
             cutoff_key = (
@@ -1359,6 +1375,7 @@ class HistoryAccess:
                         raise AccessError('Fork ancestor metadata is unavailable.', code='association_unverified')
                     continue
                 if config['inherit'] and self.catalog and pid:
+                    yield from self._warm_git_continuity_iter(config, row=anc_row)
                     assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
                     if assoc['state'] != 'matched' or assoc['project_id'] != pid:
                         raise AccessError('Fork ancestor belongs to another or unverified project.', code='association_unverified')
@@ -1453,6 +1470,7 @@ class HistoryAccess:
                 incomplete_warning = 'inherited_prefix_unverified'
                 break
             if config['inherit'] and self.catalog and pid:
+                yield from self._warm_git_continuity_iter(config, row=anc_row)
                 assoc = self._associate(config, anc_row.get('cwd'), row=anc_row, project_id=pid)
                 if assoc['state'] != 'matched' or assoc['project_id'] != pid:
                     raise AccessError('Fork ancestor belongs to another or unverified project.', code='association_unverified')
@@ -1817,7 +1835,9 @@ class HistoryAccess:
         if (view=='turn') != bool(turn_id):
             raise AccessError('Supply turn_id only for view=turn.')
         rows=self._metadata(config,thread_id);row=rows.get(thread_id)
-        if row is None or not self._eligible(config,row):raise AccessError('Thread is not authorized.',code='unauthorized')
+        if row is None:raise AccessError('Thread is not authorized.',code='unauthorized')
+        yield from self._warm_git_continuity_iter(config,row=row)
+        if not self._eligible(config,row):raise AccessError('Thread is not authorized.',code='unauthorized')
         # Verify parameter-bound signatures after current association has been derived.
         yield from self._ensure_iter(config,row)
         grant,reason=self._derive(config,row)
@@ -1968,6 +1988,7 @@ class HistoryAccess:
             if project_id:
                 config['_query_project_id'] = project_id
             for row in candidates:
+                yield from self._warm_git_continuity_iter(config,row=row)
                 if not self._eligible(config,row):continue
                 begin=time.monotonic()
                 try:

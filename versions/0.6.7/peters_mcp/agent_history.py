@@ -457,6 +457,8 @@ class AgentHistoryCore:
     def _legacy_record(self, scope, native_id, *, codex_config=None, codex_row=None):
         config = codex_config if codex_config is not None else self._codex_config(scope)
         row = codex_row if codex_row is not None else self.legacy._metadata(config, thread_id=native_id).get(native_id)
+        if row is not None:
+            yield from self.legacy._warm_git_continuity_iter(config, row=row)
         if not self._codex_project_eligible(scope, config, row):
             raise _deny()
         projection, snapshot, grant = yield from self.legacy.transient_projection_iter(config, row)

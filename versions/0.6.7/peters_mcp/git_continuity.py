@@ -17,7 +17,7 @@ import re
 import selectors
 import subprocess
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .catalog import path_excluded
 
@@ -41,6 +41,24 @@ _GIT_LOCAL_MAX_SECONDS = 1.8
 _GIT_POLL_SECONDS = 0.15
 _GIT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _COMMIT_BATCH_CHUNK_SIZE = 64
+_POINTER_MAX_BYTES = 4096
+_CONFIG_MAX_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Read at most max_bytes from a regular file handle without loading oversized files.
+
+    Returns (data, False) when len(data) <= max_bytes, (None, True) when the file exceeds
+    max_bytes, and (None, False) when the file cannot be read.
+    """
+    try:
+        with path.open('rb') as fh:
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None, False
+    if len(data) > max_bytes:
+        return None, True
+    return data, False
 
 
 class _RemoteUrlSet(frozenset):
@@ -263,7 +281,7 @@ def normalize_git_url(raw: str | None) -> str:
 
 
 def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = None) -> str:
-    """Internal remote identity normalization including file:// and local paths."""
+    """Internal remote identity normalization including file:// and local paths with spaces."""
     norm = normalize_git_url(raw)
     if norm:
         return f'net:{norm}'
@@ -275,7 +293,7 @@ def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = Non
     local_target = ''
     if text.startswith('file://'):
         parts = urlsplit(text)
-        local_target = parts.path or ''
+        local_target = unquote(parts.path or '')
     elif '://' not in text and (text.startswith('/') or text.startswith('./') or text.startswith('../')):
         local_target = text
     if not local_target:
@@ -293,34 +311,63 @@ def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = Non
     return f'file:{resolved}' if resolved else ''
 
 
-def _git_remote_urls(repo_root: Path) -> _RemoteUrlSet:
-    rc, raw = _run_git_local(repo_root, ('remote', '-v'))
+def _parse_remote_v_line(line: str) -> str:
+    """Extract the complete remote URL from a `git remote -v` line without truncating spaces."""
+    tab = line.find('\t')
+    if tab < 0:
+        parts = line.split()
+        return parts[1] if len(parts) >= 2 else ''
+    rest = line[tab + 1:].strip()
+    if rest.endswith(')') and ' (' in rest:
+        rest = rest.rsplit(' (', 1)[0].strip()
+    return rest
+
+
+def _parse_remote_v_output(repo_root: Path, rc: int | None, raw: bytes | None) -> _RemoteUrlSet:
     if rc != 0 or raw is None:
         return _RemoteUrlSet((), complete=False, raw_urls=frozenset())
     urls = set()
     raw_ids = set()
     for line in raw.decode('utf-8', errors='replace').splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            norm = normalize_git_url(parts[1])
-            if norm:
-                urls.add(norm)
-            raw_id = _normalize_raw_remote_identity(parts[1], repo_root=repo_root)
-            if raw_id:
-                raw_ids.add(raw_id)
+        raw_url = _parse_remote_v_line(line)
+        if not raw_url:
+            continue
+        norm = normalize_git_url(raw_url)
+        if norm:
+            urls.add(norm)
+        raw_id = _normalize_raw_remote_identity(raw_url, repo_root=repo_root)
+        if raw_id:
+            raw_ids.add(raw_id)
     return _RemoteUrlSet(urls, complete=True, raw_urls=frozenset(raw_ids))
 
 
+def _git_remote_urls_iter(repo_root: Path):
+    rc, raw = yield from _run_git_local_iter(repo_root, ('remote', '-v'))
+    return _parse_remote_v_output(repo_root, rc, raw)
+
+
+def _git_remote_urls(repo_root: Path) -> _RemoteUrlSet:
+    gen = _git_remote_urls_iter(repo_root)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as done:
+            return done.value
+
+
+_DEFAULT_GIT_REMOTE_URLS = _git_remote_urls
+
+
 def _resolve_linked_gitdir(repo_root: Path) -> Path | None:
-    """Resolve .git pointer file to its gitdir Path without spawning git."""
+    """Resolve .git pointer file to its gitdir Path with strictly bounded handle reads."""
     dotgit = repo_root / '.git'
     try:
         if not dotgit.is_file():
             return None
-        raw = dotgit.read_bytes()[:4097]
     except OSError:
         return None
-    if len(raw) > 4096 or b'\0' in raw:
+    raw, _ = _read_bounded_bytes(dotgit, _POINTER_MAX_BYTES)
+    if raw is None or b'\0' in raw:
         return None
     text = raw.decode('utf-8', errors='replace').rstrip('\r\n')
     if not text.startswith('gitdir: ') or '\n' in text:
@@ -346,14 +393,13 @@ def _fast_git_common_dir(path: Path) -> str:
             return ''
         commondir_file = gitdir / 'commondir'
         if commondir_file.is_file():
-            raw = commondir_file.read_bytes()[:4097]
-            if len(raw) <= 4096 and b'\0' not in raw:
-                rel = raw.decode('utf-8', errors='replace').strip()
-                if rel and '\n' not in rel:
-                    p = Path(rel)
-                    cdir = (p if p.is_absolute() else (gitdir / p)).resolve()
-                else:
-                    cdir = gitdir
+            raw, _ = _read_bounded_bytes(commondir_file, _POINTER_MAX_BYTES)
+            if raw is None or b'\0' in raw:
+                return ''
+            rel = raw.decode('utf-8', errors='replace').strip()
+            if rel and '\n' not in rel:
+                p = Path(rel)
+                cdir = (p if p.is_absolute() else (gitdir / p)).resolve()
             else:
                 cdir = gitdir
         else:
@@ -365,11 +411,11 @@ def _fast_git_common_dir(path: Path) -> str:
     return ''
 
 
-def _git_common_dir(path: Path) -> str:
+def _git_common_dir_iter(path: Path):
     fast = _fast_git_common_dir(path)
     if fast:
         return fast
-    rc, raw = _run_git_local(path, ('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    rc, raw = yield from _run_git_local_iter(path, ('rev-parse', '--path-format=absolute', '--git-common-dir'))
     if rc != 0 or raw is None:
         return ''
     out = raw.decode('utf-8', errors='replace').strip()
@@ -381,10 +427,23 @@ def _git_common_dir(path: Path) -> str:
         return ''
 
 
+def _git_common_dir(path: Path) -> str:
+    gen = _git_common_dir_iter(path)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as done:
+            return done.value
+
+
+_DEFAULT_GIT_COMMON_DIR = _git_common_dir
+
+
 def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = None) -> tuple[bool, bool]:
     """Detect partial-clone (promisor) and shallow Git repositories without spawning git.
 
-    Returns (is_partial, is_shallow). Fails closed (is_partial=True) if config cannot be read.
+    Returns (is_partial, is_shallow). Fails closed (is_partial=True) if config exceeds
+    _CONFIG_MAX_BYTES or cannot be read.
     """
     cdir = Path(common_dir)
     is_partial = False
@@ -411,18 +470,28 @@ def _inspect_common_dir_completeness(common_dir: str, repo_root: Path | None = N
         cfg_paths = [cdir / 'config']
         if repo_root is not None:
             gitdir = _resolve_linked_gitdir(repo_root)
-            if gitdir is not None and (gitdir / 'config.worktree').is_file():
-                cfg_paths.append(gitdir / 'config.worktree')
-        for cfg in cfg_paths:
-            try:
-                if cfg.is_file():
-                    raw = cfg.read_bytes()[:1024 * 1024]
-                    if _PARTIAL_CONFIG_RE.search(raw.decode('utf-8', errors='replace')):
-                        is_partial = True
-                        break
-            except OSError:
-                is_partial = True
-                break
+            if gitdir is not None:
+                try:
+                    if (gitdir / 'config.worktree').is_file():
+                        cfg_paths.append(gitdir / 'config.worktree')
+                except OSError:
+                    is_partial = True
+        if not is_partial:
+            for cfg in cfg_paths:
+                try:
+                    exists = cfg.is_file()
+                except OSError:
+                    is_partial = True
+                    break
+                if not exists:
+                    continue
+                raw, truncated = _read_bounded_bytes(cfg, _CONFIG_MAX_BYTES)
+                if raw is None or truncated:
+                    is_partial = True
+                    break
+                if _PARTIAL_CONFIG_RE.search(raw.decode('utf-8', errors='replace')):
+                    is_partial = True
+                    break
     return is_partial, is_shallow
 
 
@@ -597,8 +666,23 @@ class ProjectGitIndex:
             self._repo_cdir_cache[rkey] = cdir
         return cdir
 
+    def _repo_common_dir_iter(self, repo: Path):
+        rkey = str(repo)
+        cdir = self._repo_cdir_cache.get(rkey)
+        if cdir is None:
+            if _git_common_dir is _DEFAULT_GIT_COMMON_DIR:
+                cdir = yield from _git_common_dir_iter(repo)
+            else:
+                cdir = _git_common_dir(repo)
+            self._repo_cdir_cache[rkey] = cdir
+        return cdir
+
     def _repo_store_key(self, repo: Path) -> str:
         return self._repo_common_dir(repo) or str(repo)
+
+    def _repo_store_key_iter(self, repo: Path):
+        cdir = yield from self._repo_common_dir_iter(repo)
+        return cdir or str(repo)
 
     def _store_completeness(self, repo: Path) -> tuple[bool, bool]:
         cdir = self._repo_common_dir(repo)
@@ -622,7 +706,7 @@ class ProjectGitIndex:
             has_partial_or_shallow = False
             metadata_incomplete = False
             for repo in info['git_repos']:
-                cdir = self._repo_common_dir(repo)
+                cdir = yield from self._repo_common_dir_iter(repo)
                 if cdir:
                     common_dirs.add(cdir)
                     is_partial, is_shallow = self._store_completeness(repo)
@@ -630,12 +714,18 @@ class ProjectGitIndex:
                         has_partial_or_shallow = True
                     cached_urls = self._common_dir_remotes.get(cdir)
                     if cached_urls is None:
-                        cached_urls = _git_remote_urls(repo)
+                        if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
+                            cached_urls = yield from _git_remote_urls_iter(repo)
+                        else:
+                            cached_urls = _git_remote_urls(repo)
                         self._common_dir_remotes[cdir] = cached_urls
                     repo_urls = cached_urls
                 else:
                     metadata_incomplete = True
-                    repo_urls = _git_remote_urls(repo)
+                    if _git_remote_urls is _DEFAULT_GIT_REMOTE_URLS:
+                        repo_urls = yield from _git_remote_urls_iter(repo)
+                    else:
+                        repo_urls = _git_remote_urls(repo)
                 if not getattr(repo_urls, 'complete', True):
                     metadata_incomplete = True
                 for url in repo_urls:
@@ -746,6 +836,20 @@ class ProjectGitIndex:
             self._common_dir_cache[cwd] = _git_common_dir(p) if p.is_dir() else ''
         return self._common_dir_cache[cwd]
 
+    def warm_live_common_dir_iter(self, cwd: str):
+        if cwd in self._common_dir_cache:
+            return self._common_dir_cache[cwd]
+        p = Path(cwd)
+        if not p.is_dir() or p.is_symlink():
+            self._common_dir_cache[cwd] = ''
+            return ''
+        if _git_common_dir is _DEFAULT_GIT_COMMON_DIR:
+            cdir = yield from _git_common_dir_iter(p)
+        else:
+            cdir = _git_common_dir(p)
+        self._common_dir_cache[cwd] = cdir
+        return cdir
+
     def _record_batch_results(self, store_key: str, batch_res: dict[str, bool | None]):
         for sha, present in batch_res.items():
             if present is None:
@@ -779,7 +883,7 @@ class ProjectGitIndex:
         seen_stores: set[str] = set()
         for info in self._projects.values():
             for repo in info['git_repos']:
-                store_key = self._repo_store_key(repo)
+                store_key = yield from self._repo_store_key_iter(repo)
                 if store_key in seen_stores or store_key in self._failed_stores:
                     continue
                 seen_stores.add(store_key)

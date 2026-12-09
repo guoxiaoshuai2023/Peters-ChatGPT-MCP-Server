@@ -634,6 +634,309 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 # Live Row + Deleted Subdir Row matched lexically; Denied and Excluded excluded; 0 git prefetch!
                 self.assertEqual(len(rows), 2)
 
+    def test_r1_cold_moved_thread_reads_propagate_heartbeats_for_slow_remote_and_cat_file(self):
+        with tempfile.TemporaryDirectory(prefix="v067-r1-cold-read-") as td:
+            root = Path(td).resolve()
+            real_git = shutil.which("git")
+            self.assertIsNotNone(real_git)
+
+            # Create 4 independent authorized Git repos; proj-0 has a real `git worktree move` thread.
+            repos = []
+            for idx in range(4):
+                r = root / f"repo-{idx}"
+                sha = _init_repo(r, remote_url=f"https://github.com/example/r1-repo-{idx}.git", filename=f"f{idx}.md")
+                repos.append((r, sha))
+            wt_old = root / "wt-original"
+            wt_new = root / "wt-moved"
+            _git(repos[0][0], "worktree", "add", "-q", "-b", "wt-move-branch", str(wt_old))
+            moved_sha = _git(wt_old, "rev-parse", "HEAD")
+
+            codex_home = root / "codex_home"
+            codex_home.mkdir()
+            moved_tid = str(uuid.uuid4())
+            _write_codex_thread(
+                codex_home,
+                moved_tid,
+                str(wt_old),
+                "Cold Moved Worktree Thread",
+                turns=2,
+                git_sha=moved_sha,
+                git_origin_url="",
+            )
+            # Perform real `git worktree move` so wt_old no longer exists on disk!
+            _git(repos[0][0], "worktree", "move", str(wt_old), str(wt_new))
+            self.assertFalse(wt_old.exists())
+
+            projects_doc = [
+                {"id": f"proj-{idx}", "name": f"P{idx}", "root": str(r)}
+                for idx, (r, _) in enumerate(repos)
+            ]
+            policy_path, _, _ = _setup_v2_policy(root, projects_doc, codex_home)
+
+            # Build a real wrapper `git` script that injects controlled local latency into
+            # `remote -v` or `cat-file` (each individually < 1.8s local cap, combined > 3.0s step_seconds).
+            shim_dir = root / "git-shim"
+            shim_dir.mkdir(mode=0o700)
+            git_wrapper = shim_dir / "git"
+            git_wrapper.write_text(
+                f"#!{sys.executable}\n"
+                "import os, subprocess, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "r_delay = float(os.environ.get('V067_R1_REMOTE_DELAY', '0') or '0')\n"
+                "c_delay = float(os.environ.get('V067_R1_CATFILE_DELAY', '0') or '0')\n"
+                "if r_delay > 0 and 'remote' in args and '-v' in args:\n"
+                "    time.sleep(r_delay)\n"
+                "elif c_delay > 0 and 'cat-file' in args:\n"
+                "    time.sleep(c_delay)\n"
+                f"os.execv({real_git!r}, [{real_git!r}, *args])\n",
+                encoding="utf-8",
+            )
+            git_wrapper.chmod(0o755)
+
+            # Discover canonical thread_ref cleanly first (normal speed) so cold read exercises
+            # an independently discovered unified thread_ref and legacy thread_id on fresh workers!
+            discover_script = root / "discover_ref.py"
+            discover_script.write_text(
+                "\n".join([
+                    "import json, sys",
+                    "from pathlib import Path",
+                    "from peters_mcp.agent_history_policy import AgentPolicy",
+                    "from peters_mcp.agent_history_service import AgentHistoryService",
+                    "from peters_mcp.catalog import Catalog",
+                    "from peters_mcp.history import HistoryAccess",
+                    "from peters_mcp.project_guard import local_tool_scope",
+                    "def main():",
+                    "    policy = AgentPolicy(Path(sys.argv[1]), mode='v2')",
+                    "    catalog = Catalog.from_policy(policy)",
+                    "    legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)",
+                    "    svc = AgentHistoryService(policy, legacy, local=True)",
+                    "    try:",
+                    "        with local_tool_scope(catalog):",
+                    "            res = svc.find_agent_threads(project_id='proj-0', query='', source_id='codex', limit=5)",
+                    "            while res.get('status') == 'processing':",
+                    "                res = svc.find_agent_threads(project_id='proj-0', query='', source_id='codex', limit=5, cursor=res['next_cursor'])",
+                    "            assert res['status'] == 'ready' and len(res['threads']) == 1, res",
+                    "            print(json.dumps({'thread_ref': res['threads'][0]['thread_ref'], 'key': svc.key.hex(), 'actor': svc.local_actor}))",
+                    "    finally:",
+                    "        svc.close()",
+                    "if __name__ == '__main__':",
+                    "    main()",
+                ]),
+                encoding="utf-8",
+            )
+            version_root = str(Path(__file__).resolve().parents[1])
+            base_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{version_root}:{version_root}/tests"}
+            dproc = subprocess.run(
+                [sys.executable, "-B", str(discover_script), str(policy_path)],
+                capture_output=True, text=True, env=base_env, timeout=45, check=True,
+            )
+            disc_out = json.loads(dproc.stdout.strip().splitlines()[-1])
+            thread_ref = disc_out["thread_ref"]
+            svc_key_hex = disc_out["key"]
+            svc_actor = disc_out["actor"]
+
+            cold_script = root / "cold_read.py"
+            cold_script.write_text(
+                "\n".join([
+                    "import json, sys",
+                    "from pathlib import Path",
+                    "from peters_mcp.agent_history_policy import AgentPolicy",
+                    "from peters_mcp.agent_history_service import AgentHistoryService",
+                    "from peters_mcp.catalog import Catalog",
+                    "from peters_mcp.history import HistoryAccess",
+                    "from peters_mcp.history_process import IsolatedHistory",
+                    "from peters_mcp.project_guard import local_tool_scope",
+                    "def main():",
+                    "    policy_path, tref, key_hex, local_actor, tid = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]",
+                    "    # 1. Cold unified read_agent_thread (fresh process + fresh worker + cold ProjectGitIndex)",
+                    "    p1 = AgentPolicy(policy_path, mode='v2')",
+                    "    c1 = Catalog.from_policy(p1)",
+                    "    l1 = HistoryAccess(None, tuple(c1.projects), c1, unified_policy=p1)",
+                    "    svc = AgentHistoryService(p1, l1, local=True)",
+                    "    svc.key = bytes.fromhex(key_hex)",
+                    "    svc.local_actor = local_actor",
+                    "    try:",
+                    "        with local_tool_scope(c1):",
+                    "            u = svc.read_agent_thread(thread_ref=tref, view='all', cursor='', limit=20, max_chars=20000)",
+                    "            while u.get('status') == 'processing':",
+                    "                u = svc.read_agent_thread(thread_ref=tref, view='all', cursor=u['next_cursor'], limit=20, max_chars=20000)",
+                    "            assert u['status'] == 'ready', u",
+                    "            assert len(u['entries']) == 4, u",
+                    "    finally:",
+                    "        svc.close()",
+                    "    # 2. Fresh cold legacy read_codex_thread",
+                    "    p2 = AgentPolicy(policy_path, mode='v2')",
+                    "    c2 = Catalog.from_policy(p2)",
+                    "    l2 = HistoryAccess(None, tuple(c2.projects), c2, unified_policy=p2)",
+                    "    worker = IsolatedHistory(l2, wait_seconds=4.0, step_seconds=3.0)",
+                    "    try:",
+                    "        with local_tool_scope(c2):",
+                    "            epoch = p2.snapshot()",
+                    "            r = worker._call('read_codex_thread', {",
+                    "                'thread_id': tid, 'cursor': '', 'limit': 20, 'max_chars': 20000,",
+                    "                'include_tool_refs': False, 'view': 'all', 'turn_id': '',",
+                    "                'actor': 'a'*64, 'policy_actor': 'local', 'policy_digest': epoch[1],",
+                    "            })",
+                    "            while r.get('status') == 'processing':",
+                    "                r = worker._call('read_codex_thread', {",
+                    "                    'thread_id': tid, 'cursor': r['next_cursor'], 'limit': 20, 'max_chars': 20000,",
+                    "                    'include_tool_refs': False, 'view': 'all', 'turn_id': '',",
+                    "                    'actor': 'a'*64, 'policy_actor': 'local', 'policy_digest': epoch[1],",
+                    "                })",
+                    "            assert r['status'] == 'ready', r",
+                    "            assert len(r['entries']) == 4, r",
+                    "    finally:",
+                    "        worker.close()",
+                    "    print(json.dumps({'ok': True}))",
+                    "if __name__ == '__main__':",
+                    "    main()",
+                ]),
+                encoding="utf-8",
+            )
+
+            for label, extra_env in (
+                ("slow_remote_v", {"V067_R1_REMOTE_DELAY": "1.1", "V067_R1_CATFILE_DELAY": "0"}),
+                ("slow_cat_file", {"V067_R1_REMOTE_DELAY": "0", "V067_R1_CATFILE_DELAY": "1.1"}),
+            ):
+                run_env = {
+                    **base_env,
+                    **extra_env,
+                    "PATH": f"{shim_dir}{os.pathsep}{base_env.get('PATH', '')}",
+                }
+                cmd = [sys.executable, "-B", str(cold_script), str(policy_path), thread_ref, svc_key_hex, svc_actor, moved_tid]
+                if sys.platform == "darwin" and Path("/usr/sbin/taskpolicy").exists():
+                    cmd = ["/usr/sbin/taskpolicy", "-b", *cmd]
+                proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env, timeout=90)
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"Cold read failed for {label}: stdout={proc.stdout}\nstderr={proc.stderr}",
+                )
+                self.assertTrue(json.loads(proc.stdout.strip().splitlines()[-1])["ok"])
+
+    def test_r1_local_remotes_with_spaces_stay_distinct_and_shared_still_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="v067-r1-spaces-") as td:
+            root = Path(td).resolve()
+            spaced_dir = root / "shared space prefix"
+            spaced_dir.mkdir()
+            bare_a, c1_a, _ = _create_bare_two_commit_upstream(spaced_dir, "repo alpha")
+            bare_b, _c1_b, _ = _create_bare_two_commit_upstream(spaced_dir, "repo beta")
+
+            # Clone using raw absolute paths (NOT file:// URIs) containing spaces!
+            full_a = root / "full-a"
+            subprocess.run(["git", "clone", "-q", str(bare_a), str(full_a)], check=True)
+            marker_b = root / "beta_promisor_called"
+            partial_b = root / "partial-b"
+            subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_b.as_uri(), str(partial_b)], check=True)
+            # Switch partial_b's origin URL to the raw absolute path with spaces!
+            _git(partial_b, "remote", "set-url", "origin", str(bare_b))
+            wrapper = root / "beta-upload-pack.sh"
+            wrapper.write_text(f"#!/bin/sh\necho CALLED >> {json.dumps(str(marker_b))}\nexit 1\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+            _git(partial_b, "config", "remote.origin.uploadpack", str(wrapper))
+
+            # Distinct spaced local remotes MUST NOT conflate: full_a matches its moved worktree cleanly!
+            codex_home = root / "codex_home"
+            codex_home.mkdir()
+            _write_codex_thread(codex_home, str(uuid.uuid4()), str(full_a), "Alpha Live", turns=1)
+            _write_codex_thread(
+                codex_home, str(uuid.uuid4()), str(root / "gone-alpha-wt"), "Alpha Moved",
+                turns=1, git_sha=c1_a,
+            )
+            projects_doc = [
+                {"id": "proj-a", "name": "Alpha", "root": str(full_a)},
+                {"id": "proj-b", "name": "Beta", "root": str(partial_b)},
+            ]
+            _, policy, catalog = _setup_v2_policy(root, projects_doc, codex_home)
+            legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)
+            core = AgentHistoryCore(policy, catalog, legacy, b"s" * 32)
+            with local_tool_scope(catalog):
+                res = legacy._drain(core.operation_iter("find_agent_threads", {
+                    "project_id": "proj-a", "query": "", "agent": "", "source_id": "codex",
+                    "cursor": "", "limit": 10, "actor": "a" * 64, "policy_actor": "local",
+                }))
+            self.assertEqual(res["status"], "ready")
+            self.assertEqual(sorted(t["title"] for t in res["threads"]), ["Alpha Live", "Alpha Moved"])
+            self.assertTrue(res["coverage_complete"], res)
+            self.assertFalse(marker_b.exists())
+
+            # Control: genuinely shared spaced upstream (full_a uses raw path, partial_same uses file://%20 URI)
+            # MUST normalize to the identical identity and fail closed!
+            partial_same = _create_partial_clone_with_trapped_promisor(bare_a, root / "partial-same", marker_b)
+            cat_same = Catalog([
+                Project(id="full-a", name="A", root=full_a),
+                Project(id="partial-same", name="Same", root=partial_same),
+            ])
+            idx_same = ProjectGitIndex(cat_same, cat_same.repositories.discover_all())
+            self.assertIsNone(idx_same.match_by_git_continuity(str(root / "gone-same"), (), (c1_a,), project_id="full-a"))
+            self.assertTrue(idx_same.last_evidence_unavailable)
+            self.assertFalse(marker_b.exists())
+
+    def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="v067-r1-caps-") as td:
+            root = Path(td).resolve()
+            repo = root / "big-cfg-repo"
+            sha = _init_repo(repo, remote_url="https://github.com/example/big-cfg.git")
+            cfg_path = repo / ".git" / "config"
+            orig_cfg = cfg_path.read_text(encoding="utf-8")
+            # Pad .git/config to > 2.2 MiB with valid Git comments so the repo stays completely valid
+            comment_line = "# " + ("x" * 98) + "\n"
+            padded = orig_cfg + (comment_line * 23000)
+            cfg_path.write_text(padded, encoding="utf-8")
+            self.assertGreater(cfg_path.stat().st_size, 2_200_000)
+
+            read_sizes = []
+            orig_open = Path.open
+
+            def spy_open(p_self, mode="r", *a, **kw):
+                fh = orig_open(p_self, mode, *a, **kw)
+                if p_self.resolve() == cfg_path.resolve() and "b" in mode:
+                    orig_read = fh.read
+
+                    def tracked_read(size=-1):
+                        data = orig_read(size)
+                        read_sizes.append((size, len(data)))
+                        return data
+
+                    fh.read = tracked_read
+                return fh
+
+            with patch.object(Path, "open", autospec=True, side_effect=spy_open):
+                is_partial, is_shallow = gc._inspect_common_dir_completeness(str((repo / ".git").resolve()), repo_root=repo)
+            self.assertTrue(is_partial, "Oversized >1 MiB config must fail closed as incomplete/partial")
+            self.assertFalse(is_shallow)
+            self.assertEqual(len(read_sizes), 1)
+            self.assertEqual(read_sizes[0][0], gc._CONFIG_MAX_BYTES + 1)
+            self.assertEqual(read_sizes[0][1], gc._CONFIG_MAX_BYTES + 1)
+
+            # Verify oversized .git pointer & commondir files also bound reads to _POINTER_MAX_BYTES + 1
+            fake_wt = root / "oversized-pointer-wt"
+            fake_wt.mkdir()
+            dotgit = fake_wt / ".git"
+            dotgit.write_bytes(b"gitdir: " + (b"a" * 8192))
+            data, truncated = gc._read_bounded_bytes(dotgit, gc._POINTER_MAX_BYTES)
+            self.assertIsNone(data)
+            self.assertTrue(truncated)
+            self.assertIsNone(gc._resolve_linked_gitdir(fake_wt))
+            self.assertEqual(gc._fast_git_common_dir(fake_wt), "")
+
+            # Confirm oversized config propagates coverage_unverified when querying missing-cwd commit
+            codex_home = root / "codex_home"
+            codex_home.mkdir()
+            _write_codex_thread(codex_home, str(uuid.uuid4()), str(repo), "Live Big Cfg", turns=1)
+            _write_codex_thread(codex_home, str(uuid.uuid4()), str(root / "gone-big"), "Missing Big", turns=1, git_sha="fe" * 20)
+            _, policy, catalog = _setup_v2_policy(root, [{"id": "big", "name": "Big", "root": str(repo)}], codex_home)
+            legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)
+            core = AgentHistoryCore(policy, catalog, legacy, b"b" * 32)
+            with local_tool_scope(catalog):
+                res = legacy._drain(core.operation_iter("find_agent_threads", {
+                    "project_id": "big", "query": "", "agent": "", "source_id": "codex",
+                    "cursor": "", "limit": 10, "actor": "a" * 64, "policy_actor": "local",
+                }))
+            self.assertEqual(res["status"], "ready")
+            self.assertFalse(res["coverage_complete"], res)
+            self.assertIn("coverage_unverified", res["coverage"][0]["warnings"])
+            self.assertEqual(sha, _git(repo, "rev-parse", "HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -929,6 +929,68 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 full_a, 0, b"origin\text::custom-helper repo (fetch)\n",
             )
             self.assertFalse(unrec_ext.complete)
+
+            # R3 P1: Bare repo whose directory name ENDS WITH A LITERAL SPACE must produce one
+            # identical complete identity across raw absolute path, hostless file:///, and
+            # file://localhost/ URIs (all with partial-clone [blob:none] annotations)!
+            trailing_bare = spaced_dir / "repo trailing "
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(trailing_bare)], check=True)
+            _git(trailing_bare, "config", "uploadpack.allowFilter", "true")
+            _git(trailing_bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+            seed_ts = root / "seed-trailing"
+            seed_ts.mkdir()
+            fixture_git(seed_ts, "init", "-b", "main")
+            (seed_ts / "t.txt").write_text("trailing\n", encoding="utf-8")
+            fixture_git(seed_ts, "add", "t.txt")
+            fixture_git(seed_ts, "commit", "-m", "ts")
+            fixture_git(seed_ts, "remote", "add", "origin", str(trailing_bare))
+            fixture_git(seed_ts, "push", "-q", "origin", "main")
+            shutil.rmtree(seed_ts)
+            ts_hostless = trailing_bare.as_uri()
+            ts_localhost = "file://localhost" + ts_hostless[len("file://"):]
+            ts_clones = {}
+            for tag, url in (("raw", str(trailing_bare)), ("hostless", ts_hostless), ("localhost", ts_localhost)):
+                dest = root / f"ts-clone-{tag}"
+                subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--depth=1", url, str(dest)], check=True)
+                rem = gc._git_remote_urls(dest)
+                self.assertTrue(rem.complete, (tag, rem))
+                ts_clones[tag] = rem.raw_urls
+            self.assertEqual(ts_clones["raw"], ts_clones["hostless"], ts_clones)
+            self.assertEqual(ts_clones["raw"], ts_clones["localhost"], ts_clones)
+
+            # R3 P2a: Valid compressed IPv6 remotes (SSH URI & SCP) stay complete and match!
+            ipv6_parsed = gc._parse_remote_v_output(
+                full_a, 0,
+                b"origin\tssh://git@[2001:db8::1]/org/repo.git (fetch) [blob:none]\n"
+                b"origin\tssh://git@[2001:db8::1]/org/repo.git (push)\n",
+            )
+            self.assertTrue(ipv6_parsed.complete)
+            self.assertEqual(ipv6_parsed, frozenset({"2001:db8::1/org/repo"}))
+            self.assertEqual(gc.normalize_git_url("git@[2001:db8::1]:org/repo.git"), "2001:db8::1/org/repo")
+
+            # R3 P2b: Malformed remote URLs never raise ValueError; retain valid remotes and mark incomplete!
+            malformed = gc._parse_remote_v_output(
+                full_a, 0,
+                b"good\thttps://github.com/example/valid.git (fetch)\n"
+                b"bad1\thttps://[unclosed-ipv6/repo.git (fetch)\n"
+                b"bad2\thttps://example.com:notaport/repo.git (fetch)\n",
+            )
+            self.assertFalse(malformed.complete)
+            self.assertEqual(malformed, frozenset({"github.com/example/valid"}))
+
+            # R3 bonus: Two distinct existing bare repos `dual` and `dual.git` stay distinct!
+            dual_plain = spaced_dir / "dual"
+            dual_dotgit = spaced_dir / "dual.git"
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(dual_plain)], check=True)
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(dual_dotgit)], check=True)
+            self.assertNotEqual(
+                gc._normalize_raw_remote_identity(str(dual_plain)),
+                gc._normalize_raw_remote_identity(str(dual_dotgit)),
+            )
+            self.assertEqual(
+                gc._normalize_raw_remote_identity(str(full_a)),
+                gc._normalize_raw_remote_identity(str(full_a / ".git")),
+            )
             self.assertFalse(marker_b.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):

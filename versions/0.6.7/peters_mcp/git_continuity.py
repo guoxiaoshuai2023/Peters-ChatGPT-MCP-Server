@@ -23,7 +23,7 @@ from .catalog import path_excluded
 
 
 _HEX_SHA = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
-_SCP_GIT = re.compile(r'^(?:[^@\s]+@)?([^:/\s]+):(.+)$')
+_SCP_GIT = re.compile(r'^(?:[^@\s]+@)?(?:\[([0-9a-fA-F:]+)\]|([^:/\s]+)):(.+)$')
 _PARTIAL_CONFIG_RE = re.compile(
     r'^\s*(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
     re.IGNORECASE | re.MULTILINE,
@@ -253,32 +253,39 @@ def _run_git_local(
             return done.value
 
 
+_REMOTE_HELPER_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9+.-]*::')
+
+
 def normalize_git_url(raw: str | None) -> str:
     """Normalize HTTPS / SSH / SCP network git remote URLs to a canonical host/path string.
 
-    Local `file://` URIs (including `file://localhost/...`) and filesystem paths are not
-    network remotes and return ''; local origin equivalence is canonicalized via
-    `_normalize_raw_remote_identity`.
+    Local `file://` URIs (including `file://localhost/...`), filesystem paths, and Git remote
+    helpers (`<helper>::...`) are not network remotes and return ''. Malformed URLs never raise.
     """
     if not isinstance(raw, str):
         return ''
     text = raw.strip()
-    if not text or '::' in text:
+    if not text or _REMOTE_HELPER_RE.match(text):
         return ''
     if '://' in text:
-        parts = urlsplit(text)
-        if (parts.scheme or '').casefold() == 'file':
+        try:
+            parts = urlsplit(text)
+            scheme = (parts.scheme or '').casefold()
+            if scheme == 'file':
+                return ''
+            _ = parts.port
+            host = (parts.hostname or '').casefold()
+            path = (parts.path or '').strip('/')
+        except ValueError:
             return ''
-        host = (parts.hostname or '').casefold()
-        path = (parts.path or '').strip('/')
     else:
         if text.startswith(('/', './', '../')):
             return ''
         match = _SCP_GIT.fullmatch(text)
         if not match:
             return ''
-        host = match.group(1).casefold()
-        path = match.group(2).strip('/')
+        host = (match.group(1) or match.group(2) or '').casefold()
+        path = match.group(3).strip('/')
     if not host or not path:
         return ''
     if path.endswith('.git'):
@@ -290,8 +297,13 @@ def normalize_git_url(raw: str | None) -> str:
 
 
 def _canonical_local_remote_path(local_target: str, repo_root: Path | None = None) -> str:
-    """Canonicalize a local filesystem remote path to a stable `file:<canonical>` identity."""
-    if not local_target or '\0' in local_target:
+    """Canonicalize a local filesystem remote path to a stable `file:<canonical>` identity.
+
+    Preserves literal path characters (including trailing spaces), resolves symlinks (e.g.
+    `/tmp` -> `/private/tmp`) via nearest existing ancestor, collapses `/.git` to its repo root,
+    and preserves distinctness when both `<name>` and `<name>.git` exist as separate repos.
+    """
+    if not local_target or '\0' in local_target or '\n' in local_target or '\r' in local_target:
         return ''
     cleaned = re.sub(r'^/+', '/', local_target) if local_target.startswith('/') else local_target
     try:
@@ -301,7 +313,8 @@ def _canonical_local_remote_path(local_target: str, repo_root: Path | None = Non
                 return ''
             candidate = repo_root / candidate
         if candidate.exists():
-            resolved = str(candidate.resolve())
+            resolved_path = candidate.resolve()
+            exists = True
         else:
             probe = candidate
             tail: list[str] = []
@@ -309,44 +322,63 @@ def _canonical_local_remote_path(local_target: str, repo_root: Path | None = Non
                 tail.append(probe.name)
                 probe = probe.parent
             if probe.exists():
-                resolved = str(probe.resolve().joinpath(*reversed(tail)))
+                resolved_path = probe.resolve().joinpath(*reversed(tail))
             else:
-                resolved = os.path.normpath(str(candidate))
+                resolved_path = Path(os.path.normpath(str(candidate)))
+            exists = resolved_path.exists()
+        if resolved_path.name == '.git' and len(resolved_path.parts) > 1:
+            resolved_path = resolved_path.parent
+        elif not exists:
+            alt_git = Path(str(resolved_path) + '.git')
+            if alt_git.exists():
+                resolved_path = alt_git.resolve()
+            elif str(resolved_path).endswith('.git') and len(str(resolved_path)) > 4:
+                alt_plain = Path(str(resolved_path)[:-4])
+                if alt_plain.exists():
+                    resolved_path = alt_plain.resolve()
+                else:
+                    resolved_path = alt_plain
     except OSError:
         return ''
-    resolved = os.path.normpath(resolved)
-    if resolved.endswith('/.git') and len(resolved) > 5:
-        resolved = resolved[:-5]
-    elif resolved.endswith('.git') and len(resolved) > 4:
-        resolved = resolved[:-4]
-    resolved = resolved.rstrip('/')
+    resolved = os.path.normpath(str(resolved_path))
+    if resolved != '/':
+        resolved = resolved.rstrip('/')
     return f'file:{resolved}' if resolved else ''
 
 
 def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = None) -> str:
-    """Canonicalize network, `file://` (hostless & `localhost`), and local filesystem remotes."""
+    """Canonicalize network, `file://` (hostless & `localhost`), and local filesystem remotes.
+
+    Never strips significant whitespace from local filesystem paths and never raises on
+    malformed URLs (returning '' so callers mark remote inventory incomplete).
+    """
     if not isinstance(raw, str):
         return ''
-    text = raw.strip()
-    if not text or '::' in text:
+    text = raw.rstrip('\r\n')
+    if not text or not text.strip():
         return ''
-    if '://' in text:
-        parts = urlsplit(text)
-        scheme = (parts.scheme or '').casefold()
-        if scheme == 'file':
-            host = (parts.hostname or '').casefold().rstrip('.')
-            if host not in ('', 'localhost'):
-                return ''
-            if parts.query or parts.fragment:
-                return ''
-            local_target = unquote(parts.path or '')
-            if not local_target.startswith('/'):
-                return ''
-            return _canonical_local_remote_path(local_target, repo_root=repo_root)
-        norm = normalize_git_url(text)
-        return f'net:{norm}' if norm else ''
+    if _REMOTE_HELPER_RE.match(text.lstrip()):
+        return ''
     if text.startswith(('/', './', '../')):
         return _canonical_local_remote_path(text, repo_root=repo_root)
+    if '://' in text:
+        try:
+            parts = urlsplit(text)
+            scheme = (parts.scheme or '').casefold()
+            if scheme == 'file':
+                host = (parts.hostname or '').casefold().rstrip('.')
+                if host not in ('', 'localhost'):
+                    return ''
+                if parts.query or parts.fragment:
+                    return ''
+                local_target = unquote(parts.path or '')
+                if not local_target.startswith('/'):
+                    return ''
+                return _canonical_local_remote_path(local_target, repo_root=repo_root)
+        except ValueError:
+            return ''
+        norm = normalize_git_url(text)
+        return f'net:{norm}' if norm else ''
     norm = normalize_git_url(text)
     if norm:
         return f'net:{norm}'
@@ -359,15 +391,15 @@ _REMOTE_V_SUFFIX_RE = re.compile(r' \((?:fetch|push)\)(?: \[[^\]]+\])?$')
 
 
 def _parse_remote_v_line(line: str) -> str:
-    """Extract the complete remote URL from a `git remote -v` line without truncating spaces
-    or leaving partial-clone `[filter]` annotations attached."""
-    tab = line.find('\t')
+    """Extract the complete literal remote URL from a `git remote -v` line without stripping
+    significant trailing spaces or leaving partial-clone `[filter]` annotations attached."""
+    clean = line.rstrip('\r\n')
+    tab = clean.find('\t')
     if tab < 0:
-        parts = line.split()
+        parts = clean.split()
         return parts[1] if len(parts) >= 2 else ''
-    rest = line[tab + 1:].strip()
-    rest = _REMOTE_V_SUFFIX_RE.sub('', rest).strip()
-    return rest
+    rest = clean[tab + 1:]
+    return _REMOTE_V_SUFFIX_RE.sub('', rest)
 
 
 def _parse_remote_v_output(repo_root: Path, rc: int | None, raw: bytes | None) -> _RemoteUrlSet:

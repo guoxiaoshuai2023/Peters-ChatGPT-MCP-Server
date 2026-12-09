@@ -188,17 +188,23 @@ jobs:
           ACTIVE_DIR="${{ steps.version_guard.outputs.active_dir }}"
           # Exclude only the 5 bare-metal micro-timing / RSS-allocator modules on shared
           # hosted macOS VMs; they remain mandatory in bare-metal pre-release verification.
+          # Also split out QoS/timing-sensitive subprocess tests (which spawn real `taskpolicy -b`
+          # children that macOS intentionally throttles whenever Normal-QoS siblings compete for CPU)
+          # into a dedicated zero-contention serial pass right after the parallel batch.
           TARGETS=()
           for f in "$ACTIVE_DIR"/tests/test_*.py; do
             base="$(basename "$f" .py)"
             case "$base" in
-              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration)
+              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration|test_v065_workspace_discovery_availability|test_unified_native_file_rights)
                 continue
                 ;;
             esac
             TARGETS+=("$base")
           done
-          TARGETS+=(
+          SERIAL_TARGETS=(
+            "test_history_integration"
+            "test_unified_native_file_rights"
+            "test_v065_workspace_discovery_availability"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_capture_iter_emits_multiple_cooperative_scanning_checkpoints"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_background_qos_cold_large_antigravity_find_and_full_read_without_step_timeout"
             "test_v055_background_qos_and_timeout_recovery.BackgroundQosAndTimeoutRecoveryTests.test_v2_revocation_blocks_timeout_and_stale_cursors_without_status_or_data_leak"
@@ -210,8 +216,8 @@ jobs:
             --pythonpath ".:tests" \
             --workers "$CI_WORKERS" \
             "${TARGETS[@]}"
-          echo "Running timing-sensitive test_history_integration standalone (zero parallel CPU contention)..."
-          (cd "$ACTIVE_DIR" && PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v test_history_integration)
+          echo "Running ${#SERIAL_TARGETS[@]} QoS/timing-sensitive targets serially (zero sibling Normal-QoS contention)..."
+          (cd "$ACTIVE_DIR" && PYTHONPATH=".:tests" PYTHONDONTWRITEBYTECODE=1 python -B -m unittest -v "${SERIAL_TARGETS[@]}")
 
       - name: Run independent ops & lifecycle CLI tests and validate RELEASES.json
         shell: bash

@@ -876,6 +876,7 @@ def verify_payload(
     root: Path,
     *,
     ignore_top: tuple[str, ...] = (),
+    ignore_regular_names: tuple[str, ...] = (),
     expected_release_entry: dict[str, Any] | None = None,
     verify_tool_schemas_python: Path | None = None,
 ) -> dict[str, Any]:
@@ -913,6 +914,8 @@ def verify_payload(
             if "__pycache__" in entry.parts or entry.suffix == ".pyc":
                 raise RuntimeError(f"Bytecode artifact pollutes payload: {rel}")
             if entry.is_file():
+                if ignore_regular_names and entry.name in ignore_regular_names:
+                    continue
                 actual_files.add(rel)
 
         expected_all = set(expected_map) | {"manifest.json"}
@@ -3028,38 +3031,91 @@ def _select_same_volume_sandbox_parent(reference_dir: Path, forbidden_roots: lis
     )
 
 
-def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
-    """Read real authorized project + git worktree roots from trusted local host policy files (R2-P2-2).
+_CONTAINED_REPO_SKIP_NAMES = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".next", ".nuxt",
+    ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".nox", ".gradle", ".cargo", "pods",
+    "deriveddata", ".npm", ".yarn", ".pnpm-store", ".trash",
+    ".spotlight-v100", ".fseventsd",
+})
+_MAX_CONTAINED_REPO_DEPTH = 32
+_MAX_CONTAINED_SCAN_DIRS = 4096
 
-    Raises RuntimeError('probe_b2_unavailable:...') if the local project inventory cannot be established.
+
+def _load_trusted_host_project_roots(server_argv: list[str]) -> list[Path]:
+    """Read complete authorized project + nested-repo + git worktree roots from local policy (R2-P2-2 / R3-P2-1).
+
+    Matches B1's directory-project nested-repository coverage and FAILS CLOSED (`probe_b2_unavailable`)
+    on any git worktree enumeration error, timeout, or directory scan failure.
     """
     ns, _, _ = parse_server_argv(server_argv)
     roots: list[Path] = []
     seen: set[Path] = set()
 
-    def _add_root_and_worktrees(raw_root: str) -> None:
-        rp = Path(raw_root).expanduser().resolve()
+    def _record_root(p: Path) -> None:
+        rp = p.resolve()
         if rp not in seen:
             seen.add(rp)
             roots.append(rp)
-        # Include git worktree roots when project is a git repository
-        if (rp / ".git").exists():
+
+    def _enumerate_repo_worktrees(repo_root: Path) -> None:
+        _record_root(repo_root)
+        try:
+            wt_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"probe_b2_unavailable:git_worktree_enumeration_failed:{repo_root}:{type(exc).__name__}"
+            ) from exc
+        if wt_proc.returncode != 0:
+            detail = (wt_proc.stderr or wt_proc.stdout).strip()[:200]
+            raise RuntimeError(
+                f"probe_b2_unavailable:git_worktree_enumeration_failed:{repo_root}:rc={wt_proc.returncode}:{detail}"
+            )
+        for line in wt_proc.stdout.splitlines():
+            if line.startswith("worktree "):
+                _record_root(Path(line[len("worktree "):].strip()))
+
+    def _add_root_and_worktrees(raw_root: str) -> None:
+        rp = Path(raw_root).expanduser().resolve()
+        _record_root(rp)
+        if not rp.is_dir():
+            return
+        if os.path.lexists(rp / ".git"):
+            _enumerate_repo_worktrees(rp)
+            return
+        # Directory project: BFS walk non-symlink subdirs to discover every nested git repository + linked worktrees
+        queue: list[tuple[Path, int]] = [(rp, 0)]
+        scanned_dirs = 0
+        while queue:
+            cur_dir, depth = queue.pop(0)
+            scanned_dirs += 1
+            if scanned_dirs > _MAX_CONTAINED_SCAN_DIRS:
+                raise RuntimeError(f"probe_b2_unavailable:directory_project_scan_budget_exceeded:{rp}")
+            if depth >= _MAX_CONTAINED_REPO_DEPTH:
+                continue
             try:
-                wt_proc = subprocess.run(
-                    ["git", "-C", str(rp), "worktree", "list", "--porcelain"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if wt_proc.returncode == 0:
-                    for line in wt_proc.stdout.splitlines():
-                        if line.startswith("worktree "):
-                            wt_path = Path(line[len("worktree "):].strip()).resolve()
-                            if wt_path not in seen:
-                                seen.add(wt_path)
-                                roots.append(wt_path)
-            except (OSError, subprocess.SubprocessError):
-                pass
+                with os.scandir(cur_dir) as it:
+                    children = sorted(it, key=lambda e: e.name)
+            except OSError as exc:
+                raise RuntimeError(f"probe_b2_unavailable:directory_project_scan_failed:{cur_dir}:{exc}") from exc
+            for entry in children:
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError as exc:
+                    raise RuntimeError(f"probe_b2_unavailable:directory_project_stat_failed:{entry.path}:{exc}") from exc
+                if entry.name.casefold() in _CONTAINED_REPO_SKIP_NAMES:
+                    continue
+                child_path = Path(entry.path)
+                if os.path.lexists(child_path / ".git"):
+                    _enumerate_repo_worktrees(child_path)
+                else:
+                    queue.append((child_path, depth + 1))
 
     try:
         if ns.history_policy_mode == "v2":
@@ -4199,6 +4255,91 @@ def _sync_git_main(repo_dir: Path, timing: TimingTracker) -> dict[str, Any]:
     return {"synced": True, "branch": branch, "head_commit": head_sha}
 
 
+def _preview_git_main_readonly(repo_dir: Path, timing: TimingTracker) -> tuple[Path, Path]:
+    """Read-only dry-run equivalent of `_sync_git_main` that NEVER mutates the consumer checkout or `.git/` (R3-P2-2).
+
+    Validates branch == 'main', clean working tree, and fast-forwardability to origin/main using a private
+    ephemeral `/private/tmp` clone, returning `(tmp_root_to_clean, preview_repo_dir)`.
+    """
+    br = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    branch = br.stdout.strip() if br.returncode == 0 else ""
+    if branch != "main":
+        raise RuntimeError(
+            f"Repository {repo_dir} is on branch {branch!r}, not 'main'; "
+            "switch to 'main' for standard upgrades or pass --skip-git-sync."
+        )
+    st = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if st.returncode != 0 or st.stdout.strip():
+        raise RuntimeError(
+            f"Repository {repo_dir} has uncommitted working-tree changes; "
+            "commit/stash them or pass --skip-git-sync."
+        )
+    head_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    local_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    rem_proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if rem_proc.returncode != 0 or not rem_proc.stdout.strip():
+        raise RuntimeError(
+            f"Unable to read origin remote URL in {repo_dir}; pass --skip-git-sync or --offline."
+        )
+    origin_url = rem_proc.stdout.strip()
+    if "://" not in origin_url and not re.match(r"^[^/\s]+@[^/\s]+:", origin_url) and not Path(origin_url).is_absolute():
+        origin_url = str((repo_dir / origin_url).resolve())
+
+    tmp_parent = Path("/private/tmp") if Path("/private/tmp").is_dir() else None
+    tmp_root = Path(tempfile.mkdtemp(prefix="peters-dry-sync-", dir=str(tmp_parent) if tmp_parent else None))
+    os.chmod(tmp_root, 0o700)
+    tmp_clone = tmp_root / "repo"
+    try:
+        with timing.external_wait("github_download"):
+            cl = subprocess.run(
+                ["git", "clone", "--no-hardlinks", "--branch", "main", "--single-branch", origin_url, str(tmp_clone)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        if cl.returncode != 0:
+            raise RuntimeError(
+                f"Dry-run read-only clone of origin/main failed for {repo_dir}: {(cl.stderr or cl.stdout).strip()}. "
+                "Pass --skip-git-sync or --offline to use your current local checkout."
+            )
+        if local_head:
+            anc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", str(tmp_clone), "merge-base", "--is-ancestor", local_head, "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if anc.returncode != 0:
+                raise RuntimeError(
+                    f"Local 'main' HEAD ({local_head[:12]}) does not match or fast-forward to origin/main; "
+                    "reconcile local commits or pass --skip-git-sync."
+                )
+        return tmp_root, tmp_clone
+    except Exception:
+        remove_tree_safe(tmp_root)
+        raise
+
+
 def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None = None, opener=urllib.request.urlopen) -> dict[str, Any]:
     timing = TimingTracker("upgrade", scenario="noop")
     svc = service or ServiceController(dry_run=bool(args.dry_run))
@@ -4224,592 +4365,648 @@ def cmd_upgrade(args: argparse.Namespace, *, service: ServiceController | None =
     skip_launchd = bool(getattr(args, "skip_launchd", False))
     ops_skip_live = bool(skip_launchd or svc.ops_skip_live_service_checks)
 
-    # 1. sync_and_resolve + idempotency fast-path
-    with timing.phase("sync_and_resolve"):
-        if not args.skip_git_sync and not args.offline and (repo_dir / ".git").exists():
-            _sync_git_main(repo_dir, timing)
-        releases_doc = load_releases_file(releases_path)
-        target_ver = args.version or releases_doc["current_stable"]
-        if target_ver not in releases_doc["releases"]:
-            raise RuntimeError(f"Version {target_ver!r} not found in {releases_path}")
-        release_entry = releases_doc["releases"][target_ver]
-        target_fp = release_entry["candidate_fingerprint"]
+    dry_sync_tmp: Path | None = None
+    effective_repo_dir = repo_dir
+    effective_releases_path = releases_path
+    try:
+        # 1. sync_and_resolve + idempotency fast-path
+        with timing.phase("sync_and_resolve"):
+            if not args.skip_git_sync and not args.offline and (repo_dir / ".git").exists():
+                if args.dry_run:
+                    # R3-P2-2: Never mutate consumer checkout or .git/ during default `--dry-run`!
+                    dry_sync_tmp, effective_repo_dir = _preview_git_main_readonly(repo_dir, timing)
+                    if not args.releases:
+                        effective_releases_path = effective_repo_dir / "RELEASES.json"
+                else:
+                    _sync_git_main(repo_dir, timing)
+            releases_doc = load_releases_file(effective_releases_path)
+            target_ver = args.version or releases_doc["current_stable"]
+            if target_ver not in releases_doc["releases"]:
+                raise RuntimeError(f"Version {target_ver!r} not found in {effective_releases_path}")
+            release_entry = releases_doc["releases"][target_ver]
+            target_fp = release_entry["candidate_fingerprint"]
 
-        if layout == "legacy_inplace" and not args.dry_run:
-            _clean_regular_ds_store(runtime_link_path.resolve())
-        current_resolved = runtime_link_path.resolve()
-        current_manifest = verify_payload(current_resolved, ignore_top=("work",) if layout == "legacy_inplace" else ())
-        current_fp = current_manifest["content_fingerprint"]
+            current_resolved = runtime_link_path.resolve()
+            if layout == "legacy_inplace" and not args.dry_run:
+                _clean_regular_ds_store(current_resolved)
+            # R3-P2-2: Simulate supported regular `.DS_Store` cleanup in legacy dry-run without touching disk,
+            # AND authenticate installed v2 3-tier tool_schema_digests + registry/BUILD_SPEC on preview/no-op too!
+            ignore_reg = (".DS_Store",) if (layout == "legacy_inplace" and args.dry_run) else ()
+            current_manifest = verify_payload(
+                current_resolved,
+                ignore_top=("work",) if layout == "legacy_inplace" else (),
+                ignore_regular_names=ignore_reg,
+                verify_tool_schemas_python=python_bin,
+            )
+            current_fp = current_manifest["content_fingerprint"]
+            for _mver, _ment in releases_doc["releases"].items():
+                if _ment.get("candidate_fingerprint") == current_fp:
+                    _verify_manifest_against_release_entry(current_manifest, _ment)
+                    _verify_manifest_against_build_spec(current_manifest, effective_repo_dir, _ment)
+                    break
 
-        # Check live health & binding for idempotency fast-path
-        pre_origin_pid = None if skip_launchd else svc.get_pid(origin_label)
-        pre_tunnel_pid = None if skip_launchd else svc.get_pid(tunnel_label)
-        live_http = None if skip_launchd else svc.check_http_loopback(origin_host, origin_port)
-        live_cwd_ok = True
-        if not skip_launchd and pre_origin_pid:
-            live_cwd = svc.get_live_cwd(pre_origin_pid)
-            live_cwd_ok = bool(live_cwd is not None and live_cwd.resolve() == current_resolved)
+            # Check live health & binding for idempotency fast-path
+            pre_origin_pid = None if skip_launchd else svc.get_pid(origin_label)
+            pre_tunnel_pid = None if skip_launchd else svc.get_pid(tunnel_label)
+            live_http = None if skip_launchd else svc.check_http_loopback(origin_host, origin_port)
+            live_cwd_ok = True
+            if not skip_launchd and pre_origin_pid:
+                live_cwd = svc.get_live_cwd(pre_origin_pid)
+                live_cwd_ok = bool(live_cwd is not None and live_cwd.resolve() == current_resolved)
 
-        already_healthy = (
-            current_fp == target_fp
-            and not args.force
-            and (skip_launchd or (live_http == expected_http and pre_origin_pid is not None and live_cwd_ok))
-        )
+            already_healthy = (
+                current_fp == target_fp
+                and not args.force
+                and (skip_launchd or (live_http == expected_http and pre_origin_pid is not None and live_cwd_ok))
+            )
 
-    if already_healthy:
-        timing.scenario = "noop"
-        # R2-P2-4: Never write/increment ops snapshot during `--dry-run` no-op preview!
-        if args.dry_run:
+        if already_healthy:
+            timing.scenario = "noop"
+            # R2-P2-4: Never write/increment ops snapshot during `--dry-run` no-op preview!
+            if args.dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "operation": "upgrade",
+                    "idempotent_noop": True,
+                    "package_up_to_date": True,
+                    "restarts_required": 0,
+                    "layout": layout,
+                    "version": target_ver,
+                    "active_fingerprint": current_fp,
+                    "next_step": "Dry-run: already running target release; zero restarts or persistent writes required.",
+                    "timing": timing.to_dict(),
+                }
+            with timing.phase("ops_publish_and_render"):
+                ops_res = call_ops_refresh(
+                    profile,
+                    releases_path=effective_releases_path,
+                    skip_live_service_checks=ops_skip_live,
+                    no_materialize=True,
+                )
+            # R2-Note: Propagate degraded ops/snapshot health separately from matching package & 0 restarts!
+            ops_snap = ops_res.get("snapshot") or {}
+            snap_health = (
+                ops_res.get("health")
+                if isinstance(ops_res.get("health"), dict)
+                else (ops_snap.get("health") if isinstance(ops_snap, dict) else None)
+            )
+            ops_health_ok = bool(ops_res.get("ok")) and (
+                not isinstance(snap_health, dict) or snap_health.get("ok") is not False
+            )
+            health_issues = list((snap_health or {}).get("issues") or []) if isinstance(snap_health, dict) else []
+            if not ops_health_ok:
+                issue_str = ", ".join(str(x) for x in health_issues) if health_issues else "ops_health_degraded"
+                next_step = (
+                    f"Package already matches target release (0 restarts required), "
+                    f"but host health is DEGRADED ({issue_str}); run `doctor` to inspect."
+                )
+            else:
+                next_step = "Already running target verified release; zero restart required."
             return {
-                "ok": True,
-                "dry_run": True,
+                "ok": ops_health_ok,
                 "operation": "upgrade",
                 "idempotent_noop": True,
                 "package_up_to_date": True,
                 "restarts_required": 0,
+                "health_ok": ops_health_ok,
+                "health_issues": health_issues,
                 "layout": layout,
                 "version": target_ver,
                 "active_fingerprint": current_fp,
-                "next_step": "Dry-run: already running target release; zero restarts or persistent writes required.",
+                "ops": {"ok": bool(ops_res.get("ok")), "snapshot_seq": ops_res.get("snapshot_seq")},
+                "next_step": next_step,
                 "timing": timing.to_dict(),
             }
-        with timing.phase("ops_publish_and_render"):
-            ops_res = call_ops_refresh(
-                profile,
-                releases_path=releases_path,
-                skip_live_service_checks=ops_skip_live,
-                no_materialize=True,
-            )
-        # R2-Note: Propagate degraded ops/snapshot health separately from matching package & 0 restarts!
-        ops_snap = ops_res.get("snapshot") or {}
-        snap_health = (
-            ops_res.get("health")
-            if isinstance(ops_res.get("health"), dict)
-            else (ops_snap.get("health") if isinstance(ops_snap, dict) else None)
+
+        # 2. stage_and_verify (R2-P2-4: keep `--dry-run` strictly inside ephemeral /private/tmp with ZERO persistent writes!)
+        private_dir = profile_path.parent
+        tmp_parent = (
+            Path("/private/tmp")
+            if (args.dry_run and Path("/private/tmp").is_dir())
+            else (None if args.dry_run else private_dir)
         )
-        ops_health_ok = bool(ops_res.get("ok")) and (
-            not isinstance(snap_health, dict) or snap_health.get("ok") is not False
-        )
-        health_issues = list((snap_health or {}).get("issues") or []) if isinstance(snap_health, dict) else []
-        if not ops_health_ok:
-            issue_str = ", ".join(str(x) for x in health_issues) if health_issues else "ops_health_degraded"
-            next_step = (
-                f"Package already matches target release (0 restarts required), "
-                f"but host health is DEGRADED ({issue_str}); run `doctor` to inspect."
-            )
-        else:
-            next_step = "Already running target verified release; zero restart required."
-        return {
-            "ok": ops_health_ok,
-            "operation": "upgrade",
-            "idempotent_noop": True,
-            "package_up_to_date": True,
-            "restarts_required": 0,
-            "health_ok": ops_health_ok,
-            "health_issues": health_issues,
-            "layout": layout,
-            "version": target_ver,
-            "active_fingerprint": current_fp,
-            "ops": {"ok": bool(ops_res.get("ok")), "snapshot_seq": ops_res.get("snapshot_seq")},
-            "next_step": next_step,
-            "timing": timing.to_dict(),
-        }
+        tmp_stage = Path(tempfile.mkdtemp(prefix="peters-upgrade-stage-", dir=str(tmp_parent) if tmp_parent else None))
+        os.chmod(tmp_stage, 0o700)
+        try:
+            with timing.phase("stage_and_verify"):
+                staged = stage_release_bundle(
+                    repo_dir=effective_repo_dir,
+                    release_entry=release_entry,
+                    staging_root=tmp_stage,
+                    python_bin=python_bin,
+                    timing=timing,
+                    offline=bool(args.offline),
+                    candidate_dir=Path(args.candidate_dir) if args.candidate_dir else None,
+                    release_base_url=args.release_base_url,
+                    opener=opener,
+                )
+                cand_manifest = staged["manifest"]
+                if layout == "immutable_symlink":
+                    if not supports_work_dir_env(staged["bundle_dir"], cand_manifest):
+                        raise RuntimeError(
+                            f"Target version {target_ver} does not support PETERS_MCP_WORK_DIR; "
+                            "use `rollback-legacy` for <= v0.6.5 on an immutable symlink host."
+                        )
+                # Defer persistent `releases/` materialization until AFTER `--dry-run` returns!
+                staged_release_dir = staged["bundle_dir"]
 
-    # 2. stage_and_verify (R2-P2-4: keep `--dry-run` strictly inside ephemeral /private/tmp with ZERO persistent writes!)
-    private_dir = profile_path.parent
-    tmp_parent = (
-        Path("/private/tmp")
-        if (args.dry_run and Path("/private/tmp").is_dir())
-        else (None if args.dry_run else private_dir)
-    )
-    tmp_stage = Path(tempfile.mkdtemp(prefix="peters-upgrade-stage-", dir=str(tmp_parent) if tmp_parent else None))
-    os.chmod(tmp_stage, 0o700)
-    try:
-        with timing.phase("stage_and_verify"):
-            staged = stage_release_bundle(
-                repo_dir=repo_dir,
-                release_entry=release_entry,
-                staging_root=tmp_stage,
-                python_bin=python_bin,
-                timing=timing,
-                offline=bool(args.offline),
-                candidate_dir=Path(args.candidate_dir) if args.candidate_dir else None,
-                release_base_url=args.release_base_url,
-                opener=opener,
-            )
-            cand_manifest = staged["manifest"]
-            if layout == "immutable_symlink":
-                if not supports_work_dir_env(staged["bundle_dir"], cand_manifest):
-                    raise RuntimeError(
-                        f"Target version {target_ver} does not support PETERS_MCP_WORK_DIR; "
-                        "use `rollback-legacy` for <= v0.6.5 on an immutable symlink host."
-                    )
-            # Defer persistent `releases/` materialization until AFTER `--dry-run` returns!
-            staged_release_dir = staged["bundle_dir"]
+            # 3. Single-process preflight
+            with timing.phase("preflight"):
+                if origin_plist_path is None or not origin_plist_path.is_file():
+                    raise RuntimeError(f"Missing origin LaunchAgent plist: {origin_plist_path}")
+                orig_plist_bytes = origin_plist_path.read_bytes()
+                plist_doc = plistlib.loads(orig_plist_bytes)
+                plist_info = validate_origin_plist_doc(plist_doc, origin_plist_path)
+                plist_argv = plist_info["argv"]
+                plist_env = plist_info["env"]
 
-        # 3. Single-process preflight
-        with timing.phase("preflight"):
-            if origin_plist_path is None or not origin_plist_path.is_file():
-                raise RuntimeError(f"Missing origin LaunchAgent plist: {origin_plist_path}")
-            orig_plist_bytes = origin_plist_path.read_bytes()
-            plist_doc = plistlib.loads(orig_plist_bytes)
-            plist_info = validate_origin_plist_doc(plist_doc, origin_plist_path)
-            plist_argv = plist_info["argv"]
-            plist_env = plist_info["env"]
+                # Capture pre-cutover security boundary & v2 pointer hash without redundant 65-git scans
+                pre_sec_digest, pre_v2_pointer = _read_cached_security_digests(profile)
+                if pre_sec_digest is None:
+                    pre_snap = _compute_live_security_snapshot(profile, skip_live_service_checks=ops_skip_live)
+                    pre_sec_digest = (pre_snap.get("policy") or {}).get("host_security_boundary_digest")
+                    pre_v2_pointer = (pre_snap.get("policy") or {}).get("v2_pointer_sha256")
 
-            # Capture pre-cutover security boundary & v2 pointer hash without redundant 65-git scans
-            pre_sec_digest, pre_v2_pointer = _read_cached_security_digests(profile)
-            if pre_sec_digest is None:
-                pre_snap = _compute_live_security_snapshot(profile, skip_live_service_checks=ops_skip_live)
-                pre_sec_digest = (pre_snap.get("policy") or {}).get("host_security_boundary_digest")
-                pre_v2_pointer = (pre_snap.get("policy") or {}).get("v2_pointer_sha256")
-
-            # Prepare/verify rollback source before cutover (never write persistent rollback copy on `--dry-run`!)
-            if layout == "immutable_symlink":
-                rollback_bundle_dir = current_resolved
-                rollback_manifest = current_manifest
-            else:
-                rb_raw = profile.get("rollback_dir")
-                if rb_raw and Path(rb_raw).is_dir():
-                    try:
-                        rb_m = verify_payload(Path(rb_raw))
-                        if rb_m["content_fingerprint"] == current_fp:
-                            rollback_bundle_dir = Path(rb_raw).resolve()
-                            rollback_manifest = rb_m
-                        elif args.dry_run:
-                            rollback_bundle_dir = current_resolved
-                            rollback_manifest = current_manifest
-                        else:
-                            rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
-                            rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
-                    except Exception:
-                        if args.dry_run:
-                            rollback_bundle_dir = current_resolved
-                            rollback_manifest = current_manifest
-                        else:
-                            rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
-                            rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
-                elif args.dry_run:
+                # Prepare/verify rollback source before cutover (never write persistent rollback copy on `--dry-run`!)
+                if layout == "immutable_symlink":
                     rollback_bundle_dir = current_resolved
                     rollback_manifest = current_manifest
                 else:
-                    rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
-                    rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
+                    rb_raw = profile.get("rollback_dir")
+                    if rb_raw and Path(rb_raw).is_dir():
+                        try:
+                            rb_m = verify_payload(Path(rb_raw))
+                            if rb_m["content_fingerprint"] == current_fp:
+                                rollback_bundle_dir = Path(rb_raw).resolve()
+                                rollback_manifest = rb_m
+                            elif args.dry_run:
+                                rollback_bundle_dir = current_resolved
+                                rollback_manifest = current_manifest
+                            else:
+                                rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
+                                rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
+                        except Exception:
+                            if args.dry_run:
+                                rollback_bundle_dir = current_resolved
+                                rollback_manifest = current_manifest
+                            else:
+                                rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
+                                rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
+                    elif args.dry_run:
+                        rollback_bundle_dir = current_resolved
+                        rollback_manifest = current_manifest
+                    else:
+                        rollback_bundle_dir = private_dir / f"rollback-{current_fp[:12]}"
+                        rollback_manifest = copy_runtime_as_rollback_bundle(current_resolved, rollback_bundle_dir)
 
-            policy_mode, policy_desc = _read_policy_descriptor(plist_argv)
-            cand_policy_check = None
-            rb_policy_check = None
-            if policy_mode == "v2" and policy_desc is not None:
-                cand_policy_check = check_policy_decode(staged_release_dir, policy_desc, python_bin)
-                rb_policy_check = check_policy_decode(rollback_bundle_dir, policy_desc, python_bin)
-                if pre_v2_pointer is None:
-                    pre_v2_pointer = cand_policy_check.get("generation_sha256")
+                policy_mode, policy_desc = _read_policy_descriptor(plist_argv)
+                cand_policy_check = None
+                rb_policy_check = None
+                if policy_mode == "v2" and policy_desc is not None:
+                    cand_policy_check = check_policy_decode(staged_release_dir, policy_desc, python_bin)
+                    rb_policy_check = check_policy_decode(rollback_bundle_dir, policy_desc, python_bin)
+                    if pre_v2_pointer is None:
+                        pre_v2_pointer = cand_policy_check.get("generation_sha256")
 
-            cur_req_sha = requirements_sha256_of_bundle(current_resolved, current_manifest)
-            new_req_sha = requirements_sha256_of_bundle(staged_release_dir, cand_manifest)
-            deps_changed = bool(cur_req_sha and new_req_sha and cur_req_sha != new_req_sha)
-            plist_changed = deps_changed
+                cur_req_sha = requirements_sha256_of_bundle(current_resolved, current_manifest)
+                new_req_sha = requirements_sha256_of_bundle(staged_release_dir, cand_manifest)
+                deps_changed = bool(cur_req_sha and new_req_sha and cur_req_sha != new_req_sha)
+                plist_changed = deps_changed
 
-            tier_info = classify_tier(current_manifest, cand_manifest, plist_changed=plist_changed)
-            tier = tier_info["tier"]
-            timing.scenario = (
-                "routine_tier0" if tier == "tier0_patch"
-                else "routine_tier1" if tier == "tier1_core"
-                else "major_tier2"
-            )
-
-            # Verify candidate --check and 3-tier tool_schema_digests with current python (unless deps changed — then after venv_sync!)
-            check_res = None
-            if not deps_changed:
-                _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, python_bin)
-                check_res = run_candidate_check(staged_release_dir, plist_argv, python_bin, env_overrides=plist_env)
-
-        if args.dry_run:
-            return {
-                "ok": True,
-                "dry_run": True,
-                "operation": "upgrade",
-                "layout": layout,
-                "from_fingerprint": current_fp,
-                "target_version": target_ver,
-                "target_fingerprint": cand_manifest["content_fingerprint"],
-                "bundle_source": staged["source"],
-                "fallback_reason": staged["fallback_reason"],
-                "deps_changed": deps_changed,
-                "tier": tier_info,
-                "preflight": {
-                    "plist": plist_info,
-                    "candidate_policy": cand_policy_check,
-                    "rollback_policy": rb_policy_check,
-                    "check": check_res,
-                },
-                "timing": timing.to_dict(),
-            }
-
-        # Now that preflight succeeded and this is NOT a dry-run, materialize immutable release dir into persistent releases/
-        if layout == "immutable_symlink":
-            with timing.phase("stage_and_verify"):
-                staged_release_dir, cand_manifest = stage_immutable_release(
-                    staged["bundle_dir"], base_dir / "releases", target_ver
+                tier_info = classify_tier(current_manifest, cand_manifest, plist_changed=plist_changed)
+                tier = tier_info["tier"]
+                timing.scenario = (
+                    "routine_tier0" if tier == "tier0_patch"
+                    else "routine_tier1" if tier == "tier1_core"
+                    else "major_tier2"
                 )
 
-        # 4. Tier 2 venv staging if requirements_sha256 changed
-        new_python_bin = python_bin
-        updated_plist_doc = plist_doc
-        with timing.phase("venv_sync"):
-            if deps_changed and new_req_sha is not None:
-                new_venv_dir = base_dir / f".venv-{new_req_sha[:12]}"
-                new_python_bin = stage_venv(
-                    new_venv_dir,
-                    python_bin,
-                    staged_release_dir / "requirements.lock",
-                    timing=timing,
-                    wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
-                )
-                updated_plist_doc = _update_plist_python(plist_doc, _normalize_preserved_path(new_python_bin))
-                _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, new_python_bin)
-                check_res = run_candidate_check(
-                    staged_release_dir, updated_plist_doc["ProgramArguments"], new_python_bin, env_overrides=plist_env
-                )
+                # Verify candidate --check and 3-tier tool_schema_digests with current python (unless deps changed — then after venv_sync!)
+                check_res = None
+                if not deps_changed:
+                    _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, python_bin)
+                    check_res = run_candidate_check(staged_release_dir, plist_argv, python_bin, env_overrides=plist_env)
 
-        # 5 & 6. Full Atomic Transaction Boundary (cutover_swap + restart + Layer B + ops refresh)
-        # Wrapped in Automatic Rollback Guard (P1-05) + Atomic Rollback Unit persistence (P1-06)!
-        orig_profile = dict(profile)
-        orig_profile_bytes = profile_path.read_bytes()
-        previous_link_path = runtime_link_path.parent / "previous"
-        orig_previous_target: str | None = (
-            os.readlink(previous_link_path)
-            if (layout == "immutable_symlink" and os.path.islink(previous_link_path))
-            else None
-        )
-        rollback_unit_path = private_dir / "last-upgrade-rollback-unit.json"
-        rollback_plist_bak_path = private_dir / "rollback-origin.plist.bak"
-        orig_rb_unit_bytes = rollback_unit_path.read_bytes() if rollback_unit_path.is_file() else None
-        orig_rb_plist_bak_bytes = rollback_plist_bak_path.read_bytes() if rollback_plist_bak_path.is_file() else None
-
-        payload_mutated = False
-        previous_mutated = False
-        plist_mutated = False
-        profile_mutated = False
-        rb_unit_mutated = False
-        service_restarted = False
-
-        post_service: dict[str, Any] = {"skipped": skip_launchd}
-        post_pid: int | None = None
-        probe_b1: dict[str, Any] = {}
-        probe_b2: dict[str, Any] = {}
-        ext_https_res: dict[str, Any] = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
-        active_argv = updated_plist_doc["ProgramArguments"]
-
-        try:
-            with timing.phase("cutover_swap"):
-                # P1-06: Persist signed atomic rollback unit (code + prior python/venv + prior plist)
-                rb_unit_doc = with_self_sha256({
-                    "schema_version": 1,
-                    "recorded_at_utc": utc_iso(),
-                    "host_id": profile["host_id"],
+            if args.dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "operation": "upgrade",
                     "layout": layout,
-                    "previous_fingerprint": current_fp,
-                    "previous_runtime_dir": str(rollback_bundle_dir.resolve()),
-                    "previous_python_bin": _normalize_preserved_path(python_bin),
-                    "previous_requirements_sha256": cur_req_sha,
-                    "previous_plist_backup_path": str(rollback_plist_bak_path),
-                    "previous_profile_runtime_dir": orig_profile.get("runtime_dir"),
-                    "previous_profile_rollback_dir": orig_profile.get("rollback_dir"),
+                    "from_fingerprint": current_fp,
+                    "target_version": target_ver,
                     "target_fingerprint": cand_manifest["content_fingerprint"],
-                    "target_python_bin": _normalize_preserved_path(new_python_bin),
-                    "target_requirements_sha256": new_req_sha,
+                    "bundle_source": staged["source"],
+                    "fallback_reason": staged["fallback_reason"],
                     "deps_changed": deps_changed,
-                    "plist_changed": plist_changed,
-                })
-                rb_unit_mutated = True
-                atomic_write_bytes(rollback_plist_bak_path, orig_plist_bytes, mode=0o600)
-                atomic_write_json(rollback_unit_path, rb_unit_doc, mode=0o600)
+                    "tier": tier_info,
+                    "preflight": {
+                        "plist": plist_info,
+                        "candidate_policy": cand_policy_check,
+                        "rollback_policy": rb_policy_check,
+                        "check": check_res,
+                    },
+                    "timing": timing.to_dict(),
+                }
 
-                if layout == "immutable_symlink":
-                    previous_mutated = True
-                    atomic_swap_symlink(previous_link_path, current_resolved)
-                    payload_mutated = True
-                    atomic_swap_symlink(runtime_link_path, staged_release_dir)
-                    active_resolved = staged_release_dir.resolve()
-                else:
-                    payload_mutated = True
-                    sync_legacy_payload(staged_release_dir, runtime_link_path)
-                    active_resolved = runtime_link_path.resolve()
-                    profile["rollback_dir"] = str(rollback_bundle_dir.resolve())
-                    profile_mutated = True
-                    atomic_write_json(profile_path, profile, mode=0o600)
-
-                if plist_changed:
-                    plist_mutated = True
-                    atomic_write_bytes(origin_plist_path, plistlib.dumps(updated_plist_doc), mode=0o600)
-                    profile["python_bin"] = _normalize_preserved_path(new_python_bin)
-                    profile_mutated = True
-                    atomic_write_json(profile_path, profile, mode=0o600)
-
-            if not skip_launchd:
-                with timing.phase("origin_restart_and_drain"):
-                    service_restarted = True
-                    post_service = svc.restart_origin_and_verify(
-                        label=origin_label,
-                        plist_path=origin_plist_path,
-                        host=origin_host,
-                        port=origin_port,
-                        expected_runtime_dir=active_resolved,
-                        expected_status=expected_http,
-                        use_bootout_bootstrap=plist_changed,
+            # Now that preflight succeeded and this is NOT a dry-run, materialize immutable release dir into persistent releases/
+            if layout == "immutable_symlink":
+                with timing.phase("stage_and_verify"):
+                    staged_release_dir, cand_manifest = stage_immutable_release(
+                        staged["bundle_dir"], base_dir / "releases", target_ver
                     )
-                    post_pid = post_service.get("pid")
-                    post_tunnel_pid = svc.get_pid(tunnel_label)
-                    if pre_tunnel_pid is not None and post_tunnel_pid != pre_tunnel_pid:
+
+            # 4. Tier 2 venv staging if requirements_sha256 changed
+            new_python_bin = python_bin
+            updated_plist_doc = plist_doc
+            with timing.phase("venv_sync"):
+                if deps_changed and new_req_sha is not None:
+                    new_venv_dir = base_dir / f".venv-{new_req_sha[:12]}"
+                    new_python_bin = stage_venv(
+                        new_venv_dir,
+                        python_bin,
+                        staged_release_dir / "requirements.lock",
+                        timing=timing,
+                        wheel_dir=Path(args.wheel_dir) if args.wheel_dir else None,
+                    )
+                    updated_plist_doc = _update_plist_python(plist_doc, _normalize_preserved_path(new_python_bin))
+                    _verify_tool_schema_digests_3tier(staged_release_dir, cand_manifest, new_python_bin)
+                    check_res = run_candidate_check(
+                        staged_release_dir, updated_plist_doc["ProgramArguments"], new_python_bin, env_overrides=plist_env
+                    )
+
+            # 5 & 6. Full Atomic Transaction Boundary (cutover_swap + restart + Layer B + ops refresh)
+            # Wrapped in Automatic Rollback Guard (P1-05) + Atomic Rollback Unit persistence (P1-06)!
+            orig_profile = dict(profile)
+            orig_profile_bytes = profile_path.read_bytes()
+            previous_link_path = runtime_link_path.parent / "previous"
+            orig_previous_target: str | None = (
+                os.readlink(previous_link_path)
+                if (layout == "immutable_symlink" and os.path.islink(previous_link_path))
+                else None
+            )
+            rollback_unit_path = private_dir / "last-upgrade-rollback-unit.json"
+            rollback_plist_bak_path = private_dir / "rollback-origin.plist.bak"
+            orig_rb_unit_bytes = rollback_unit_path.read_bytes() if rollback_unit_path.is_file() else None
+            orig_rb_plist_bak_bytes = rollback_plist_bak_path.read_bytes() if rollback_plist_bak_path.is_file() else None
+
+            payload_mutated = False
+            previous_mutated = False
+            plist_mutated = False
+            profile_mutated = False
+            rb_unit_mutated = False
+            service_restarted = False
+
+            post_service: dict[str, Any] = {"skipped": skip_launchd}
+            post_pid: int | None = None
+            probe_b1: dict[str, Any] = {}
+            probe_b2: dict[str, Any] = {}
+            ext_https_res: dict[str, Any] = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
+            active_argv = updated_plist_doc["ProgramArguments"]
+
+            try:
+                with timing.phase("cutover_swap"):
+                    # P1-06: Persist signed atomic rollback unit (code + prior python/venv + prior plist)
+                    rb_unit_doc = with_self_sha256({
+                        "schema_version": 1,
+                        "recorded_at_utc": utc_iso(),
+                        "host_id": profile["host_id"],
+                        "layout": layout,
+                        "previous_fingerprint": current_fp,
+                        "previous_runtime_dir": str(rollback_bundle_dir.resolve()),
+                        "previous_python_bin": _normalize_preserved_path(python_bin),
+                        "previous_requirements_sha256": cur_req_sha,
+                        "previous_plist_backup_path": str(rollback_plist_bak_path),
+                        "previous_profile_runtime_dir": orig_profile.get("runtime_dir"),
+                        "previous_profile_rollback_dir": orig_profile.get("rollback_dir"),
+                        "target_fingerprint": cand_manifest["content_fingerprint"],
+                        "target_python_bin": _normalize_preserved_path(new_python_bin),
+                        "target_requirements_sha256": new_req_sha,
+                        "deps_changed": deps_changed,
+                        "plist_changed": plist_changed,
+                    })
+                    rb_unit_mutated = True
+                    atomic_write_bytes(rollback_plist_bak_path, orig_plist_bytes, mode=0o600)
+                    atomic_write_json(rollback_unit_path, rb_unit_doc, mode=0o600)
+
+                    if layout == "immutable_symlink":
+                        previous_mutated = True
+                        atomic_swap_symlink(previous_link_path, current_resolved)
+                        payload_mutated = True
+                        atomic_swap_symlink(runtime_link_path, staged_release_dir)
+                        active_resolved = staged_release_dir.resolve()
+                    else:
+                        payload_mutated = True
+                        sync_legacy_payload(staged_release_dir, runtime_link_path)
+                        active_resolved = runtime_link_path.resolve()
+                        profile["rollback_dir"] = str(rollback_bundle_dir.resolve())
+                        profile_mutated = True
+                        atomic_write_json(profile_path, profile, mode=0o600)
+
+                    if plist_changed:
+                        plist_mutated = True
+                        atomic_write_bytes(origin_plist_path, plistlib.dumps(updated_plist_doc), mode=0o600)
+                        profile["python_bin"] = _normalize_preserved_path(new_python_bin)
+                        profile_mutated = True
+                        atomic_write_json(profile_path, profile, mode=0o600)
+
+                if not skip_launchd:
+                    with timing.phase("origin_restart_and_drain"):
+                        service_restarted = True
+                        post_service = svc.restart_origin_and_verify(
+                            label=origin_label,
+                            plist_path=origin_plist_path,
+                            host=origin_host,
+                            port=origin_port,
+                            expected_runtime_dir=active_resolved,
+                            expected_status=expected_http,
+                            use_bootout_bootstrap=plist_changed,
+                        )
+                        post_pid = post_service.get("pid")
+                        post_tunnel_pid = svc.get_pid(tunnel_label)
+                        if pre_tunnel_pid is not None and post_tunnel_pid != pre_tunnel_pid:
+                            raise RuntimeError(
+                                f"Tunnel PID drift detected: pre={pre_tunnel_pid} post={post_tunnel_pid}"
+                            )
+
+                # Split Layer B self-probe (B1 + B2 + external HTTPS 401 + OAuth discovery)
+                with timing.phase("layer_b_probe_b1"):
+                    probe_b1 = run_probe_b1(
+                        runtime_dir=active_resolved,
+                        server_argv=active_argv,
+                        python_bin=new_python_bin,
+                        env_overrides=plist_env,
+                    )
+                # Immediate v2 policy pointer preservation assertion (zero redundant git scans!)
+                if pre_v2_pointer is not None and probe_b1.get("policy_digest") is not None:
+                    if probe_b1["policy_digest"] != pre_v2_pointer:
                         raise RuntimeError(
-                            f"Tunnel PID drift detected: pre={pre_tunnel_pid} post={post_tunnel_pid}"
+                            f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={probe_b1['policy_digest']}"
                         )
 
-            # Split Layer B self-probe (B1 + B2 + external HTTPS 401 + OAuth discovery)
-            with timing.phase("layer_b_probe_b1"):
-                probe_b1 = run_probe_b1(
-                    runtime_dir=active_resolved,
-                    server_argv=active_argv,
-                    python_bin=new_python_bin,
-                    env_overrides=plist_env,
-                )
-            # Immediate v2 policy pointer preservation assertion (zero redundant git scans!)
-            if pre_v2_pointer is not None and probe_b1.get("policy_digest") is not None:
-                if probe_b1["policy_digest"] != pre_v2_pointer:
-                    raise RuntimeError(
-                        f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={probe_b1['policy_digest']}"
+                with timing.phase("layer_b_probe_b2"):
+                    probe_b2 = run_probe_b2(
+                        runtime_dir=active_resolved,
+                        server_argv=active_argv,
+                        python_bin=new_python_bin,
+                        reference_dir=base_dir,
+                        manifest=cand_manifest,
+                        env_overrides=plist_env,
+                        extra_forbidden_roots=(
+                            [Path(p) for p in probe_b1["project_roots"]]
+                            if probe_b1.get("project_roots_inventory_verified")
+                            else None
+                        ),
                     )
 
-            with timing.phase("layer_b_probe_b2"):
-                probe_b2 = run_probe_b2(
-                    runtime_dir=active_resolved,
-                    server_argv=active_argv,
-                    python_bin=new_python_bin,
-                    reference_dir=base_dir,
-                    manifest=cand_manifest,
-                    env_overrides=plist_env,
-                    extra_forbidden_roots=(
-                        [Path(p) for p in probe_b1["project_roots"]]
-                        if probe_b1.get("project_roots_inventory_verified")
-                        else None
-                    ),
-                )
+                pub_host = _read_public_hostname(active_argv)
+                if pub_host and not args.skip_external_https:
+                    ext_https_res = probe_external_https(pub_host, timing=timing, opener=opener)
+                elif args.skip_external_https:
+                    ext_https_res = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
 
-            pub_host = _read_public_hostname(active_argv)
-            if pub_host and not args.skip_external_https:
-                ext_https_res = probe_external_https(pub_host, timing=timing, opener=opener)
-            elif args.skip_external_https:
-                ext_https_res = {"skipped": True, "ok": False, "mcp_401_ok": None, "oauth_discovery_ok": None}
-
-            # Write signed Layer B attestation bound to pre_sec_digest BEFORE single in-process ops refresh
-            # so ops/inspect_host validates & embeds it in ONE pass (avoiding redundant 65-git inspect_host!).
-            with timing.phase("ops_publish_and_render"):
-                att_path = write_host_probe_attestation(
-                    output_dir,
-                    host_id=profile["host_id"],
-                    pid=None if ops_skip_live else post_pid,
-                    runtime_fingerprint=cand_manifest["content_fingerprint"],
-                    host_security_boundary_digest=pre_sec_digest,
-                    upgrade_tier=tier,
-                    probe_b1=probe_b1,
-                    probe_b2=probe_b2,
-                    external_https_ok=bool(ext_https_res.get("ok")),
-                    tunnel_pid_preserved=True,
-                    policy_preserved_untouched=True,
-                    external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
-                    external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
-                )
-                ops_res = call_ops_refresh(
-                    profile,
-                    releases_path=releases_path,
-                    skip_live_service_checks=ops_skip_live,
-                    no_materialize=True,
-                )
-                post_snap = ops_res.get("snapshot") or {}
-                post_sec_digest = (post_snap.get("policy") or {}).get("host_security_boundary_digest")
-                post_v2_pointer = (post_snap.get("policy") or {}).get("v2_pointer_sha256")
-                if pre_v2_pointer is not None and post_v2_pointer is not None and post_v2_pointer != pre_v2_pointer:
-                    raise RuntimeError(
-                        f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={post_v2_pointer}"
+                # Write signed Layer B attestation bound to pre_sec_digest BEFORE single in-process ops refresh
+                # so ops/inspect_host validates & embeds it in ONE pass (avoiding redundant 65-git inspect_host!).
+                with timing.phase("ops_publish_and_render"):
+                    att_path = write_host_probe_attestation(
+                        output_dir,
+                        host_id=profile["host_id"],
+                        pid=None if ops_skip_live else post_pid,
+                        runtime_fingerprint=cand_manifest["content_fingerprint"],
+                        host_security_boundary_digest=pre_sec_digest,
+                        upgrade_tier=tier,
+                        probe_b1=probe_b1,
+                        probe_b2=probe_b2,
+                        external_https_ok=bool(ext_https_res.get("ok")),
+                        tunnel_pid_preserved=True,
+                        policy_preserved_untouched=True,
+                        external_mcp_401_ok=ext_https_res.get("mcp_401_ok"),
+                        external_oauth_discovery_ok=ext_https_res.get("oauth_discovery_ok"),
                     )
-                if pre_sec_digest is not None and post_sec_digest is not None and post_sec_digest != pre_sec_digest:
-                    raise RuntimeError(
-                        f"host_security_boundary_digest mutated unexpectedly: pre={pre_sec_digest} post={post_sec_digest}"
+                    ops_res = call_ops_refresh(
+                        profile,
+                        releases_path=effective_releases_path,
+                        skip_live_service_checks=ops_skip_live,
+                        no_materialize=True,
                     )
+                    post_snap = ops_res.get("snapshot") or {}
+                    post_sec_digest = (post_snap.get("policy") or {}).get("host_security_boundary_digest")
+                    post_v2_pointer = (post_snap.get("policy") or {}).get("v2_pointer_sha256")
+                    if pre_v2_pointer is not None and post_v2_pointer is not None and post_v2_pointer != pre_v2_pointer:
+                        raise RuntimeError(
+                            f"v2 policy pointer mutated unexpectedly: pre={pre_v2_pointer} post={post_v2_pointer}"
+                        )
+                    if pre_sec_digest is not None and post_sec_digest is not None and post_sec_digest != pre_sec_digest:
+                        raise RuntimeError(
+                            f"host_security_boundary_digest mutated unexpectedly: pre={pre_sec_digest} post={post_sec_digest}"
+                        )
 
-        except Exception as cutover_exc:
-            # AUTOMATIC ROLLBACK GUARD (P1-05): covers EVERY mutation from cutover_swap through ops_publish!
-            rb_started = time.perf_counter()
-            rb_service: dict[str, Any] = {"skipped": skip_launchd}
-            rb_error: str | None = None
-            try:
-                if payload_mutated:
-                    if layout == "immutable_symlink":
-                        atomic_swap_symlink(runtime_link_path, current_resolved)
-                    else:
-                        sync_legacy_payload(rollback_bundle_dir, runtime_link_path)
-                if previous_mutated and layout == "immutable_symlink":
-                    if orig_previous_target is not None:
-                        _restore_raw_symlink(previous_link_path, orig_previous_target)
-                    elif os.path.lexists(previous_link_path):
-                        previous_link_path.unlink()
-                if plist_mutated:
-                    atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
-                if profile_mutated or profile_path.read_bytes() != orig_profile_bytes:
-                    atomic_write_bytes(profile_path, orig_profile_bytes, mode=0o600)
-                if rb_unit_mutated:
-                    if orig_rb_unit_bytes is not None:
-                        atomic_write_bytes(rollback_unit_path, orig_rb_unit_bytes, mode=0o600)
-                    elif os.path.lexists(rollback_unit_path):
-                        rollback_unit_path.unlink()
-                    if orig_rb_plist_bak_bytes is not None:
-                        atomic_write_bytes(rollback_plist_bak_path, orig_rb_plist_bak_bytes, mode=0o600)
-                    elif os.path.lexists(rollback_plist_bak_path):
-                        rollback_plist_bak_path.unlink()
+            except Exception as cutover_exc:
+                # AUTOMATIC ROLLBACK GUARD (P1-05): covers EVERY mutation from cutover_swap through ops_publish!
+                rb_started = time.perf_counter()
+                rb_service: dict[str, Any] = {"skipped": skip_launchd}
+                rb_error: str | None = None
+                try:
+                    if payload_mutated:
+                        if layout == "immutable_symlink":
+                            atomic_swap_symlink(runtime_link_path, current_resolved)
+                        else:
+                            sync_legacy_payload(rollback_bundle_dir, runtime_link_path)
+                    if previous_mutated and layout == "immutable_symlink":
+                        if orig_previous_target is not None:
+                            _restore_raw_symlink(previous_link_path, orig_previous_target)
+                        elif os.path.lexists(previous_link_path):
+                            previous_link_path.unlink()
+                    if plist_mutated:
+                        atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
+                    if profile_mutated or profile_path.read_bytes() != orig_profile_bytes:
+                        atomic_write_bytes(profile_path, orig_profile_bytes, mode=0o600)
+                    if rb_unit_mutated:
+                        if orig_rb_unit_bytes is not None:
+                            atomic_write_bytes(rollback_unit_path, orig_rb_unit_bytes, mode=0o600)
+                        elif os.path.lexists(rollback_unit_path):
+                            rollback_unit_path.unlink()
+                        if orig_rb_plist_bak_bytes is not None:
+                            atomic_write_bytes(rollback_plist_bak_path, orig_rb_plist_bak_bytes, mode=0o600)
+                        elif os.path.lexists(rollback_plist_bak_path):
+                            rollback_plist_bak_path.unlink()
 
-                # Never leave a passing probe attestation after failure
-                probe_att_path = output_dir / ".local-host-probe.json"
-                if probe_att_path.exists():
-                    probe_att_path.unlink()
+                    # Never leave a passing probe attestation after failure
+                    probe_att_path = output_dir / ".local-host-probe.json"
+                    if probe_att_path.exists():
+                        probe_att_path.unlink()
 
-                if not skip_launchd and (service_restarted or payload_mutated or plist_mutated):
-                    # Within ThrottleInterval (10s) -> origin-only bootout+bootstrap avoids 10s throttle stall!
-                    rb_service = svc.restart_origin_and_verify(
-                        label=origin_label,
-                        plist_path=origin_plist_path,
-                        host=origin_host,
-                        port=origin_port,
-                        expected_runtime_dir=current_resolved,
-                        expected_status=expected_http,
-                        use_bootout_bootstrap=True,
-                    )
-            except Exception as exc2:
-                rb_error = str(exc2)
+                    if not skip_launchd:
+                        if service_restarted or payload_mutated or plist_mutated:
+                            # Within ThrottleInterval (10s) -> origin-only bootout+bootstrap avoids 10s throttle stall!
+                            rb_service = svc.restart_origin_and_verify(
+                                label=origin_label,
+                                plist_path=origin_plist_path,
+                                host=origin_host,
+                                port=origin_port,
+                                expected_runtime_dir=current_resolved,
+                                expected_status=expected_http,
+                                use_bootout_bootstrap=True,
+                            )
+                        else:
+                            live_pid = svc.get_pid(origin_label)
+                            live_http = svc.check_http_loopback(origin_host, origin_port)
+                            live_cwd = svc.get_live_cwd(live_pid) if live_pid else None
+                            live_cwd_ok = bool(live_cwd is not None and live_cwd.resolve() == current_resolved)
+                            rb_service = {
+                                "skipped": False,
+                                "restarted": False,
+                                "pid": live_pid,
+                                "http_status": live_http,
+                                "cwd_matches": live_cwd_ok,
+                                "healthy": bool(live_pid is not None and live_http == expected_http and live_cwd_ok),
+                            }
+                except Exception as exc2:
+                    rb_error = str(exc2)
 
-            rb_elapsed_ms = round((time.perf_counter() - rb_started) * 1000.0, 2)
-            # R2-P2-5: Rehash actual on-disk runtime after rollback attempt & distinguish intended vs observed vs serving!
-            primary_error = str(cutover_exc)
-            recovery_error = rb_error
-            combined_errors = [primary_error] + ([recovery_error] if recovery_error else [])
-            observed_on_disk_fp = _observe_on_disk_fingerprint(runtime_link_path, layout)
-            on_disk_restored = (observed_on_disk_fp == current_fp)
-            serving_confirmed = bool(
-                recovery_error is None
-                and on_disk_restored
-                and (skip_launchd or rb_service.get("healthy") is True)
-            )
-            auto_rolled_back = bool(recovery_error is None and on_disk_restored and serving_confirmed)
-            rb_receipt = {
-                "operation": "auto_rollback",
-                "timestamp_utc": utc_iso(),
-                "trigger_error": primary_error,
-                "primary_error": primary_error,
-                "recovery_error": recovery_error,
-                "errors": combined_errors,
-                "layout": layout,
-                "failed_candidate_fingerprint": cand_manifest["content_fingerprint"],
-                "intended_target_fingerprint": current_fp,
-                "observed_on_disk_fingerprint": observed_on_disk_fp,
-                "on_disk_restored": on_disk_restored,
-                "serving_confirmed": serving_confirmed,
-                "restored_fingerprint": observed_on_disk_fp if on_disk_restored else None,
-                "policy_preserved_untouched": True,
-                "rollback_elapsed_ms": rb_elapsed_ms,
-                "service": rb_service,
-                "rollback_error": recovery_error,
-            }
-            rb_receipt_path = private_dir / "auto-rollback-receipt.json"
-            try:
-                atomic_write_json(rb_receipt_path, rb_receipt, mode=0o600)
-            except Exception as rec_write_exc:
-                rb_receipt["receipt_write_error"] = str(rec_write_exc)
-            try:
-                call_ops_refresh(
-                    orig_profile,
-                    releases_path=releases_path,
-                    skip_live_service_checks=ops_skip_live,
-                    no_materialize=True,
+                rb_elapsed_ms = round((time.perf_counter() - rb_started) * 1000.0, 2)
+                # R2-P2-5 + R3-P2-3: Rehash actual on-disk runtime after rollback attempt & never report
+                # serving_confirmed=True when launchd service verification was skipped!
+                primary_error = str(cutover_exc)
+                recovery_error = rb_error
+                combined_errors = [primary_error] + ([recovery_error] if recovery_error else [])
+                observed_on_disk_fp = _observe_on_disk_fingerprint(runtime_link_path, layout)
+                on_disk_restored = (observed_on_disk_fp == current_fp)
+                service_check_skipped = bool(skip_launchd)
+                serving_confirmed = bool(
+                    not service_check_skipped
+                    and recovery_error is None
+                    and on_disk_restored
+                    and rb_service.get("healthy") is True
                 )
-            except Exception:
-                pass
-            return {
-                "ok": False,
+                serving_status = (
+                    "skipped"
+                    if service_check_skipped
+                    else ("confirmed" if serving_confirmed else "unconfirmed")
+                )
+                auto_rolled_back = bool(
+                    recovery_error is None
+                    and on_disk_restored
+                    and (service_check_skipped or serving_confirmed)
+                )
+                rb_receipt = {
+                    "operation": "auto_rollback",
+                    "timestamp_utc": utc_iso(),
+                    "trigger_error": primary_error,
+                    "primary_error": primary_error,
+                    "recovery_error": recovery_error,
+                    "errors": combined_errors,
+                    "layout": layout,
+                    "failed_candidate_fingerprint": cand_manifest["content_fingerprint"],
+                    "intended_target_fingerprint": current_fp,
+                    "observed_on_disk_fingerprint": observed_on_disk_fp,
+                    "on_disk_restored": on_disk_restored,
+                    "service_check_skipped": service_check_skipped,
+                    "serving_status": serving_status,
+                    "serving_confirmed": serving_confirmed,
+                    "restored_fingerprint": observed_on_disk_fp if on_disk_restored else None,
+                    "policy_preserved_untouched": True,
+                    "rollback_elapsed_ms": rb_elapsed_ms,
+                    "service": rb_service,
+                    "rollback_error": recovery_error,
+                }
+                rb_receipt_path = private_dir / "auto-rollback-receipt.json"
+                try:
+                    atomic_write_json(rb_receipt_path, rb_receipt, mode=0o600)
+                except Exception as rec_write_exc:
+                    rb_receipt["receipt_write_error"] = str(rec_write_exc)
+                try:
+                    call_ops_refresh(
+                        orig_profile,
+                        releases_path=effective_releases_path,
+                        skip_live_service_checks=ops_skip_live,
+                        no_materialize=True,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "operation": "upgrade",
+                    "auto_rolled_back": auto_rolled_back,
+                    "error": primary_error,
+                    "primary_error": primary_error,
+                    "recovery_error": recovery_error,
+                    "errors": combined_errors,
+                    "intended_target_fingerprint": current_fp,
+                    "observed_on_disk_fingerprint": observed_on_disk_fp,
+                    "on_disk_restored": on_disk_restored,
+                    "service_check_skipped": service_check_skipped,
+                    "serving_status": serving_status,
+                    "serving_confirmed": serving_confirmed,
+                    "rollback_receipt_path": str(rb_receipt_path),
+                    "rollback": rb_receipt,
+                    "timing": timing.to_dict(),
+                }
+
+            receipt = {
                 "operation": "upgrade",
-                "auto_rolled_back": auto_rolled_back,
-                "error": primary_error,
-                "primary_error": primary_error,
-                "recovery_error": recovery_error,
-                "errors": combined_errors,
-                "intended_target_fingerprint": current_fp,
-                "observed_on_disk_fingerprint": observed_on_disk_fp,
-                "on_disk_restored": on_disk_restored,
-                "serving_confirmed": serving_confirmed,
-                "rollback_receipt_path": str(rb_receipt_path),
-                "rollback": rb_receipt,
-                "timing": timing.to_dict(),
+                "timestamp_utc": utc_iso(),
+                "layout": layout,
+                "previous_fingerprint": current_fp,
+                "active_fingerprint": cand_manifest["content_fingerprint"],
+                "target_version": target_ver,
+                "bundle_source": staged["source"],
+                "fallback_reason": staged["fallback_reason"],
+                "tier": tier_info,
+                "policy_preserved_untouched": True,
+                "tunnel_pid_preserved": True,
+                "service": post_service,
+                "attestation_path": str(att_path),
             }
+            receipt_path = Path(args.receipt).expanduser().resolve() if args.receipt else (private_dir / "upgrade-receipt.json")
+            atomic_write_json(receipt_path, receipt, mode=0o600)
 
-        receipt = {
-            "operation": "upgrade",
-            "timestamp_utc": utc_iso(),
-            "layout": layout,
-            "previous_fingerprint": current_fp,
-            "active_fingerprint": cand_manifest["content_fingerprint"],
-            "target_version": target_ver,
-            "bundle_source": staged["source"],
-            "fallback_reason": staged["fallback_reason"],
-            "tier": tier_info,
-            "policy_preserved_untouched": True,
-            "tunnel_pid_preserved": True,
-            "service": post_service,
-            "attestation_path": str(att_path),
-        }
-        receipt_path = Path(args.receipt).expanduser().resolve() if args.receipt else (private_dir / "upgrade-receipt.json")
-        atomic_write_json(receipt_path, receipt, mode=0o600)
-
-        if tier == "tier0_patch":
-            if bool(ext_https_res.get("ok")) and bool(probe_b1.get("ok")) and bool(probe_b2.get("ok")):
-                next_step = "Tier 0 patch complete: 0 manual Web prompts needed (consumer host auto-verified)."
+            if tier == "tier0_patch":
+                if bool(ext_https_res.get("ok")) and bool(probe_b1.get("ok")) and bool(probe_b2.get("ok")):
+                    next_step = "Tier 0 patch complete: 0 manual Web prompts needed (consumer host auto-verified)."
+                else:
+                    next_step = (
+                        "Tier 0 patch complete (local probes passed, but external HTTPS 401 + OAuth discovery was "
+                        "not completed; attestation all_passed=false — run `verify` without --skip-external-https "
+                        "before treating this host as auto-verified)."
+                    )
+            elif tier == "tier1_core":
+                next_step = (
+                    f"Tier 1 core upgrade complete: run 1 fast-model Web canary prompt on changed domains "
+                    f"({', '.join(tier_info.get('changed_domains') or ['core'])}) and record `release_canary`."
+                )
             else:
                 next_step = (
-                    "Tier 0 patch complete (local probes passed, but external HTTPS 401 + OAuth discovery was "
-                    "not completed; attestation all_passed=false — run `verify` without --skip-external-https "
-                    "before treating this host as auto-verified)."
+                    "Tier 2 major/dep/schema upgrade complete: refresh ChatGPT/Gemini connector if tool schemas changed "
+                    "and run targeted Web verification on changed surface."
                 )
-        elif tier == "tier1_core":
-            next_step = (
-                f"Tier 1 core upgrade complete: run 1 fast-model Web canary prompt on changed domains "
-                f"({', '.join(tier_info.get('changed_domains') or ['core'])}) and record `release_canary`."
-            )
-        else:
-            next_step = (
-                "Tier 2 major/dep/schema upgrade complete: refresh ChatGPT/Gemini connector if tool schemas changed "
-                "and run targeted Web verification on changed surface."
-            )
 
-        return {
-            "ok": True,
-            "operation": "upgrade",
-            "idempotent_noop": False,
-            "layout": layout,
-            "version": target_ver,
-            "previous_fingerprint": current_fp,
-            "active_fingerprint": cand_manifest["content_fingerprint"],
-            "bundle_source": staged["source"],
-            "fallback_reason": staged["fallback_reason"],
-            "tier": tier_info,
-            "deps_changed": deps_changed,
-            "service": post_service,
-            "layer_b": {"probe_b1": probe_b1, "probe_b2": probe_b2, "external_https": ext_https_res},
-            "attestation_path": str(att_path),
-            "receipt_path": str(receipt_path),
-            "ops": {"ok": ops_res["ok"], "snapshot_seq": ops_res.get("snapshot_seq")},
-            "next_step": next_step,
-            "timing": timing.to_dict(),
-        }
+            return {
+                "ok": True,
+                "operation": "upgrade",
+                "idempotent_noop": False,
+                "layout": layout,
+                "version": target_ver,
+                "previous_fingerprint": current_fp,
+                "active_fingerprint": cand_manifest["content_fingerprint"],
+                "bundle_source": staged["source"],
+                "fallback_reason": staged["fallback_reason"],
+                "tier": tier_info,
+                "deps_changed": deps_changed,
+                "service": post_service,
+                "layer_b": {"probe_b1": probe_b1, "probe_b2": probe_b2, "external_https": ext_https_res},
+                "attestation_path": str(att_path),
+                "receipt_path": str(receipt_path),
+                "ops": {"ok": ops_res["ok"], "snapshot_seq": ops_res.get("snapshot_seq")},
+                "next_step": next_step,
+                "timing": timing.to_dict(),
+            }
+        finally:
+            remove_tree_safe(tmp_stage)
     finally:
-        remove_tree_safe(tmp_stage)
+        if dry_sync_tmp is not None:
+            remove_tree_safe(dry_sync_tmp)
 
 
 # ---------------------------------------------------------------------------
@@ -5029,10 +5226,12 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
                     f"Post-rollback plist ProgramArguments[0] mismatch: expected {expected_py_str!r}, got {plist_py!r}"
                 )
     except Exception as rb_exc:
-        # R2-P2-5: Restore pre-rollback state and preserve BOTH primary + recovery errors and on-disk vs serving status!
+        # R2-P2-5 + R3-P2-3: Restore pre-rollback state and preserve BOTH primary + recovery errors,
+        # without ever reporting serving_confirmed=True when service checks were skipped!
         primary_error = str(rb_exc)
         recovery_error: str | None = None
-        rec_svc_info: dict[str, Any] = {"skipped": skip_launchd}
+        service_check_skipped = bool(skip_launchd or not origin_label)
+        rec_svc_info: dict[str, Any] = {"skipped": service_check_skipped}
         try:
             if payload_swapped:
                 if layout == "immutable_symlink":
@@ -5043,7 +5242,7 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
                 atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
             if profile_swapped:
                 atomic_write_bytes(profile_path, orig_profile_bytes, mode=0o600)
-            if not skip_launchd and origin_label:
+            if not service_check_skipped:
                 rec_svc_info = svc.restart_origin_and_verify(
                     label=origin_label,
                     plist_path=origin_plist_path,
@@ -5058,11 +5257,21 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
         observed_on_disk_fp = _observe_on_disk_fingerprint(runtime_link_path, layout)
         on_disk_restored = bool(before_fp is not None and observed_on_disk_fp == before_fp)
         serving_confirmed = bool(
+            not service_check_skipped
+            and recovery_error is None
+            and on_disk_restored
+            and rec_svc_info.get("healthy") is True
+        )
+        serving_status = (
+            "skipped"
+            if service_check_skipped
+            else ("confirmed" if serving_confirmed else "unconfirmed")
+        )
+        reverted_cleanly = bool(
             recovery_error is None
             and on_disk_restored
-            and (skip_launchd or rec_svc_info.get("healthy") is True)
+            and (service_check_skipped or serving_confirmed)
         )
-        reverted_cleanly = bool(recovery_error is None and on_disk_restored and serving_confirmed)
         combined_errors = [primary_error] + ([recovery_error] if recovery_error else [])
         details = {
             "primary_error": primary_error,
@@ -5071,16 +5280,24 @@ def cmd_rollback(args: argparse.Namespace, *, service: ServiceController | None 
             "intended_target_fingerprint": before_fp,
             "observed_on_disk_fingerprint": observed_on_disk_fp,
             "on_disk_restored": on_disk_restored,
+            "service_check_skipped": service_check_skipped,
+            "serving_status": serving_status,
             "serving_confirmed": serving_confirmed,
             "reverted_cleanly": reverted_cleanly,
             "recovery_service": rec_svc_info,
         }
-        if reverted_cleanly:
+        if reverted_cleanly and serving_confirmed:
             msg = f"Rollback failed and reverted to prior state (serving confirmed): {primary_error}"
+        elif reverted_cleanly and service_check_skipped:
+            msg = (
+                f"Rollback failed and reverted on-disk state "
+                f"(service check skipped; serving_confirmed=False): {primary_error}"
+            )
         else:
             msg = (
                 f"Rollback failed AND recovery did not confirm serving "
-                f"(on_disk_restored={on_disk_restored}, serving_confirmed={serving_confirmed}): "
+                f"(on_disk_restored={on_disk_restored}, serving_status={serving_status}, "
+                f"serving_confirmed={serving_confirmed}): "
                 f"primary={primary_error}; recovery={recovery_error}"
             )
         raise RollbackRecoveryError(msg, details=details) from rb_exc
@@ -5751,6 +5968,7 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
     except Exception as mig_exc:
         # Automatic rollback-on-failure: restore legacy runtime files, plist, profile, and origin service
         rb_err: str | None = None
+        rb_svc_mig: dict[str, Any] = {"skipped": skip_launchd}
         try:
             for link_name in ("current", "previous"):
                 lp = runtime_path / link_name
@@ -5767,7 +5985,7 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
             atomic_write_bytes(origin_plist_path, orig_plist_bytes, mode=0o600)
             atomic_write_json(profile_path, profile, mode=0o600)
             if not skip_launchd:
-                svc.restart_origin_and_verify(
+                rb_svc_mig = svc.restart_origin_and_verify(
                     label=profile["origin_label"],
                     plist_path=origin_plist_path,
                     host=profile.get("origin_host", DEFAULT_ORIGIN_HOST),
@@ -5778,13 +5996,37 @@ def cmd_migrate_layout(args: argparse.Namespace, *, service: ServiceController |
                 )
         except Exception as exc2:
             rb_err = str(exc2)
+        observed_mig_fp = _observe_on_disk_fingerprint(runtime_path, "legacy_inplace")
+        on_disk_restored = (observed_mig_fp == current_manifest["content_fingerprint"])
+        service_check_skipped = bool(skip_launchd)
+        serving_confirmed = bool(
+            not service_check_skipped
+            and rb_err is None
+            and on_disk_restored
+            and rb_svc_mig.get("healthy") is True
+        )
+        serving_status = (
+            "skipped"
+            if service_check_skipped
+            else ("confirmed" if serving_confirmed else "unconfirmed")
+        )
+        auto_rolled_back = bool(
+            rb_err is None and on_disk_restored and (service_check_skipped or serving_confirmed)
+        )
         return {
             "ok": False,
             "operation": "migrate-layout",
-            "auto_rolled_back": rb_err is None,
+            "auto_rolled_back": auto_rolled_back,
             "error": str(mig_exc),
             "rollback_error": rb_err,
-            "layout": "legacy_inplace" if rb_err is None else "unknown",
+            "intended_target_fingerprint": current_manifest["content_fingerprint"],
+            "observed_on_disk_fingerprint": observed_mig_fp,
+            "on_disk_restored": on_disk_restored,
+            "service_check_skipped": service_check_skipped,
+            "serving_status": serving_status,
+            "serving_confirmed": serving_confirmed,
+            "service": rb_svc_mig,
+            "layout": "legacy_inplace" if on_disk_restored else "unknown",
             "timing": timing.to_dict(),
         }
 
@@ -5946,7 +6188,12 @@ def format_human_report(result: dict[str, Any]) -> str:
     if result.get("error"):
         lines.append(f"Error: {result['error']}")
     if result.get("auto_rolled_back"):
-        lines.append("Auto-Rollback: SUCCEEDED (previous release restored; policy untouched)")
+        if result.get("service_check_skipped"):
+            lines.append("Auto-Rollback: ON-DISK RESTORED (service check skipped; serving not confirmed; policy untouched)")
+        elif result.get("serving_confirmed") is True:
+            lines.append("Auto-Rollback: SUCCEEDED (previous release restored and serving confirmed; policy untouched)")
+        else:
+            lines.append("Auto-Rollback: ON-DISK RESTORED (previous release restored; policy untouched)")
 
     if isinstance(result.get("checks"), list):
         lines.append("")

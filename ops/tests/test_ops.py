@@ -3080,6 +3080,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
         tier = rt.get("active_tool_tier") or "14"
         schemas = rt.get("tool_schema_digests") or {}
         obs_schema = schemas.get(tier) or ("e" * 64)
+        enabled_sources = [k for k, v in (snap.get("sources") or {}).items() if v.get("enabled")]
         body = {
             "schema_version": 1,
             "host_id": snap["host_id"],
@@ -3099,7 +3100,9 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             "observed_tool_count": int(tier),
             "observed_tool_schema_digest": obs_schema,
             "projects_checked": len(snap.get("projects") or []),
-            "sources_checked": [k for k, v in (snap.get("sources") or {}).items() if v.get("enabled")],
+            "sources_checked": enabled_sources,
+            "source_sample_states": {s: "absent" for s in enabled_sources},
+            "scanned_message_bodies": 0,
             "redaction_leaks_found": 0,
             "negative_checks_passed": [
                 "unauthorized_project_isolation",
@@ -4990,11 +4993,11 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             self.assertIs(parsed["external_mcp_401_ok"], True)
             self.assertIs(parsed["external_oauth_discovery_ok"], True)
 
-            # Clean sample states (inspected / absent only) with affirmative MCP 401 + OAuth -> all_passed=True!
+            # Clean sample states (inspected / absent for every checked source) with affirmative MCP 401 + OAuth -> all_passed=True!
             clean_att = self._make_signed_probe_attestation(
                 base_snap,
                 upgrade_tier="tier0_patch",
-                source_sample_states={"codex": "inspected", "antigravity": "absent"},
+                source_sample_states={"codex": "inspected", "antigravity": "absent", "deepseek": "absent"},
                 scanned_message_bodies=3,
                 external_mcp_401_ok=True,
                 external_oauth_discovery_ok=True,
@@ -5079,7 +5082,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             # but R2-P1-4 requires affirmative True on both split fields for all_passed=True!
             legacy_body = {
                 k: v for k, v in self._make_signed_probe_attestation(base_snap, upgrade_tier="tier0_patch").items()
-                if k not in ("self_sha256", "external_mcp_401_ok", "external_oauth_discovery_ok")
+                if k not in ("self_sha256", "external_mcp_401_ok", "external_oauth_discovery_ok", "source_sample_states", "scanned_message_bodies")
             }
             legacy_att = with_self_sha256(legacy_body)
             p_leg = _val(legacy_att)
@@ -5585,11 +5588,11 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 self.assertFalse(att_out["all_passed"], f"{label}: all_passed must be False")
                 self.assertEqual(cell_st, "stale", f"{label}: changed cell must NOT become consumer_verified")
 
-            # Positive control: affirmative MCP 401 + OAuth + all 3 neg checks + inspected/absent samples -> consumer_verified!
+            # Positive control: affirmative MCP 401 + OAuth + all 3 neg checks + inspected/absent for every checked source -> consumer_verified!
             att_pos, cell_pos = _eval_with_att({
                 "external_mcp_401_ok": True,
                 "external_oauth_discovery_ok": True,
-                "source_sample_states": {"codex": "inspected", "antigravity": "absent"},
+                "source_sample_states": {"codex": "inspected", "antigravity": "absent", "deepseek": "absent"},
                 "scanned_message_bodies": 2,
                 "all_passed": True,
             })
@@ -5597,6 +5600,434 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             assert att_pos is not None
             self.assertTrue(att_pos["all_passed"])
             self.assertEqual(cell_pos, "consumer_verified")
+
+    def test_47_r4_p1_1_host_only_canary_baseline_persists_across_major_to_patch(self) -> None:
+        """R4 R3-P1-1: host-only independent canary baseline (0 positive cells) persists across major -> patch until discharged."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-p1-1-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-host-only")
+            state_dir = root / "state"
+            out_dir = root / "out"
+            prof = {
+                "host_id": "mbp-honly", "display_name": "MBP HostOnly", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            base_snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            t0 = datetime(2026, 6, 3, 12, 0, 0, tzinfo=timezone.utc)
+            pol_fp = base_snap["policy"]["host_security_boundary_digest"]
+
+            # v0 (0.6.6 baseline), v1 (0.6.7 cloudflare.py + history Tier 2 major), v2 (0.6.8 Tier 0 patch vs v1),
+            # and v0_patch (pure Tier 0 patch vs v0)
+            m_v0 = self._make_v2_manifest_dict("ho-v0")
+            m_v1 = self._make_v2_manifest_dict(
+                "ho-v0",
+                content_fingerprint=sha256_canonical("ho-v1:fp"),
+                code_fingerprint=sha256_canonical("ho-v1:code"),
+                unmapped_entrypoints_digest=sha256_canonical("ho-v1:cf-changed"),
+                domain_code_digests={
+                    "agent_history": sha256_canonical("ho-v1:ah"),
+                    "non_public_content_redaction": sha256_canonical("ho-v1:red"),
+                },
+            )
+            m_v2 = json.loads(json.dumps(m_v1))
+            m_v2["content_fingerprint"] = sha256_canonical("ho-v2:fp")
+            m_v2["code_fingerprint"] = sha256_canonical("ho-v2:code")
+            m_v2["domain_code_digests"]["non_public_content_redaction"] = sha256_canonical("ho-v2:red")
+
+            m_v0_patch = self._make_v2_manifest_dict(
+                "ho-v0",
+                content_fingerprint=sha256_canonical("ho-v0p:fp"),
+                code_fingerprint=sha256_canonical("ho-v0p:code"),
+                domain_code_digests={"non_public_content_redaction": sha256_canonical("ho-v0p:red")},
+            )
+
+            rel = json.loads(json.dumps(self.releases_doc))
+            for ver, m in (("0.6.6", m_v0), ("0.6.7", m_v1), ("0.6.8", m_v2), ("0.6.9", m_v0_patch)):
+                rel["releases"][ver] = {
+                    "version": ver, "status": "approved_production", "tag": f"v{ver}", "git_main_commit": None,
+                    "version_dir": "versions/0.6.5", "snapshot_id": f"syn-{ver}",
+                    "source_content_fingerprint": sha256_canonical(f"src-{ver}"),
+                    "candidate_fingerprint": m["content_fingerprint"],
+                    "rollback_fingerprint": sha256_canonical(f"rb-{ver}"),
+                    "payload_file_count": 70,
+                    **{k: m[k] for k in ("manifest_schema_version", "code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest", "unmapped_entrypoints_digest", "unmapped_other_code_digest", "tool_schema_digests", "domain_code_digests")},
+                }
+
+            def _pub(ver: str, m: dict, seq: int, att_tier: str, ts: datetime) -> dict:
+                rel["current_stable"] = ver
+                s = json.loads(json.dumps(base_snap))
+                s["snapshot_seq"] = seq
+                s["captured_at_utc"] = ts.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                s["runtime"].update({
+                    "content_fingerprint": m["content_fingerprint"],
+                    "manifest_schema_version": 2,
+                    "code_fingerprint": m["code_fingerprint"],
+                    "requirements_sha256": m["requirements_sha256"],
+                    "server_wiring_digest": m["server_wiring_digest"],
+                    "history_core_digest": m["history_core_digest"],
+                    "export_protocol_digest": m["export_protocol_digest"],
+                    "unmapped_entrypoints_digest": m["unmapped_entrypoints_digest"],
+                    "unmapped_other_code_digest": m["unmapped_other_code_digest"],
+                    "tool_schema_digests": m["tool_schema_digests"],
+                    "active_tool_tier": "14",
+                    "active_tool_schema_digest": m["tool_schema_digests"]["14"],
+                    "domain_code_digests": m["domain_code_digests"],
+                })
+                att = self._make_signed_probe_attestation(s, upgrade_tier=att_tier)
+                s["host_probe_attestation"] = {k: v for k, v in att.items() if k != "self_sha256"}
+                atomic_write_json(state_dir / "hosts" / "mbp-honly" / "snapshot.json", with_self_sha256(s), mode=0o600)
+                return compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=ts)
+
+            # Seed EXACTLY ONE ledger event: an accepted independent host release_canary on v0 (0 positive per-cell records!)
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-honly", "target_type": "release_canary",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": t0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_v0["content_fingerprint"],
+                "verified_policy_digest": pol_fp, "verified_item_scope_digest": pol_fp,
+                "canary_tier": "tier2_major", "sample_summary": "v0 host canary ok", "report_path": "private/c0.md",
+            })
+
+            # Baseline on v0: canary passed; record exact count of unverified cells (2 projects x 3 sources + 2 caps + 4 neg = 12)
+            mod_v0 = _pub("0.6.6", m_v0, 2, "tier0_patch", t0 + timedelta(seconds=10))
+            base_unverified = mod_v0["summary"]["pending_target_count"]
+            self.assertEqual(base_unverified, 12)
+            self.assertEqual(mod_v0["hosts"][0]["release_canary"]["status"], "passed")
+
+            # Positive control: pure Tier 0 patch v0 -> v0_patch does NOT emit spurious canary!
+            mod_v0p = _pub("0.6.9", m_v0_patch, 3, "tier0_patch", t0 + timedelta(seconds=20))
+            self.assertEqual(mod_v0p["summary"]["pending_target_count"], base_unverified)
+            self.assertEqual(mod_v0p["hosts"][0]["release_canary"]["status"], "not_required")
+
+            # Hop 1: v0 -> v1 (Tier 2 major: cloudflare.py + history) with IDENTICAL 1-event ledger -> 12 + 1 = 13!
+            t1 = t0 + timedelta(minutes=1)
+            mod_v1 = _pub("0.6.7", m_v1, 4, "tier2_major", t1)
+            self.assertEqual(mod_v1["summary"]["pending_target_count"], base_unverified + 1)
+            self.assertTrue(mod_v1["hosts"][0]["release_canary"]["required"])
+            self.assertEqual(mod_v1["hosts"][0]["release_canary"]["status"], "pending")
+            self.assertEqual(mod_v1["hosts"][0]["release_canary"]["tier"], "tier2_major")
+
+            # Hop 2: v1 -> v2 (Tier 0 patch vs v1, att="tier0_patch") with IDENTICAL 1-event ledger -> MUST STAY 13!
+            t2 = t0 + timedelta(minutes=2)
+            mod_v2 = _pub("0.6.8", m_v2, 5, "tier0_patch", t2)
+            self.assertEqual(mod_v2["summary"]["pending_target_count"], base_unverified + 1)
+            self.assertTrue(mod_v2["hosts"][0]["release_canary"]["required"])
+            self.assertEqual(mod_v2["hosts"][0]["release_canary"]["status"], "pending")
+            self.assertEqual(mod_v2["hosts"][0]["release_canary"]["tier"], "tier2_major")
+            self.assertEqual(mod_v2["hosts"][0]["matrix"]["proj-a"]["codex"]["status"], "unverified")
+            canary_t = [t for t in mod_v2["acceptance_targets"] if t["target_type"] == "release_canary"]
+            self.assertEqual(len(canary_t), 1)
+            self.assertEqual(canary_t[0]["canary_tier"], "tier2_major")
+
+            # Hop 2b (#79 tightening): verifying 1 unrelated cell on v1 (without discharging the v1 host canary)
+            # and then patching v1 -> v2 MUST STILL retain the undischarged host canary (v0 -> v2 = tier2_major)!
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-honly", "target_type": "capability", "capability_id": "project_files_read",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": (t1 + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_v1["content_fingerprint"],
+                "verified_policy_digest": pol_fp,
+                "verified_item_scope_digest": base_snap["capabilities"]["project_files_read"]["capability_scope_digest"],
+                "verified_domain_code_digest": m_v1["domain_code_digests"]["project_files_read"],
+                "verified_requirements_sha256": m_v1["requirements_sha256"],
+                "verified_tool_schema_digest": m_v1["tool_schema_digests"]["14"],
+                "verified_server_wiring_digest": m_v1["server_wiring_digest"],
+                "verified_core_auth_digest": m_v1["domain_code_digests"]["core_auth"],
+                "verified_export_protocol_digest": m_v1["export_protocol_digest"],
+                "tested_projects": ["proj-a"], "sample_summary": "v1 files ok", "report_path": "private/v1f.md",
+            })
+            mod_v2_one_cell = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2 + timedelta(seconds=2))
+            self.assertEqual(mod_v2_one_cell["hosts"][0]["capabilities"]["project_files_read"]["acceptance_status"], "passed_real")
+            self.assertTrue(mod_v2_one_cell["hosts"][0]["release_canary"]["required"])
+            self.assertEqual(mod_v2_one_cell["hosts"][0]["release_canary"]["status"], "pending")
+            self.assertEqual(mod_v2_one_cell["hosts"][0]["release_canary"]["tier"], "tier2_major")
+            self.assertEqual(mod_v2_one_cell["summary"]["pending_target_count"], base_unverified)  # 11 unverified + 1 canary
+
+            # Differently bound canary (wrong policy_digest) MUST NOT discharge v2!
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-honly", "target_type": "release_canary",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": (t2 + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_v2["content_fingerprint"],
+                "verified_policy_digest": sha256_canonical("wrong-policy"),
+                "verified_item_scope_digest": sha256_canonical("wrong-policy"),
+                "canary_tier": "tier2_major", "sample_summary": "wrong pol", "report_path": "private/cbad.md",
+            })
+            mod_v2_wrong = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2 + timedelta(seconds=6))
+            self.assertEqual(mod_v2_wrong["summary"]["pending_target_count"], base_unverified)  # 11 unverified + 1 canary
+            self.assertEqual(mod_v2_wrong["hosts"][0]["release_canary"]["status"], "pending")
+
+            # Valid independent release_canary bound to (v2, pol_fp) discharges host canary -> drops cleanly to 11!
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-honly", "target_type": "release_canary",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "owner",
+                "verified_at_utc": (t2 + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_v2["content_fingerprint"],
+                "verified_policy_digest": pol_fp, "verified_item_scope_digest": pol_fp,
+                "canary_tier": "tier2_major", "sample_summary": "v2 discharged", "report_path": "private/c2.md",
+            })
+            mod_v2_done = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=t2 + timedelta(seconds=12))
+            self.assertEqual(mod_v2_done["summary"]["pending_target_count"], base_unverified - 1)
+            self.assertEqual(mod_v2_done["hosts"][0]["release_canary"]["status"], "passed")
+
+    def test_48_r4_p1_2_cached_ops_rejects_git_worktree_move_and_nested_repo_worktree(self) -> None:
+        """R4 R3-P1-2: cached ops validation catches `git worktree move` and nested-repo linked worktree in directory project."""
+        from ops.inspect_host import discover_live_effective_worktree_topology
+
+        with tempfile.TemporaryDirectory(prefix="ops-r4-p1-2-") as td:
+            root = Path(td).resolve()
+
+            # --- Case A: Repository project + `git worktree move` onto output_dir ---
+            base_a = root / "case-a"
+            rt_a = self._copy_runtime(base_a / "runtime")
+            proj_repo = base_a / "workspaces" / "proj-repo"
+            _init_git_repo(proj_repo)
+            wt_old = base_a / "wt-old"
+            wt_moved = base_a / "wt-moved"
+            _git(proj_repo, "worktree", "add", str(wt_old), "-b", "wt-a")
+
+            out_a = wt_moved / "ops-out"
+            cfg_a = _write_json(base_a / "projects.json", {
+                "projects": [{"id": "proj-repo", "name": "Repo Proj", "root": str(proj_repo), "exclude": []}],
+            })
+            argv_a = [sys.executable, "-B", str(rt_a / "run_release.py"), "--config", str(cfg_a)]
+            prof_a = {
+                "host_id": "wt-move-h", "display_name": "WT Move Host", "host_role": "consumer",
+                "runtime_dir": str(rt_a), "python_bin": sys.executable,
+                "state_dir": str(base_a / "state"), "output_dir": str(out_a),
+            }
+            insp_a = inspect_host(
+                prof_a, direct_argv=argv_a, skip_live_service_checks=True,
+                write_snapshot=True, return_worktree_scopes=True,
+            )
+            snap_a = insp_a["snapshot"]
+            scopes_a = insp_a["worktree_scopes"]
+            self.assertTrue(snap_a["boundary_check"]["output_dir_protected_from_mcp"])
+
+            # Positive control: before move, cached verify & refresh succeed without spawning live inspect_host!
+            with mock.patch("ops.inspect_host.inspect_host", side_effect=AssertionError("unexpected inspect_host")):
+                verify_profile_write_boundaries(
+                    prof_a, direct_argv=argv_a, skip_live_service_checks=True,
+                    verified_snapshot=snap_a, verified_worktree_scopes=scopes_a,
+                )
+            with mock.patch("ops.mcp_ops.inspect_host", side_effect=AssertionError("unexpected inspect_host")):
+                res_before = refresh_host_ops(
+                    prof_a, releases_path=REPO_ROOT / "RELEASES.json",
+                    snapshot=snap_a, direct_argv=argv_a, skip_live_service_checks=True,
+                )
+            self.assertTrue(Path(res_before["outputs"]["dashboard_html"]).is_file())
+            shutil.rmtree(wt_moved)
+
+            # Now move the linked worktree onto wt_moved (covering out_a = wt_moved/ops-out!)
+            _git(proj_repo, "worktree", "move", str(wt_old), str(wt_moved))
+            self.assertTrue(wt_moved.is_dir())
+            self.assertFalse(out_a.exists())
+
+            with mock.patch("ops.mcp_ops.write_dashboard_outputs") as w_spy_a:
+                # Cached verify_profile_write_boundaries WITH stale scopes MUST fail closed!
+                with self.assertRaises(RuntimeError):
+                    verify_profile_write_boundaries(
+                        prof_a, direct_argv=argv_a, skip_live_service_checks=True,
+                        verified_snapshot=snap_a, verified_worktree_scopes=scopes_a,
+                    )
+                # Cached refresh_host_ops WITHOUT scopes MUST fail closed BEFORE writing!
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof_a, releases_path=REPO_ROOT / "RELEASES.json",
+                        snapshot=snap_a, direct_argv=argv_a, skip_live_service_checks=True,
+                    )
+                # Cached refresh_host_ops WITH stale scopes MUST also fail closed BEFORE writing!
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof_a, releases_path=REPO_ROOT / "RELEASES.json",
+                        snapshot=snap_a, worktree_scopes=scopes_a,
+                        direct_argv=argv_a, skip_live_service_checks=True,
+                    )
+                self.assertEqual(w_spy_a.call_count, 0)
+            self.assertFalse(out_a.exists())
+
+            # --- Case B: Authorized DIRECTORY project whose nested repo gains a linked worktree over output_dir ---
+            base_b = root / "case-b"
+            rt_b = self._copy_runtime(base_b / "runtime")
+            dir_proj = base_b / "workspaces" / "dir-proj"
+            nested_repo = dir_proj / "sub" / "nested-repo"
+            _init_git_repo(nested_repo)
+            nested_wt = base_b / "nested-wt"
+            out_b = nested_wt / "ops-out"
+            cfg_b = _write_json(base_b / "projects.json", {
+                "projects": [{"id": "dir-proj", "name": "Dir Proj", "root": str(dir_proj), "exclude": []}],
+            })
+            argv_b = [sys.executable, "-B", str(rt_b / "run_release.py"), "--config", str(cfg_b)]
+            prof_b = {
+                "host_id": "nested-wt-h", "display_name": "Nested WT Host", "host_role": "consumer",
+                "runtime_dir": str(rt_b), "python_bin": sys.executable,
+                "state_dir": str(base_b / "state"), "output_dir": str(out_b),
+            }
+            insp_b = inspect_host(
+                prof_b, direct_argv=argv_b, skip_live_service_checks=True,
+                write_snapshot=True, return_worktree_scopes=True,
+            )
+            snap_b = insp_b["snapshot"]
+            scopes_b = insp_b["worktree_scopes"]
+            self.assertTrue(snap_b["boundary_check"]["output_dir_protected_from_mcp"])
+
+            # Add linked worktree on the nested repository inside dir-proj covering out_b!
+            if nested_wt.exists():
+                shutil.rmtree(nested_wt)
+            _git(nested_repo, "worktree", "add", str(nested_wt), "-b", "nested-wt-br")
+            self.assertTrue(nested_wt.is_dir())
+            self.assertFalse(out_b.exists())
+
+            with mock.patch("ops.mcp_ops.write_dashboard_outputs") as w_spy_b:
+                with self.assertRaises(RuntimeError):
+                    verify_profile_write_boundaries(
+                        prof_b, direct_argv=argv_b, skip_live_service_checks=True,
+                        verified_snapshot=snap_b, verified_worktree_scopes=scopes_b,
+                    )
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof_b, releases_path=REPO_ROOT / "RELEASES.json",
+                        snapshot=snap_b, direct_argv=argv_b, skip_live_service_checks=True,
+                    )
+                with self.assertRaises(RuntimeError):
+                    refresh_host_ops(
+                        prof_b, releases_path=REPO_ROOT / "RELEASES.json",
+                        snapshot=snap_b, worktree_scopes=scopes_b,
+                        direct_argv=argv_b, skip_live_service_checks=True,
+                    )
+                self.assertEqual(w_spy_b.call_count, 0)
+            self.assertFalse(out_b.exists())
+
+            # --- Case C: Git worktree enumeration timeout fails closed (refuses cached shortcut) ---
+            with mock.patch("ops.inspect_host._git_worktree_roots_strict", return_value=None):
+                top_sha, top_scopes = discover_live_effective_worktree_topology(prof_b, direct_argv=argv_b)
+                self.assertIsNone(top_sha)
+                self.assertIsNone(top_scopes)
+
+    def test_49_r4_reader_hardening_missing_checked_source_in_sample_states(self) -> None:
+        """R4 reader hardening: checked source missing from source_sample_states stays readable but never yields all_passed/consumer_verified."""
+        with tempfile.TemporaryDirectory(prefix="ops-r4-rdr-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-rdr")
+            state_dir = root / "state"
+            out_dir = root / "out"
+            prof = {
+                "host_id": "mbp-rdr", "display_name": "MBP Reader", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            base_snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True)
+            now = datetime(2026, 6, 4, 12, 0, 0, tzinfo=timezone.utc)
+            pol_fp = base_snap["policy"]["host_security_boundary_digest"]
+
+            m_066 = self._make_v2_manifest_dict("rdr-066")
+            m_067 = self._make_v2_manifest_dict(
+                "rdr-066",
+                content_fingerprint=sha256_canonical("rdr-067:fp"),
+                code_fingerprint=sha256_canonical("rdr-067:code"),
+                domain_code_digests={
+                    "non_public_content_redaction": sha256_canonical("rdr-067:red"),
+                    "agent_history": sha256_canonical("rdr-067:ah"),
+                },
+            )
+            rel = json.loads(json.dumps(self.releases_doc))
+            for ver, m in (("0.6.6", m_066), ("0.6.7", m_067)):
+                rel["current_stable"] = ver
+                rel["releases"][ver] = {
+                    "version": ver, "status": "approved_production", "tag": f"v{ver}", "git_main_commit": None,
+                    "version_dir": "versions/0.6.5", "snapshot_id": f"syn-{ver}",
+                    "source_content_fingerprint": sha256_canonical(f"src-{ver}"),
+                    "candidate_fingerprint": m["content_fingerprint"],
+                    "rollback_fingerprint": sha256_canonical(f"rb-{ver}"),
+                    "payload_file_count": 70,
+                    **{k: m[k] for k in ("manifest_schema_version", "code_fingerprint", "requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest", "unmapped_entrypoints_digest", "unmapped_other_code_digest", "tool_schema_digests", "domain_code_digests")},
+                }
+
+            write_acceptance_record(state_dir, {
+                "host_id": "mbp-rdr", "target_type": "repo_agent", "project_id": "proj-a", "source_id": "codex",
+                "verdict": "passed_real", "evidence_tier": "real_chatgpt_business",
+                "verifier_role": "independent", "verified_by": "codex",
+                "verified_at_utc": now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                "verified_runtime_fingerprint": m_066["content_fingerprint"],
+                "verified_policy_digest": pol_fp,
+                "verified_item_scope_digest": base_snap["project_sources"]["proj-a"]["codex"]["item_scope_digest"],
+                "verified_domain_code_digest": m_066["domain_code_digests"]["agent_history"],
+                "verified_requirements_sha256": m_066["requirements_sha256"],
+                "verified_tool_schema_digest": m_066["tool_schema_digests"]["14"],
+                "verified_server_wiring_digest": m_066["server_wiring_digest"],
+                "verified_core_auth_digest": m_066["domain_code_digests"]["core_auth"],
+                "verified_export_protocol_digest": m_066["export_protocol_digest"],
+                "sample_summary": "ok", "report_path": "private/r.md",
+            })
+
+            def _eval_samples(checked: list[str], states: dict[str, str] | None, seq: int) -> tuple[dict | None, str]:
+                s = json.loads(json.dumps(base_snap))
+                s["snapshot_seq"] = seq
+                s["captured_at_utc"] = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                s["runtime"].update({
+                    "content_fingerprint": m_067["content_fingerprint"],
+                    "manifest_schema_version": 2,
+                    "code_fingerprint": m_067["code_fingerprint"],
+                    "requirements_sha256": m_067["requirements_sha256"],
+                    "server_wiring_digest": m_067["server_wiring_digest"],
+                    "history_core_digest": m_067["history_core_digest"],
+                    "export_protocol_digest": m_067["export_protocol_digest"],
+                    "unmapped_entrypoints_digest": m_067["unmapped_entrypoints_digest"],
+                    "unmapped_other_code_digest": m_067["unmapped_other_code_digest"],
+                    "tool_schema_digests": m_067["tool_schema_digests"],
+                    "active_tool_tier": "14",
+                    "active_tool_schema_digest": m_067["tool_schema_digests"]["14"],
+                    "domain_code_digests": m_067["domain_code_digests"],
+                })
+                att = self._make_signed_probe_attestation(
+                    s,
+                    upgrade_tier="tier0_patch",
+                    sources_checked=checked,
+                    source_sample_states=states,
+                    scanned_message_bodies=2 if (states and "inspected" in states.values()) else 0,
+                    all_passed=True,
+                )
+                att_body = {k: v for k, v in att.items() if k != "self_sha256"}
+                if states is None:
+                    att_body.pop("source_sample_states", None)
+                s["host_probe_attestation"] = att_body
+                atomic_write_json(state_dir / "hosts" / "mbp-rdr" / "snapshot.json", with_self_sha256(s), mode=0o600)
+                mod = compute_dashboard_model(load_state_bundle(state_dir, materialize_icloud=False), rel, now_utc=now)
+                h = mod["hosts"][0]
+                return h["host_probe_attestation"], h["matrix"]["proj-a"]["codex"]["status"]
+
+            # 1) Missing antigravity in source_sample_states -> readable, all_passed=False, cell stays stale!
+            att_miss, st_miss = _eval_samples(["codex", "antigravity"], {"codex": "inspected"}, 2)
+            self.assertIsNotNone(att_miss)
+            assert att_miss is not None
+            self.assertFalse(att_miss["all_passed"])
+            self.assertEqual(st_miss, "stale")
+
+            # 2) Omitted source_sample_states (None) when sources_checked=["codex"] -> readable, all_passed=False, cell stays stale!
+            att_none, st_none = _eval_samples(["codex"], None, 3)
+            self.assertIsNotNone(att_none)
+            assert att_none is not None
+            self.assertFalse(att_none["all_passed"])
+            self.assertEqual(st_none, "stale")
+
+            # 3) Empty sources_checked=[] with source_sample_states=None -> still passes cleanly!
+            att_empty, st_empty = _eval_samples([], None, 4)
+            self.assertIsNotNone(att_empty)
+            assert att_empty is not None
+            self.assertTrue(att_empty["all_passed"])
+            self.assertEqual(st_empty, "consumer_verified")
+
+            # 4) Complete source_sample_states for every checked source -> all_passed=True, cell becomes consumer_verified!
+            att_ok, st_ok = _eval_samples(["codex", "antigravity"], {"codex": "inspected", "antigravity": "absent"}, 5)
+            self.assertIsNotNone(att_ok)
+            assert att_ok is not None
+            self.assertTrue(att_ok["all_passed"])
+            self.assertEqual(st_ok, "consumer_verified")
 
 
 if __name__ == "__main__":

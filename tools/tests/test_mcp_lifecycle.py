@@ -2865,6 +2865,306 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertFalse(err.details["serving_confirmed"])
         self.assertFalse(err.details["reverted_cleanly"])
 
+    def test_r4_p2_01_b2_fallback_directory_project_nested_worktree_and_git_timeout(self) -> None:
+        # Authorized directory project (no top-level .git) containing a nested git repo with an external linked worktree!
+        dir_proj = (self.root / "dir-workspace").resolve()
+        nested_repo = dir_proj / "nested" / "subrepo"
+        nested_repo.mkdir(parents=True)
+        (nested_repo / "README.md").write_text("# nested repo\n", encoding="utf-8")
+        _git(nested_repo, "init", "-b", "main")
+        _git(nested_repo, "config", "user.email", "tester@example.com")
+        _git(nested_repo, "config", "user.name", "Tester")
+        _git(nested_repo, "add", "README.md")
+        _git(nested_repo, "commit", "-m", "init nested")
+
+        linked_wt = (self.root / "external-linked-wt").resolve()
+        _git(nested_repo, "worktree", "add", "-b", "ext-wt", str(linked_wt))
+        self.addCleanup(
+            lambda: subprocess.run(
+                ["git", "-C", str(nested_repo), "worktree", "remove", "--force", str(linked_wt)],
+                capture_output=True,
+            )
+        )
+
+        # Construct real v2 descriptor + store AND v1 --config pointing to dir_proj
+        v2_store = self.root / "dir-proj-v2-store"
+        (v2_store / "generations").mkdir(parents=True)
+        gen_id = "g" * 64
+        (v2_store / "generations" / f"{gen_id}.json").write_text(
+            json.dumps({"document": {"version": 2, "projects": [{"id": "dirproj", "root": str(dir_proj)}]}}),
+            encoding="utf-8",
+        )
+        (v2_store / "active.json").write_text(json.dumps({"generation_id": gen_id}), encoding="utf-8")
+        v2_desc = self.root / "dir-proj-policy.json"
+        v2_desc.write_text(json.dumps({"generation_directory": str(v2_store)}), encoding="utf-8")
+        v2_argv = [
+            sys.executable, "-B", "run_release.py",
+            "--history-policy-mode", "v2", "--agent-history-config", str(v2_desc),
+        ]
+
+        v1_cfg = self.root / "dir-proj-v1-config.json"
+        v1_cfg.write_text(json.dumps({"projects": [{"id": "dirproj", "root": str(dir_proj)}]}), encoding="utf-8")
+        v1_argv = [sys.executable, "-B", "run_release.py", "--config", str(v1_cfg)]
+
+        for label, argv in (("v2", v2_argv), ("v1", v1_argv)):
+            loaded = [str(p) for p in lc._load_trusted_host_project_roots(argv)]
+            self.assertIn(str(dir_proj), loaded, f"{label}: missing dir_proj in {loaded}")
+            self.assertIn(str(nested_repo.resolve()), loaded, f"{label}: missing nested_repo in {loaded}")
+            self.assertIn(str(linked_wt), loaded, f"{label}: missing linked_wt in {loaded}")
+
+        # _select_same_volume_sandbox_parent MUST reject a temp parent inside the linked worktree of the nested repo!
+        forbidden_paths = lc._load_trusted_host_project_roots(v2_argv)
+        nested_tmp = linked_wt / "nested-tmp"
+        nested_tmp.mkdir(exist_ok=True)
+        with patch.object(lc.tempfile, "gettempdir", return_value=str(nested_tmp)), patch.object(
+            lc,
+            "paths_overlap",
+            side_effect=lambda a, b: True
+            if Path(a).resolve() == Path("/private/tmp").resolve()
+            else (
+                Path(a).resolve().is_relative_to(Path(b).resolve())
+                or Path(b).resolve().is_relative_to(Path(a).resolve())
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as c_sel:
+                lc._select_same_volume_sandbox_parent(self.root, forbidden_paths)
+        self.assertIn("probe_b2_unavailable", str(c_sel.exception))
+
+        # git worktree enumeration timeout MUST fail closed (never silently return a 1-root list!)
+        real_run = lc.subprocess.run
+
+        def timeout_on_worktree(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and "worktree" in cmd:
+                raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=5)
+            return real_run(cmd, *a, **kw)
+
+        with patch.object(lc.subprocess, "run", side_effect=timeout_on_worktree):
+            with self.assertRaises(RuntimeError) as c_to:
+                lc._load_trusted_host_project_roots(v2_argv)
+        self.assertIn("probe_b2_unavailable", str(c_to.exception))
+
+        # Non-zero git worktree exit code MUST ALSO fail closed!
+        def fail_on_worktree(cmd, *a, **kw):
+            if isinstance(cmd, (list, tuple)) and "worktree" in cmd:
+                return subprocess.CompletedProcess(list(cmd), 128, "", "fatal: corrupted worktree metadata")
+            return real_run(cmd, *a, **kw)
+
+        with patch.object(lc.subprocess, "run", side_effect=fail_on_worktree):
+            with self.assertRaises(RuntimeError) as c_rc:
+                lc._load_trusted_host_project_roots(v2_argv)
+        self.assertIn("probe_b2_unavailable", str(c_rc.exception))
+
+    def test_r4_p2_02_default_dry_run_checkout_readonly_legacy_ds_store_and_forged_schema(self) -> None:
+        # (a) Default `cmd_upgrade --dry-run` (WITHOUT --skip-git-sync!) MUST leave consumer checkout AND `.git/` byte-identical!
+        profile_path, base_dir, _releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+        bare_remote = self.root / "r4-origin.git"
+        _git(self.root, "init", "--bare", "-b", "main", str(bare_remote))
+
+        work_push = self.root / "r4-push-work"
+        _git(self.root, "clone", str(bare_remote), str(work_push))
+        _git(work_push, "config", "user.email", "tester@example.com")
+        _git(work_push, "config", "user.name", "Tester")
+        _git(work_push, "checkout", "-B", "main")
+        rel_v066 = json.loads(self._write_test_releases_json("0.6.6").read_text(encoding="utf-8"))
+        (work_push / "RELEASES.json").write_text(json.dumps(rel_v066, indent=2) + "\n", encoding="utf-8")
+        _git(work_push, "add", "RELEASES.json")
+        _git(work_push, "commit", "-m", "initial 0.6.6 releases")
+        _git(work_push, "push", "-u", "origin", "main")
+
+        consumer_repo = self.root / "r4-consumer-repo"
+        _git(self.root, "clone", "--branch", "main", str(bare_remote), str(consumer_repo))
+
+        # Advance origin/main by 1 commit with new file + current_stable=0.6.7
+        rel_v067 = json.loads(
+            self._write_test_releases_json(
+                "0.6.7",
+                extra_entries={"0.6.7": self._make_release_entry("0.6.7", self.v067_tier0_manifest)},
+            ).read_text(encoding="utf-8")
+        )
+        (work_push / "RELEASES.json").write_text(json.dumps(rel_v067, indent=2) + "\n", encoding="utf-8")
+        (work_push / "upstream-marker.txt").write_text("only-on-origin-main\n", encoding="utf-8")
+        _git(work_push, "add", "RELEASES.json", "upstream-marker.txt")
+        _git(work_push, "commit", "-m", "advance origin main to 0.6.7")
+        _git(work_push, "push", "origin", "main")
+
+        # Point consumer host profile at consumer_repo
+        prof = json.loads(profile_path.read_text(encoding="utf-8"))
+        prof["repo_dir"] = str(consumer_repo)
+        lc.atomic_write_json(profile_path, prof, mode=0o600)
+
+        def _snapshot_tree(root_dir: Path) -> dict[str, str]:
+            snap: dict[str, str] = {}
+            for p in sorted(root_dir.rglob("*")):
+                if p.is_file() and not p.is_symlink():
+                    snap[p.relative_to(root_dir).as_posix()] = lc.sha256_bytes(p.read_bytes())
+            return snap
+
+        tree_before = _snapshot_tree(consumer_repo)
+        head_before = _git(consumer_repo, "rev-parse", "HEAD")
+        dry_tmp_before = set(Path("/private/tmp").glob("peters-dry-sync-*"))
+
+        svc = _FakeServiceController(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        svc.bind_runtime_link(runtime_current)
+
+        # Default upgrade --dry-run (NO --skip-git-sync, NO --releases!): resolves 0.6.7 from origin/main read-only preview!
+        dry_adv = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path),
+                "--candidate-dir", str(self.v067_tier0_cand),
+                "--dry-run", "--json",
+            ]),
+            service=svc,
+        )
+        self.assertTrue(dry_adv["ok"] and dry_adv["dry_run"], dry_adv)
+        self.assertEqual(dry_adv["target_version"], "0.6.7")
+        self.assertEqual(dry_adv["target_fingerprint"], self.v067_tier0_manifest["content_fingerprint"])
+        self.assertEqual(_git(consumer_repo, "rev-parse", "HEAD"), head_before)
+        self.assertFalse((consumer_repo / "upstream-marker.txt").exists())
+        self.assertEqual(_snapshot_tree(consumer_repo), tree_before)
+        self.assertEqual(set(Path("/private/tmp").glob("peters-dry-sync-*")), dry_tmp_before)
+
+        # No-op default --dry-run (NO --skip-git-sync) MUST ALSO leave checkout & .git/ byte-identical!
+        dry_noop = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path), "--version", "0.6.6", "--dry-run", "--json",
+            ]),
+            service=svc,
+        )
+        self.assertTrue(dry_noop["ok"] and dry_noop["dry_run"] and dry_noop["idempotent_noop"], dry_noop)
+        self.assertEqual(_snapshot_tree(consumer_repo), tree_before)
+        self.assertEqual(set(Path("/private/tmp").glob("peters-dry-sync-*")), dry_tmp_before)
+
+        # (b) Legacy v0.6.5 host with regular `.DS_Store` in `runtime/`: dry-run succeeds AND leaves `.DS_Store` untouched;
+        # symlinked `.DS_Store` STILL fails closed!
+        leg_profile, leg_base, leg_svc, _audit = self._build_legacy_v065_host()
+        leg_releases = self._write_test_releases_json("0.6.6")
+        ds_path = leg_base / "runtime" / ".DS_Store"
+        self.assertTrue(ds_path.is_file() and not ds_path.is_symlink())
+        ds_bytes_before = ds_path.read_bytes()
+
+        leg_dry = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(leg_profile), "--releases", str(leg_releases),
+                "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+                "--skip-git-sync", "--dry-run", "--json",
+            ]),
+            service=leg_svc,
+        )
+        self.assertTrue(leg_dry["ok"] and leg_dry["dry_run"], leg_dry)
+        self.assertTrue(ds_path.is_file() and not ds_path.is_symlink())
+        self.assertEqual(ds_path.read_bytes(), ds_bytes_before)
+
+        # Symlinked .DS_Store inside legacy runtime/ MUST STILL FAIL even on dry-run!
+        ds_path.unlink()
+        ds_target = self.root / "ds-link-target"
+        ds_target.write_bytes(b"symlinked-ds")
+        os.symlink(ds_target, ds_path)
+        with self.assertRaises(RuntimeError) as c_sym:
+            lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(leg_profile), "--releases", str(leg_releases),
+                    "--version", "0.6.6", "--candidate-dir", str(self.v066_cand),
+                    "--skip-git-sync", "--dry-run", "--json",
+                ]),
+                service=leg_svc,
+            )
+        self.assertIn("Unexpected symlink inside payload", str(c_sym.exception))
+
+        # (c) Forged 18-tool schema digest at approved payload fingerprint MUST FAIL on `upgrade --dry-run` no-op!
+        forged_dir = self.root / "forged-18-dryrun"
+        shutil.copytree(runtime_current.resolve(), forged_dir)
+        for p in forged_dir.rglob("*"):
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+        os.chmod(forged_dir, 0o700)
+        m = json.loads((forged_dir / "manifest.json").read_bytes())
+        m["tool_schema_digests"]["18"] = "0" * 64
+        (forged_dir / "manifest.json").write_bytes(lc._manifest_json(m))
+        lc.atomic_swap_symlink(runtime_current, forged_dir)
+        svc_forged = _FakeServiceController(initial_runtime_dir=forged_dir.resolve(), origin_port=8766)
+        svc_forged.bind_runtime_link(runtime_current)
+        with self.assertRaises(RuntimeError) as c_forged:
+            lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(profile_path), "--releases", str(leg_releases),
+                    "--version", "0.6.6", "--skip-git-sync", "--dry-run", "--json",
+                ]),
+                service=svc_forged,
+            )
+        self.assertIn("tool_schema_digests", str(c_forged.exception))
+
+    def test_r4_p2_03_skip_launchd_rollback_records_serving_confirmed_false(self) -> None:
+        # (a) `cmd_upgrade --skip-launchd` auto-rollback MUST report on_disk_restored=True,
+        # service_check_skipped=True, serving_status="skipped", and serving_confirmed=False!
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+
+        with patch.object(lc, "run_probe_b1", side_effect=RuntimeError("injected_b1_failure_skip_launchd")):
+            res = lc.cmd_upgrade(
+                lc.build_parser().parse_args([
+                    "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                    "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                    "--skip-launchd", "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+                ]),
+            )
+        self.assertFalse(res["ok"], res)
+        self.assertTrue(res["auto_rolled_back"], res)
+        self.assertTrue(res["on_disk_restored"], res)
+        self.assertEqual(res["observed_on_disk_fingerprint"], self.v066_manifest["content_fingerprint"])
+        self.assertTrue(res["service_check_skipped"], res)
+        self.assertEqual(res["serving_status"], "skipped")
+        self.assertFalse(res["serving_confirmed"], res)
+        self.assertTrue(res["rollback"]["service"]["skipped"])
+        receipt = json.loads(Path(res["rollback_receipt_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(receipt["on_disk_restored"])
+        self.assertTrue(receipt["service_check_skipped"])
+        self.assertEqual(receipt["serving_status"], "skipped")
+        self.assertFalse(receipt["serving_confirmed"])
+        self.assertEqual(receipt["restored_fingerprint"], self.v066_manifest["content_fingerprint"])
+        report_text = lc.format_human_report(res)
+        self.assertIn("service check skipped", report_text.lower())
+        self.assertNotIn("serving confirmed", report_text.lower())
+
+        # (b) `cmd_rollback --skip-launchd` failure recovery MUST ALSO set serving_confirmed=False!
+        # First perform a clean --skip-launchd upgrade to v0.6.7 so `previous` points to v0.6.6.
+        up_ok = lc.cmd_upgrade(
+            lc.build_parser().parse_args([
+                "upgrade", "--profile", str(profile_path), "--releases", str(releases_path),
+                "--version", "0.6.7", "--candidate-dir", str(self.v067_tier0_cand),
+                "--skip-launchd", "--skip-git-sync", "--skip-external-https", "--yes", "--json",
+            ]),
+        )
+        self.assertTrue(up_ok["ok"], up_ok)
+        self.assertEqual(lc.verify_payload(runtime_current.resolve())["content_fingerprint"], self.v067_tier0_manifest["content_fingerprint"])
+
+        real_load_profile = lc._load_profile_dict
+        load_calls = {"n": 0}
+
+        def fail_on_post_rollback_check(p: Path) -> dict[str, Any]:
+            load_calls["n"] += 1
+            doc = real_load_profile(p)
+            if load_calls["n"] >= 2:
+                doc["python_bin"] = "/nonexistent/mismatched/python"
+            return doc
+
+        with patch.object(lc, "_load_profile_dict", side_effect=fail_on_post_rollback_check):
+            with self.assertRaises(lc.RollbackRecoveryError) as c_rb:
+                lc.cmd_rollback(
+                    lc.build_parser().parse_args([
+                        "rollback", "--profile", str(profile_path), "--releases", str(releases_path),
+                        "--skip-launchd", "--yes", "--json",
+                    ]),
+                )
+        err = c_rb.exception
+        self.assertTrue(err.details["on_disk_restored"], err.details)
+        self.assertTrue(err.details["reverted_cleanly"], err.details)
+        self.assertTrue(err.details["service_check_skipped"], err.details)
+        self.assertEqual(err.details["serving_status"], "skipped")
+        self.assertFalse(err.details["serving_confirmed"], err.details)
+        self.assertTrue(err.details["recovery_service"]["skipped"])
+        self.assertIn("serving_confirmed=False", str(err))
+        self.assertNotIn("serving confirmed", str(err).lower())
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

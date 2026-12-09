@@ -58,7 +58,7 @@ from ops.common import (
     with_self_sha256,
 )
 from ops.inspect_host import (
-    compute_live_policy_inputs_sha256,
+    discover_live_effective_worktree_topology,
     inspect_host,
     is_local_output_verified_for_degraded_redraw,
     load_host_profile,
@@ -453,11 +453,30 @@ def refresh_host_ops(
         if paths_overlap(state_dir, runtime_dir) or paths_overlap(output_dir, runtime_dir):
             raise RuntimeError("Refusing refresh_host_ops: state_dir/output_dir overlaps runtime_dir")
 
-        # P1-08 & R2-P1-3: Always verify BOTH the ACTUAL write destinations AND live on-disk policy freshness
-        # before any write! Cached boundary_check is reused ONLY when live on-disk policy files & project/worktree
-        # identities match `policy_inputs_sha256` AND exact `(state_dir, output_dir, runtime_dir)` digests match.
+        # P1-08, R2-P1-3, R3-P1-2: Always re-establish the complete live policy + direct/nested git worktree
+        # topology immediately before any cached write! Reuse cached boundary_check ONLY when current live
+        # topology & scopes match the cached snapshot cryptographically AND current check_target_boundary passes.
         bchk_supplied = snapshot.get("boundary_check") or {}
-        live_policy_inputs_sha256 = compute_live_policy_inputs_sha256(profile, direct_argv=direct_argv)
+        live_policy_inputs_sha256, live_scopes = discover_live_effective_worktree_topology(
+            profile, direct_argv=direct_argv
+        )
+        live_boundary_ok = False
+        if live_scopes is not None:
+            ok_s, _ = check_target_boundary(
+                state_dir,
+                live_scopes,
+                allow_excluded_subdir=False,
+                forbid_overlap_with=runtime_dir,
+                probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+            )
+            ok_o, _ = check_target_boundary(
+                output_dir,
+                live_scopes,
+                allow_excluded_subdir=True,
+                forbid_overlap_with=state_dir,
+                probe_filenames=DEFAULT_OUTPUT_FILENAMES,
+            )
+            live_boundary_ok = bool(ok_s and ok_o)
         destinations_cryptographically_bound = bool(
             (snapshot.get("runtime") or {}).get("runtime_binding_verified") is True
             and bchk_supplied.get("scope_verified") is True
@@ -467,7 +486,10 @@ def refresh_host_ops(
             and bchk_supplied.get("verified_output_dir_sha256") == sha256_canonical(str(output_dir))
             and bchk_supplied.get("verified_runtime_dir_sha256") == sha256_canonical(str(runtime_dir))
             and bchk_supplied.get("policy_inputs_sha256") is not None
+            and live_scopes is not None
             and live_policy_inputs_sha256 == bchk_supplied.get("policy_inputs_sha256")
+            and sha256_canonical(live_scopes) == bchk_supplied.get("worktree_scopes_sha256")
+            and live_boundary_ok
         )
         if worktree_scopes is not None:
             verify_profile_write_boundaries(

@@ -42,6 +42,7 @@ from .common import (
     SHA256_RE,
     atomic_write_bytes,
     atomic_write_json,
+    catalog_path_excluded,
     check_target_boundary,
     compute_ops_tool_provenance,
     normalize_path_preserving_symlink,
@@ -1353,6 +1354,7 @@ def validate_host_probe_attestation(
             st in {"unavailable", "timed_out"}
             for st in (source_sample_states or {}).values()
         )
+        and set(sources_checked).issubset(set((source_sample_states or {}).keys()))
     )
 
     out: dict[str, Any] = {
@@ -1616,15 +1618,171 @@ def _collect_offline_scopes(state_dir: Path, output_dir: Path | None = None) -> 
     }
 
 
-def compute_live_policy_inputs_sha256(
+_CONTAINED_REPO_SKIP_NAMES = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".next", ".nuxt",
+    ".turbo", ".cache", ".parcel-cache", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".nox", ".gradle", ".cargo", "pods",
+    "deriveddata", ".npm", ".yarn", ".pnpm-store", ".trash",
+    ".spotlight-v100", ".fseventsd",
+})
+_MAX_LIVE_TOPOLOGY_DEPTH = 32
+_MAX_LIVE_TOPOLOGY_DIRS = 4096
+
+
+def _exclude_carveout_children(prefix_parts: tuple[str, ...], patterns: list[str]) -> tuple[str, ...]:
+    """Return exact next child names explicitly carved out under prefix_parts (mirrors catalog.py)."""
+    if not patterns:
+        return ()
+    folded = tuple(part.casefold() for part in prefix_parts)
+    depth = len(folded)
+    children: list[str] = []
+    seen: set[str] = set()
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern.startswith("!"):
+            continue
+        raw_parts = [p for p in pattern[1:].strip("/").split("/") if p]
+        if len(raw_parts) <= depth:
+            continue
+        if tuple(part.casefold() for part in raw_parts[:depth]) != folded:
+            continue
+        child = raw_parts[depth]
+        key = child.casefold()
+        if key not in seen:
+            seen.add(key)
+            children.append(child)
+    return tuple(children)
+
+
+def _git_worktree_roots_strict(repo_dir: Path, *, timeout_s: float = 10.0) -> list[str] | None:
+    """Return all resolved worktree roots for repo_dir via `git worktree list --porcelain`, or None on error/timeout."""
+    git_bin = "/usr/bin/git" if os.path.isfile("/usr/bin/git") else "git"
+    try:
+        res = subprocess.run(
+            [git_bin, "-C", str(repo_dir), "worktree", "list", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    roots: set[str] = set()
+    for line in res.stdout.splitlines():
+        if line.startswith("worktree "):
+            wt_raw = line[len("worktree "):].strip()
+            if wt_raw:
+                try:
+                    roots.add(str(Path(wt_raw).expanduser().resolve()))
+                except OSError:
+                    return None
+    return sorted(roots)
+
+
+def _discover_project_effective_roots(proot: Path, exclude: list[str]) -> list[str] | None:
+    """Discover project root + ALL direct and nested-directory git repository worktrees (fail-closed -> None).
+
+    Matches workspaces.py discovery for both repository projects (including `git worktree move`)
+    and authorized directory projects containing nested git repos with linked worktrees (honoring
+    `exclude` and `!allowlist` carveouts).
+    """
+    try:
+        resolved_root = proot.expanduser().resolve()
+        if not resolved_root.is_dir():
+            return None
+    except OSError:
+        return None
+
+    roots: set[str] = {str(resolved_root)}
+    seen_repo_dirs: set[Path] = set()
+
+    def _collect_repo(repo_path: Path) -> bool:
+        try:
+            r_res = repo_path.resolve()
+        except OSError:
+            return False
+        if r_res in seen_repo_dirs:
+            return True
+        seen_repo_dirs.add(r_res)
+        wt_roots = _git_worktree_roots_strict(r_res)
+        if wt_roots is None:
+            return False
+        roots.add(str(r_res))
+        roots.update(wt_roots)
+        return True
+
+    if os.path.lexists(resolved_root / ".git"):
+        if not _collect_repo(resolved_root):
+            return None
+
+    # Walk non-symlink subdirectories to find nested git repositories inside directory projects
+    # (honoring exclude + !allowlist carveouts, bounded depth & dir count).
+    queue: list[tuple[Path, tuple[str, ...]]] = [(resolved_root, ())]
+    scanned_dirs = 0
+    while queue:
+        cur_dir, rel_parts = queue.pop(0)
+        if len(rel_parts) >= _MAX_LIVE_TOPOLOGY_DEPTH:
+            continue
+        scanned_dirs += 1
+        if scanned_dirs > _MAX_LIVE_TOPOLOGY_DIRS:
+            return None
+
+        rel_posix = "/".join(rel_parts)
+        cur_excluded = bool(rel_parts and catalog_path_excluded(rel_posix, exclude))
+        if cur_excluded:
+            carveouts = _exclude_carveout_children(rel_parts, exclude)
+            for cname in carveouts:
+                child_path = cur_dir / cname
+                try:
+                    if child_path.is_symlink() or not child_path.is_dir():
+                        continue
+                except OSError:
+                    return None
+                child_parts = (*rel_parts, cname)
+                if os.path.lexists(child_path / ".git"):
+                    if not _collect_repo(child_path):
+                        return None
+                queue.append((child_path, child_parts))
+            continue
+
+        try:
+            with os.scandir(cur_dir) as scan:
+                entries = sorted(scan, key=lambda e: e.name)
+        except OSError:
+            return None
+        for entry in entries:
+            name = entry.name
+            if name.casefold() in _CONTAINED_REPO_SKIP_NAMES:
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                return None
+            child_parts = (*rel_parts, name)
+            child_posix = "/".join(child_parts)
+            child_excl = catalog_path_excluded(child_posix, exclude)
+            carveouts = _exclude_carveout_children(child_parts, exclude)
+            if child_excl and not carveouts:
+                continue
+            child_path = Path(entry.path)
+            if not child_excl and os.path.lexists(child_path / ".git"):
+                if not _collect_repo(child_path):
+                    return None
+            queue.append((child_path, child_parts))
+
+    return sorted(roots)
+
+
+def discover_live_effective_worktree_topology(
     profile: dict[str, Any],
     *,
     direct_argv: list[str] | None = None,
-) -> str | None:
-    """Fast (~1ms), privacy-safe SHA-256 of live on-disk policy files and project/worktree identities (R2-P1-3).
+) -> tuple[str | None, list[dict[str, Any]] | None]:
+    """Re-establish complete live policy + direct/nested git worktree topology from disk (R3-P1-2).
 
-    Returns None (fail-closed) whenever live argv/plist or policy files cannot be read cleanly, ensuring
-    stale cached boundary decisions can NEVER outlive an exclusion removal, generation swap, or root change.
+    Returns `(topology_sha256, live_worktree_scopes)` or `(None, None)` fail-closed whenever live
+    argv/plist, policy files, directory walk, or `git worktree list` cannot be cleanly established.
     """
     try:
         if direct_argv is not None:
@@ -1632,13 +1790,13 @@ def compute_live_policy_inputs_sha256(
         elif profile.get("origin_plist"):
             plist_path = Path(profile["origin_plist"]).expanduser().resolve()
             if not plist_path.is_file() or plist_path.is_symlink():
-                return None
+                return None, None
             plist_doc = plistlib.loads(plist_path.read_bytes())
             argv = list(plist_doc.get("ProgramArguments") or [])
         else:
-            return None
+            return None, None
         if not argv:
-            return None
+            return None, None
 
         idx = 0
         for i, tok in enumerate(argv):
@@ -1658,33 +1816,33 @@ def compute_live_policy_inputs_sha256(
         project_entries: list[dict[str, Any]] = []
         if mode == "v2":
             if not ns.agent_history_config:
-                return None
+                return None, None
             desc_path = Path(ns.agent_history_config).expanduser().resolve()
             if desc_path.is_symlink() or not desc_path.is_file():
-                return None
+                return None, None
             desc_raw = desc_path.read_bytes()
             desc_doc = json.loads(desc_raw.decode("utf-8"))
             gen_dir_raw = desc_doc.get("generation_directory")
             if not isinstance(gen_dir_raw, str) or not gen_dir_raw:
-                return None
+                return None, None
             gen_dir = Path(gen_dir_raw).expanduser().resolve()
             active_path = gen_dir / "active.json"
             if active_path.is_symlink() or not active_path.is_file():
-                return None
+                return None, None
             active_raw = active_path.read_bytes()
             active_doc = json.loads(active_raw.decode("utf-8"))
             gen_digest = active_doc.get("sha256")
             if not isinstance(gen_digest, str) or not SHA256_RE.fullmatch(gen_digest):
-                return None
+                return None, None
             anchor_path = gen_dir.parent / f".{gen_dir.name}.active.json"
             anchor_sha = None
             if os.path.lexists(anchor_path):
                 if anchor_path.is_symlink() or not anchor_path.is_file():
-                    return None
+                    return None, None
                 anchor_sha = sha256_bytes(anchor_path.read_bytes())
             gen_file = gen_dir / "generations" / f"{gen_digest}.json"
             if gen_file.is_symlink() or not gen_file.is_file():
-                return None
+                return None, None
             gen_raw = gen_file.read_bytes()
             gen_doc = json.loads(gen_raw.decode("utf-8"))
             project_entries = list(gen_doc.get("projects") or [])
@@ -1698,10 +1856,10 @@ def compute_live_policy_inputs_sha256(
             }
         else:
             if not ns.config:
-                return None
+                return None, None
             cfg_path = Path(ns.config).expanduser().resolve()
             if cfg_path.is_symlink() or not cfg_path.is_file():
-                return None
+                return None, None
             cfg_raw = cfg_path.read_bytes()
             cfg_doc = json.loads(cfg_raw.decode("utf-8"))
             project_entries = list(cfg_doc.get("projects") or [])
@@ -1711,43 +1869,47 @@ def compute_live_policy_inputs_sha256(
                 "config_sha256": sha256_bytes(cfg_raw),
             }
 
-        roots_meta: list[dict[str, Any]] = []
+        live_scopes: list[dict[str, Any]] = []
+        root_identities: list[dict[str, Any]] = []
         for proj in sorted(
             (p for p in project_entries if isinstance(p, dict) and isinstance(p.get("root"), str)),
             key=lambda p: (str(p.get("id") or ""), str(p.get("root") or "")),
         ):
+            pid = str(proj.get("id") or "")
+            exclude = list(proj.get("exclude") or [])
             proot = Path(proj["root"]).expanduser().resolve()
             st = proot.stat()
-            git_meta: Any = None
-            git_entry = proot / ".git"
-            if os.path.lexists(git_entry):
-                gst = git_entry.lstat()
-                wt_entries: list[list[Any]] = []
-                wt_dir = git_entry / "worktrees"
-                if git_entry.is_dir() and not git_entry.is_symlink() and wt_dir.is_dir() and not wt_dir.is_symlink():
-                    wst = wt_dir.stat()
-                    wt_entries.append(["__dir__", wst.st_dev, wst.st_ino, wst.st_mtime_ns])
-                    for child in sorted(wt_dir.iterdir(), key=lambda c: c.name):
-                        cst = child.lstat()
-                        wt_entries.append([child.name, cst.st_dev, cst.st_ino, cst.st_mtime_ns])
-                git_meta = {
-                    "stat": [gst.st_dev, gst.st_ino, gst.st_mtime_ns],
-                    "worktrees": wt_entries,
-                }
-            roots_meta.append({
-                "id": str(proj.get("id") or ""),
-                "root_sha256": sha256_canonical(str(proot)),
+            eff_roots = _discover_project_effective_roots(proot, exclude)
+            if eff_roots is None:
+                return None, None
+            live_scopes.append({
+                "project_id": pid,
+                "exclude": exclude,
+                "roots": eff_roots,
+            })
+            root_identities.append({
+                "id": pid,
                 "stat": [st.st_dev, st.st_ino],
-                "exclude": list(proj.get("exclude") or []),
-                "git": git_meta,
+                "roots_sha256": sha256_canonical(eff_roots),
             })
 
-        return sha256_canonical({
+        topology_sha = sha256_canonical({
             "policy": policy_payload,
-            "roots_meta": roots_meta,
+            "root_identities": root_identities,
         })
+        return topology_sha, live_scopes
     except Exception:
-        return None
+        return None, None
+
+
+def compute_live_policy_inputs_sha256(
+    profile: dict[str, Any],
+    *,
+    direct_argv: list[str] | None = None,
+) -> str | None:
+    """Privacy-safe SHA-256 of live on-disk policy files and complete effective worktree topology."""
+    topology_sha, _ = discover_live_effective_worktree_topology(profile, direct_argv=direct_argv)
+    return topology_sha
 
 
 def verify_offline_write_boundaries(
@@ -2789,16 +2951,22 @@ def verify_profile_write_boundaries(
         }
         if not snap_pids.issubset(scope_pids):
             raise RuntimeError("Refusing cached boundary reuse: verified_worktree_scopes missing snapshot projects")
-        # R2-P1-3: Confirm live on-disk policy files & project/worktree identities still match the cached snapshot!
-        # If an exclusion was removed, a new generation activated, or live policy cannot be verified, fall through
-        # to full live inspection below so stale cached boundaries can NEVER outlive an exclusion removal.
+        # R2-P1-3 & R3-P1-2: Re-establish complete live policy + direct/nested git worktree topology from disk
+        # immediately before reusing cached scopes! Any exclusion removal, `git worktree move`, nested-repo linked
+        # worktree addition, or unreadable/timed-out git topology invalidates cached reuse and falls through to
+        # full live inspection below.
         expected_pol_inputs = bchk.get("policy_inputs_sha256")
-        current_pol_inputs = compute_live_policy_inputs_sha256(profile, direct_argv=direct_argv)
-        if expected_pol_inputs is not None and current_pol_inputs == expected_pol_inputs:
+        current_pol_inputs, live_scopes = discover_live_effective_worktree_topology(profile, direct_argv=direct_argv)
+        if (
+            expected_pol_inputs is not None
+            and live_scopes is not None
+            and current_pol_inputs == expected_pol_inputs
+            and sha256_canonical(live_scopes) == sha256_canonical(verified_worktree_scopes)
+        ):
             if check_state_dir:
                 ok_s, iss_s = check_target_boundary(
                     state_dir,
-                    verified_worktree_scopes,
+                    live_scopes,
                     allow_excluded_subdir=False,
                     forbid_overlap_with=runtime_dir,
                     probe_filenames=DEFAULT_OUTPUT_FILENAMES,
@@ -2808,14 +2976,14 @@ def verify_profile_write_boundaries(
             if check_output_dir and output_dir is not None:
                 ok_o, iss_o = check_target_boundary(
                     output_dir,
-                    verified_worktree_scopes,
+                    live_scopes,
                     allow_excluded_subdir=True,
                     forbid_overlap_with=state_dir,
                     probe_filenames=DEFAULT_OUTPUT_FILENAMES,
                 )
                 if not ok_o:
                     raise RuntimeError(f"Refusing write to output_dir: {', '.join(iss_o)}")
-            return {"snapshot": verified_snapshot, "worktree_scopes": list(verified_worktree_scopes)}
+            return {"snapshot": verified_snapshot, "worktree_scopes": list(live_scopes)}
 
     # On any real host with origin_plist (or direct_argv), live runtime & process binding verification is mandatory!
     if direct_argv is None and not profile.get("origin_plist"):

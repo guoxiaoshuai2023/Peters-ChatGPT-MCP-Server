@@ -1622,6 +1622,9 @@ def compute_dashboard_model(
                 st in {"unavailable", "timed_out"}
                 for st in (valid_attestation.get("source_sample_states") or {}).values()
             )
+            and set(valid_attestation.get("sources_checked") or ()).issubset(
+                set((valid_attestation.get("source_sample_states") or {}).keys())
+            )
             and not canary_failed
         )
 
@@ -1964,6 +1967,16 @@ def compute_dashboard_model(
                     lev = sec_ev.get("latest_evidence")
                     if lev and lev.get("verified_runtime_fingerprint") != live_rt_fp:
                         inherited_recs.append(lev)
+
+            # R3-P1-1: Unconditionally include the most recent prior discharged independent host
+            # release_canary baseline so an undischarged host-level major/core obligation persists
+            # even when 0 cells (or only an unrelated cell on an intermediate version) passed!
+            prior_discharged_canaries = [
+                c for c in discharged_canaries
+                if c.get("verified_runtime_fingerprint") != live_rt_fp
+            ]
+            if prior_discharged_canaries:
+                inherited_recs.append(prior_discharged_canaries[-1])
 
             for rec in inherited_recs:
                 b_fp = rec.get("verified_runtime_fingerprint")

@@ -3749,6 +3749,60 @@ class McpLifecycleTests(unittest.TestCase):
             self.v067_tier0_manifest["content_fingerprint"],
         )
 
+        # 4) Missing/invalid live pre-cutover security digest MUST fail closed BEFORE cutover
+        #    (no runtime switch, no restart, no preservation attestation or snapshot mutation).
+        restarts_before_missing = len(svc.restart_history)
+        snap_bytes_before_missing = snap_path.read_bytes()
+        probe_att_path = Path(prof["output_dir"]) / ".local-host-probe.json"
+        self.assertFalse(probe_att_path.exists())
+        for bad_pre in (None, "", "not-a-sha256"):
+            bad_pre_snap = {
+                "policy": {"host_security_boundary_digest": bad_pre, "v2_pointer_sha256": None},
+                "probe_error_code": "runtime_untrusted_for_probe",
+                "runtime": {"error_code": None},
+            }
+            with patch.object(lc, "_compute_live_security_snapshot", return_value=bad_pre_snap):
+                with self.assertRaises(RuntimeError) as ctx_bad_pre:
+                    lc.cmd_upgrade(up_mut_args, service=svc)
+            self.assertIn("Unable to establish live pre-cutover host_security_boundary_digest", str(ctx_bad_pre.exception))
+            self.assertEqual(len(svc.restart_history), restarts_before_missing)
+            self.assertEqual(
+                lc.verify_payload(runtime_current.resolve())["content_fingerprint"],
+                self.v067_tier0_manifest["content_fingerprint"],
+            )
+            self.assertFalse(probe_att_path.exists())
+            self.assertEqual(snap_path.read_bytes(), snap_bytes_before_missing)
+
+        # 5) Missing post-cutover host_security_boundary_digest when valid pre baseline exists
+        #    MUST also fail closed and auto-rollback.
+        orig_refresh = lc.call_ops_refresh
+        calls_seen = {"n": 0}
+
+        def _missing_post_digest_once(*a, **kw):
+            calls_seen["n"] += 1
+            res = orig_refresh(*a, **kw)
+            if calls_seen["n"] == 1:
+                mutated = dict(res)
+                snap_copy = dict(res.get("snapshot") or {})
+                pol_copy = dict(snap_copy.get("policy") or {})
+                pol_copy["host_security_boundary_digest"] = None
+                snap_copy["policy"] = pol_copy
+                mutated["snapshot"] = snap_copy
+                return mutated
+            return res
+
+        with patch.object(lc, "call_ops_refresh", side_effect=_missing_post_digest_once):
+            miss_post_res = lc.cmd_upgrade(up_mut_args, service=svc)
+        self.assertFalse(miss_post_res["ok"], miss_post_res)
+        self.assertTrue(miss_post_res["auto_rolled_back"], miss_post_res)
+        self.assertTrue(miss_post_res["on_disk_restored"], miss_post_res)
+        self.assertIn("host_security_boundary_digest mutated unexpectedly", miss_post_res["error"])
+        self.assertFalse(probe_att_path.exists())
+        self.assertEqual(
+            lc.verify_payload(runtime_current.resolve())["content_fingerprint"],
+            self.v067_tier0_manifest["content_fingerprint"],
+        )
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",

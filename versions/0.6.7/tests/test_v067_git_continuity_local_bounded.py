@@ -220,6 +220,10 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 proj_full,
                 remote_url="https://github.com/example/full-repo.git",
             )
+            # 1. Trapped file:// partial clone: verify ZERO promisor fetch and ZERO object mutations
+            # while discovering all live threads and completing full pagination under taskpolicy -b.
+            # (Note: moved worktree commit continuity fails closed when an adjacent partial clone has
+            # a local file:// remote; clean network-remote partial clone continuity is verified below.)
             bare_p, _c1_p, _c2_p = _create_bare_two_commit_upstream(root, "partial-up")
             marker = root / "promisor_called"
             proj_partial = _create_partial_clone_with_trapped_promisor(
@@ -227,9 +231,18 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 root / "proj-partial",
                 marker,
                 sleep_seconds=12,
-                extra_remote_url="https://github.com/example/partial-repo.git",
             )
+            # Also create a real partial/shallow clone with a clean disjoint network origin (matching
+            # production GitHub partial clones) to verify moved-worktree continuity is preserved!
+            proj_partial_net = root / "proj-partial-net"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_p.as_uri(), str(proj_partial_net)],
+                check=True,
+            )
+            _git(proj_partial_net, "remote", "set-url", "origin", "https://github.com/example/partial-repo.git")
+            _git(proj_partial_net, "config", "http.proxy", "http://127.0.0.1:1")
             before_objects = _objects_snapshot(proj_partial)
+            before_objects_net = _objects_snapshot(proj_partial_net)
 
             codex_home = root / "codex_home"
             codex_home.mkdir()
@@ -270,7 +283,12 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 {"id": "proj-full", "name": "Full", "root": str(proj_full)},
                 {"id": "proj-partial", "name": "Partial", "root": str(proj_partial)},
             ]
-            policy_path, _, _ = _setup_v2_policy(root, projects_doc, codex_home)
+            policy_path, _, _ = _setup_v2_policy(root / "v2-trapped", projects_doc, codex_home)
+            projects_doc_net = [
+                {"id": "proj-full", "name": "Full", "root": str(proj_full)},
+                {"id": "proj-partial-net", "name": "PartialNet", "root": str(proj_partial_net)},
+            ]
+            policy_path_net, _, _ = _setup_v2_policy(root / "v2-net", projects_doc_net, codex_home)
 
             script = root / "bg_verify.py"
             script.write_text(
@@ -284,12 +302,43 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                     "from peters_mcp.history_process import IsolatedHistory",
                     "from peters_mcp.project_guard import local_tool_scope",
                     "def main():",
-                    "    policy_path = Path(sys.argv[1])",
-                    "    policy = AgentPolicy(policy_path, mode='v2')",
+                    "    policy_trapped_path, policy_net_path = Path(sys.argv[1]), Path(sys.argv[2])",
+                    "    t0 = time.monotonic()",
+                    "    # Phase A: Trapped file:// partial clone — 0 fetch, all 3 live threads discovered & paginated,",
+                    "    # and local-remote partial clone safely fails closed on moved-worktree commit claim!",
+                    "    p_trap = AgentPolicy(policy_trapped_path, mode='v2')",
+                    "    c_trap = Catalog.from_policy(p_trap)",
+                    "    l_trap = HistoryAccess(None, tuple(c_trap.projects), c_trap, unified_policy=p_trap)",
+                    "    svc_trap = AgentHistoryService(p_trap, l_trap, local=True)",
+                    "    try:",
+                    "        with local_tool_scope(c_trap):",
+                    "            res = svc_trap.find_agent_threads(project_id='proj-full', query='', source_id='codex', limit=10)",
+                    "            while res.get('status') == 'processing':",
+                    "                res = svc_trap.find_agent_threads(project_id='proj-full', query='', source_id='codex', limit=10, cursor=res['next_cursor'])",
+                    "            assert res['status'] == 'ready', res",
+                    "            titles = sorted(t['title'] for t in res['threads'])",
+                    "            assert len(titles) == 3, titles",
+                    "            assert res['coverage_complete'] is False and 'coverage_unverified' in res['coverage'][0]['warnings'], res",
+                    "            target = next(t for t in res['threads'] if t['title'] == 'Healthy Live Thread 1')",
+                    "            pages, entries, cur = 0, 0, ''",
+                    "            while True:",
+                    "                page = svc_trap.read_agent_thread(thread_ref=target['thread_ref'], view='all', cursor=cur, limit=1, max_chars=240)",
+                    "                while page.get('status') == 'processing':",
+                    "                    page = svc_trap.read_agent_thread(thread_ref=target['thread_ref'], view='all', cursor=page['next_cursor'], limit=1, max_chars=240)",
+                    "                assert page['status'] == 'ready', page",
+                    "                pages += 1",
+                    "                entries += len(page['entries'])",
+                    "                if not page['has_more']:",
+                    "                    break",
+                    "                cur = page['next_cursor']",
+                    "            assert pages >= 4 and entries >= 8, (pages, entries)",
+                    "    finally:",
+                    "        svc_trap.close()",
+                    "    # Phase B: Disjoint network-remote partial clone — moved worktree preserved with coverage_complete=True!",
+                    "    policy = AgentPolicy(policy_net_path, mode='v2')",
                     "    catalog = Catalog.from_policy(policy)",
                     "    legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)",
                     "    svc = AgentHistoryService(policy, legacy, local=True)",
-                    "    t0 = time.monotonic()",
                     "    try:",
                     "        with local_tool_scope(catalog):",
                     "            res = svc.find_agent_threads(project_id='proj-full', query='', source_id='codex', limit=10)",
@@ -301,21 +350,6 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                     "            assert 'Moved Worktree Thread Alpha' in titles, titles",
                     "            assert res['coverage_complete'] is True, res",
                     "            assert res['coverage'][0]['warnings'] == [], res['coverage']",
-                    "            target = next(t for t in res['threads'] if t['title'] == 'Healthy Live Thread 1')",
-                    "            pages = 0",
-                    "            cur = ''",
-                    "            entries = 0",
-                    "            while True:",
-                    "                page = svc.read_agent_thread(thread_ref=target['thread_ref'], view='all', cursor=cur, limit=1, max_chars=240)",
-                    "                while page.get('status') == 'processing':",
-                    "                    page = svc.read_agent_thread(thread_ref=target['thread_ref'], view='all', cursor=page['next_cursor'], limit=1, max_chars=240)",
-                    "                assert page['status'] == 'ready', page",
-                    "                pages += 1",
-                    "                entries += len(page['entries'])",
-                    "                if not page['has_more']:",
-                    "                    break",
-                    "                cur = page['next_cursor']",
-                    "            assert pages >= 4 and entries >= 8, (pages, entries)",
                     "            search = svc.find_agent_threads(project_id='proj-full', query='Moved Worktree', source_id='codex', limit=10)",
                     "            while search.get('status') == 'processing':",
                     "                search = svc.find_agent_threads(project_id='proj-full', query='Moved Worktree', source_id='codex', limit=10, cursor=search['next_cursor'])",
@@ -347,7 +381,7 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            cmd = [sys.executable, "-B", str(script), str(policy_path)]
+            cmd = [sys.executable, "-B", str(script), str(policy_path), str(policy_path_net)]
             if sys.platform == "darwin" and Path("/usr/sbin/taskpolicy").exists():
                 cmd = ["/usr/sbin/taskpolicy", "-b", *cmd]
             env = dict(os.environ)
@@ -360,6 +394,7 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             self.assertTrue(out["ok"])
             self.assertFalse(marker.exists(), "Promisor upload-pack must NEVER be invoked!")
             self.assertEqual(_objects_snapshot(proj_partial), before_objects)
+            self.assertEqual(_objects_snapshot(proj_partial_net), before_objects_net)
 
     def test_partial_clone_unfetched_commit_reports_honest_incomplete_coverage(self):
         with tempfile.TemporaryDirectory(prefix="v067-partial-cov-") as td:
@@ -425,11 +460,19 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
 
             self.assertFalse(marker.exists(), "Promisor upload-pack must NEVER be invoked!")
 
-            # Control: when missing-cwd thread carries an explicit disjoint remote URL, partial repo
+            # Control: when a clean network-remote partial clone has complete network metadata
+            # and the missing-cwd thread carries an explicit disjoint remote URL, partial repo
             # is cleanly ruled out and coverage_complete is True.
+            proj_partial_ctrl = root / "proj-partial-net-ctrl"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_p.as_uri(), str(proj_partial_ctrl)],
+                check=True,
+            )
+            _git(proj_partial_ctrl, "remote", "set-url", "origin", "https://github.com/example/partial-cov.git")
+            _git(proj_partial_ctrl, "config", "http.proxy", "http://127.0.0.1:1")
             codex_home_ctrl = root / "codex_home_ctrl"
             codex_home_ctrl.mkdir()
-            _write_codex_thread(codex_home_ctrl, str(uuid.uuid4()), str(proj_partial), "Partial Live Ctrl", turns=1)
+            _write_codex_thread(codex_home_ctrl, str(uuid.uuid4()), str(proj_partial_ctrl), "Partial Live Ctrl", turns=1)
             _write_codex_thread(
                 codex_home_ctrl,
                 str(uuid.uuid4()),
@@ -439,7 +482,8 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 git_sha="ab" * 20,
                 git_origin_url="https://github.com/unrelated/disjoint-repo.git",
             )
-            _, policy_ctrl, catalog_ctrl = _setup_v2_policy(root / "ctrl", projects_doc, codex_home_ctrl)
+            projects_doc_ctrl = [{"id": "proj-partial", "name": "Partial", "root": str(proj_partial_ctrl)}]
+            _, policy_ctrl, catalog_ctrl = _setup_v2_policy(root / "ctrl", projects_doc_ctrl, codex_home_ctrl)
             legacy_ctrl = HistoryAccess(None, tuple(catalog_ctrl.projects), catalog_ctrl, unified_policy=policy_ctrl)
             core_ctrl = AgentHistoryCore(policy_ctrl, catalog_ctrl, legacy_ctrl, b"m" * 32)
             with local_tool_scope(catalog_ctrl):
@@ -813,40 +857,42 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
                 )
                 self.assertTrue(json.loads(proc.stdout.strip().splitlines()[-1])["ok"])
 
-    def test_r1_local_remotes_with_spaces_stay_distinct_and_shared_still_fails_closed(self):
-        with tempfile.TemporaryDirectory(prefix="v067-r1-spaces-") as td:
+    def test_r5_strict_network_remote_normalization_and_local_partial_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="v067-r5-remotes-") as td:
             root = Path(td).resolve()
             spaced_dir = root / "shared space prefix"
             spaced_dir.mkdir()
             bare_a, c1_a, _ = _create_bare_two_commit_upstream(spaced_dir, "repo alpha")
             bare_b, _c1_b, _ = _create_bare_two_commit_upstream(spaced_dir, "repo beta")
 
-            # Clone using raw absolute paths (NOT file:// URIs) containing spaces!
-            full_a = root / "full-a"
-            subprocess.run(["git", "clone", "-q", str(bare_a), str(full_a)], check=True)
-            marker_b = root / "beta_promisor_called"
-            partial_b = root / "partial-b"
-            subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_b.as_uri(), str(partial_b)], check=True)
-            # Switch partial_b's origin URL to the raw absolute path with spaces!
-            _git(partial_b, "remote", "set-url", "origin", str(bare_b))
-            wrapper = root / "beta-upload-pack.sh"
-            wrapper.write_text(f"#!/bin/sh\necho CALLED >> {json.dumps(str(marker_b))}\nexit 1\n", encoding="utf-8")
-            wrapper.chmod(0o755)
-            _git(partial_b, "config", "remote.origin.uploadpack", str(wrapper))
+            # 1. Clean disjoint network partial clones: full_a preserves moved-worktree continuity
+            # with coverage_complete=True, and zero fetches!
+            full_net = root / "full-net"
+            subprocess.run(["git", "clone", "-q", bare_a.as_uri(), str(full_net)], check=True)
+            _git(full_net, "remote", "set-url", "origin", "https://github.com/example/alpha-repo.git")
+            partial_net_disjoint = root / "partial-net-disjoint"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_b.as_uri(), str(partial_net_disjoint)],
+                check=True,
+            )
+            _git(partial_net_disjoint, "remote", "set-url", "origin", "git@github.com:example/beta-repo.git")
+            _git(partial_net_disjoint, "config", "http.proxy", "http://127.0.0.1:1")
+            rem_disjoint = gc._git_remote_urls(partial_net_disjoint)
+            self.assertTrue(rem_disjoint.complete)
+            self.assertEqual(rem_disjoint, frozenset({"github.com/example/beta-repo"}))
 
-            # Distinct spaced local remotes MUST NOT conflate: full_a matches its moved worktree cleanly!
             codex_home = root / "codex_home"
             codex_home.mkdir()
-            _write_codex_thread(codex_home, str(uuid.uuid4()), str(full_a), "Alpha Live", turns=1)
+            _write_codex_thread(codex_home, str(uuid.uuid4()), str(full_net), "Alpha Live", turns=1)
             _write_codex_thread(
                 codex_home, str(uuid.uuid4()), str(root / "gone-alpha-wt"), "Alpha Moved",
                 turns=1, git_sha=c1_a,
             )
             projects_doc = [
-                {"id": "proj-a", "name": "Alpha", "root": str(full_a)},
-                {"id": "proj-b", "name": "Beta", "root": str(partial_b)},
+                {"id": "proj-a", "name": "Alpha", "root": str(full_net)},
+                {"id": "proj-b", "name": "Beta", "root": str(partial_net_disjoint)},
             ]
-            _, policy, catalog = _setup_v2_policy(root, projects_doc, codex_home)
+            _, policy, catalog = _setup_v2_policy(root / "v2-net-disjoint", projects_doc, codex_home)
             legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)
             core = AgentHistoryCore(policy, catalog, legacy, b"s" * 32)
             with local_tool_scope(catalog):
@@ -857,157 +903,57 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             self.assertEqual(res["status"], "ready")
             self.assertEqual(sorted(t["title"] for t in res["threads"]), ["Alpha Live", "Alpha Moved"])
             self.assertTrue(res["coverage_complete"], res)
-            self.assertFalse(marker_b.exists())
 
-            # Control 1: genuinely shared spaced upstream across raw path, hostless file:///, and
-            # file://localhost/ URIs MUST normalize identically and fail closed!
+            # 2. Shared network upstream (HTTPS vs SSH SCP spelling of the same repo) MUST fail closed!
+            partial_net_shared = root / "partial-net-shared"
+            subprocess.run(
+                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", bare_a.as_uri(), str(partial_net_shared)],
+                check=True,
+            )
+            _git(partial_net_shared, "remote", "set-url", "origin", "git@github.com:example/alpha-repo.git")
+            cat_shared_net = Catalog([
+                Project(id="full-a", name="A", root=full_net),
+                Project(id="partial-same", name="SameNet", root=partial_net_shared),
+            ])
+            idx_shared_net = ProjectGitIndex(cat_shared_net, cat_shared_net.repositories.discover_all())
+            self.assertIsNone(idx_shared_net.match_by_git_continuity(str(root / "gone-same"), (), (c1_a,), project_id="full-a"))
+            self.assertTrue(idx_shared_net.last_evidence_unavailable)
+
+            # 3. EVERY local / file:// / file://localhost / symlink / decoy-HEAD / trailing-space /
+            # U+2028 partial clone MUST mark complete=False and fail closed (ZERO fragile local-path
+            # equivalence guessing, ZERO promisor fetch)!
+            marker = root / "local_promisor_called"
+            wrapper = root / "local-upload-pack.sh"
+            wrapper.write_text(f"#!/bin/sh\necho CALLED >> {json.dumps(str(marker))}\nexit 1\n", encoding="utf-8")
+            wrapper.chmod(0o755)
             localhost_uri_a = "file://localhost" + bare_a.as_uri()[len("file://"):]
-            localhost_uri_b = "file://localhost" + bare_b.as_uri()[len("file://"):]
-            self.assertEqual(gc.normalize_git_url(localhost_uri_a), "")
-            self.assertEqual(
-                gc._normalize_raw_remote_identity(str(bare_a)),
-                gc._normalize_raw_remote_identity(bare_a.as_uri()),
-            )
-            self.assertEqual(
-                gc._normalize_raw_remote_identity(str(bare_a)),
-                gc._normalize_raw_remote_identity(localhost_uri_a),
-            )
-            self.assertNotEqual(
-                gc._normalize_raw_remote_identity(localhost_uri_a),
-                gc._normalize_raw_remote_identity(localhost_uri_b),
-            )
+            for tag, url, use_nolocal in (
+                ("raw_path", str(bare_a), True),
+                ("hostless_file_uri", bare_a.as_uri(), False),
+                ("localhost_file_uri", localhost_uri_a, False),
+            ):
+                pdest = root / f"partial-local-{tag}"
+                cmd = ["git", "clone", "-q", "--filter=blob:none", "--depth=1"]
+                if use_nolocal:
+                    cmd.append("--no-local")
+                subprocess.run([*cmd, url, str(pdest)], check=True)
+                _git(pdest, "config", "remote.origin.uploadpack", str(wrapper))
+                rem = gc._git_remote_urls(pdest)
+                self.assertFalse(rem.complete, f"Local/file remote {tag} must mark complete=False")
+                self.assertEqual(rem, frozenset())
+                cat_loc = Catalog([
+                    Project(id="full-a", name="A", root=full_net),
+                    Project(id="partial-loc", name="Loc", root=pdest),
+                ])
+                idx_loc = ProjectGitIndex(cat_loc, cat_loc.repositories.discover_all())
+                self.assertIsNone(idx_loc.match_by_git_continuity(str(root / f"gone-{tag}"), (), (c1_a,), project_id="full-a"))
+                self.assertTrue(idx_loc.last_evidence_unavailable)
 
-            partial_same = _create_partial_clone_with_trapped_promisor(bare_a, root / "partial-same", marker_b)
-            cat_same = Catalog([
-                Project(id="full-a", name="A", root=full_a),
-                Project(id="partial-same", name="Same", root=partial_same),
-            ])
-            idx_same = ProjectGitIndex(cat_same, cat_same.repositories.discover_all())
-            self.assertIsNone(idx_same.match_by_git_continuity(str(root / "gone-same"), (), (c1_a,), project_id="full-a"))
-            self.assertTrue(idx_same.last_evidence_unavailable)
-
-            # Same origin via `file://localhost/...` partial clone MUST ALSO fail closed!
-            partial_localhost = root / "partial-same-localhost"
-            subprocess.run(
-                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", localhost_uri_a, str(partial_localhost)],
-                check=True,
-            )
-            _git(partial_localhost, "config", "remote.origin.uploadpack", str(wrapper))
-            self.assertEqual(gc._git_remote_urls(full_a).raw_urls, gc._git_remote_urls(partial_localhost).raw_urls)
-            self.assertTrue(gc._git_remote_urls(partial_localhost).complete)
-            cat_lh = Catalog([
-                Project(id="full-a", name="A", root=full_a),
-                Project(id="partial-lh", name="LocalhostSame", root=partial_localhost),
-            ])
-            idx_lh = ProjectGitIndex(cat_lh, cat_lh.repositories.discover_all())
-            self.assertIsNone(idx_lh.match_by_git_continuity(str(root / "gone-lh"), (), (c1_a,), project_id="full-a"))
-            self.assertTrue(idx_lh.last_evidence_unavailable)
-
-            # Distinct `file://localhost/...` origins stay distinct (no false conflation)
-            partial_b_lh = root / "partial-b-localhost"
-            subprocess.run(
-                ["git", "clone", "-q", "--filter=blob:none", "--depth=1", localhost_uri_b, str(partial_b_lh)],
-                check=True,
-            )
-            _git(partial_b_lh, "config", "remote.origin.uploadpack", str(wrapper))
-            cat_dist_lh = Catalog([
-                Project(id="full-a", name="A", root=full_a),
-                Project(id="partial-b-lh", name="BetaLH", root=partial_b_lh),
-            ])
-            idx_dist_lh = ProjectGitIndex(cat_dist_lh, cat_dist_lh.repositories.discover_all())
-            hit_dist = idx_dist_lh.match_by_git_continuity(str(root / "gone-dist-lh"), (), (c1_a,), project_id="full-a")
-            self.assertIsNotNone(hit_dist)
-            self.assertEqual(hit_dist["project_id"], "full-a")
-            self.assertFalse(idx_dist_lh.last_evidence_unavailable)
-
-            # Unrecognized / non-local file:// remote marks complete=False and fails closed!
-            unrec = gc._parse_remote_v_output(
-                full_a, 0, b"origin\tfile://other-host/share/repo.git (fetch)\n",
-            )
-            self.assertFalse(unrec.complete)
-            unrec_ext = gc._parse_remote_v_output(
-                full_a, 0, b"origin\text::custom-helper repo (fetch)\n",
-            )
-            self.assertFalse(unrec_ext.complete)
-
-            # R3 P1: Bare repo whose directory name ENDS WITH A LITERAL SPACE must produce one
-            # identical complete identity across raw absolute path, hostless file:///, and
-            # file://localhost/ URIs (all with partial-clone [blob:none] annotations)!
-            trailing_bare = spaced_dir / "repo trailing "
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(trailing_bare)], check=True)
-            _git(trailing_bare, "config", "uploadpack.allowFilter", "true")
-            _git(trailing_bare, "config", "uploadpack.allowAnySHA1InWant", "true")
-            seed_ts = root / "seed-trailing"
-            seed_ts.mkdir()
-            fixture_git(seed_ts, "init", "-b", "main")
-            (seed_ts / "t.txt").write_text("trailing\n", encoding="utf-8")
-            fixture_git(seed_ts, "add", "t.txt")
-            fixture_git(seed_ts, "commit", "-m", "ts")
-            fixture_git(seed_ts, "remote", "add", "origin", str(trailing_bare))
-            fixture_git(seed_ts, "push", "-q", "origin", "main")
-            shutil.rmtree(seed_ts)
-            ts_hostless = trailing_bare.as_uri()
-            ts_localhost = "file://localhost" + ts_hostless[len("file://"):]
-            ts_clones = {}
-            for tag, url in (("raw", str(trailing_bare)), ("hostless", ts_hostless), ("localhost", ts_localhost)):
-                dest = root / f"ts-clone-{tag}"
-                clone_cmd = ["git", "clone", "-q", "--filter=blob:none", "--depth=1"]
-                if tag == "raw":
-                    clone_cmd.append("--no-local")
-                subprocess.run([*clone_cmd, url, str(dest)], check=True)
-                rem = gc._git_remote_urls(dest)
-                self.assertTrue(rem.complete, (tag, rem))
-                ts_clones[tag] = rem.raw_urls
-            self.assertEqual(ts_clones["raw"], ts_clones["hostless"], ts_clones)
-            self.assertEqual(ts_clones["raw"], ts_clones["localhost"], ts_clones)
-
-            # R4 P1a: Ordinary non-repo directory `alias` beside bare `alias.git` must resolve all
-            # unsuffixed and suffixed forms to the exact same `alias.git` identity!
-            alias_dir = spaced_dir / "alias"
-            alias_dir.mkdir()
-            (alias_dir / "note.txt").write_text("not a repo\n", encoding="utf-8")
-            alias_bare, _, _ = _create_bare_two_commit_upstream(spaced_dir, "alias")
-            alias_unsuffixed_uri = alias_dir.as_uri()
-            alias_unsuffixed_lh = "file://localhost" + alias_unsuffixed_uri[len("file://"):]
-            expected_alias_id = gc._normalize_raw_remote_identity(str(alias_bare))
-            self.assertTrue(expected_alias_id.startswith("file:"))
-            for variant in (str(alias_dir), alias_unsuffixed_uri, alias_unsuffixed_lh, alias_bare.as_uri()):
-                self.assertEqual(gc._normalize_raw_remote_identity(variant), expected_alias_id, variant)
-
-            # R4 P1b: Literal Unicode line separator U+2028 in repo name must NOT split git remote -v!
-            u2028_bare = spaced_dir / "repo\u2028line"
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(u2028_bare)], check=True)
-            _git(u2028_bare, "config", "uploadpack.allowFilter", "true")
-            _git(u2028_bare, "config", "uploadpack.allowAnySHA1InWant", "true")
-            seed_u = root / "seed-u2028"
-            seed_u.mkdir()
-            fixture_git(seed_u, "init", "-b", "main")
-            (seed_u / "u.txt").write_text("u2028\n", encoding="utf-8")
-            fixture_git(seed_u, "add", "u.txt")
-            fixture_git(seed_u, "commit", "-m", "u2028")
-            fixture_git(seed_u, "remote", "add", "origin", str(u2028_bare))
-            fixture_git(seed_u, "push", "-q", "origin", "main")
-            shutil.rmtree(seed_u)
-            u_hostless = u2028_bare.as_uri()
-            u_localhost = "file://localhost" + u_hostless[len("file://"):]
-            u_clones = {}
-            for tag, url in (("raw", str(u2028_bare)), ("hostless", u_hostless), ("localhost", u_localhost)):
-                dest = root / f"u2028-clone-{tag}"
-                clone_cmd = ["git", "clone", "-q", "--filter=blob:none", "--depth=1"]
-                if tag == "raw":
-                    clone_cmd.append("--no-local")
-                subprocess.run([*clone_cmd, url, str(dest)], check=True)
-                rem = gc._git_remote_urls(dest)
-                self.assertTrue(rem.complete, (tag, rem))
-                self.assertEqual(len(rem.raw_urls), 1, (tag, rem.raw_urls))
-                u_clones[tag] = rem.raw_urls
-            self.assertEqual(u_clones["raw"], u_clones["hostless"], u_clones)
-            self.assertEqual(u_clones["raw"], u_clones["localhost"], u_clones)
-
-            # R3/R4 P2: Valid compressed & expanded IPv6 remotes match; malformed SCP/IPv6/file-port
-            # values never raise and always mark complete=False while retaining valid entries!
+            # 4. Compressed & expanded IPv6 SSH/SCP remotes match cleanly and stay complete=True;
+            # ASCII-LF splitting preserves U+2028 records; malformed/exotic remotes mark complete=False
+            # without raising while retaining recognized network entries!
             ipv6_parsed = gc._parse_remote_v_output(
-                full_a, 0,
+                full_net, 0,
                 b"origin\tssh://git@[2001:db8::1]/org/repo.git (fetch) [blob:none]\n"
                 b"origin\tssh://git@[2001:db8::1]/org/repo.git (push)\n",
             )
@@ -1020,33 +966,24 @@ class TestV067GitContinuityLocalBounded(unittest.TestCase):
             )
 
             malformed = gc._parse_remote_v_output(
-                full_a, 0,
-                b"good\thttps://github.com/example/valid.git (fetch)\n"
+                full_net, 0,
+                b"good\thttps://github.com/example/valid.git (fetch) [tree:0]\n"
                 b"bad1\thttps://[unclosed-ipv6/repo.git (fetch)\n"
                 b"bad2\thttps://example.com:notaport/repo.git (fetch)\n"
                 b"bad3\tgit@[not::valid::ipv6]:org/repo.git (fetch)\n"
                 b"bad4\tgit@[2001:db8::1:org/repo.git (fetch)\n"
                 b"bad5\tfile://localhost:8080/tmp/repo.git (fetch)\n"
-                b"bad6\tfile://localhost:badport/tmp/repo.git (fetch)\n",
+                b"bad6\tfile://localhost:badport/tmp/repo.git (fetch)\n"
+                b"bad7\tfile://other-host/share/repo.git (fetch)\n"
+                b"bad8\text::custom-helper repo (fetch)\n"
+                b"bad9\thttps://github.com/org/repo.git?x=1 (fetch)\n"
+                b"bad10\thttps://github.com/org/../repo.git (fetch)\n"
+                b"bad11\t/tmp/repo\xe2\x80\xa8line (fetch) [blob:none]\n"
+                b"bad12\tnot-a-valid-record-without-suffix\n",
             )
             self.assertFalse(malformed.complete)
             self.assertEqual(malformed, frozenset({"github.com/example/valid"}))
-            self.assertEqual(malformed.raw_urls, frozenset({"net:github.com/example/valid"}))
-
-            # R3 bonus: Two distinct existing bare repos `dual` and `dual.git` stay distinct!
-            dual_plain = spaced_dir / "dual"
-            dual_dotgit = spaced_dir / "dual.git"
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(dual_plain)], check=True)
-            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(dual_dotgit)], check=True)
-            self.assertNotEqual(
-                gc._normalize_raw_remote_identity(str(dual_plain)),
-                gc._normalize_raw_remote_identity(str(dual_dotgit)),
-            )
-            self.assertEqual(
-                gc._normalize_raw_remote_identity(str(full_a)),
-                gc._normalize_raw_remote_identity(str(full_a / ".git")),
-            )
-            self.assertFalse(marker_b.exists())
+            self.assertFalse(marker.exists())
 
     def test_r1_bounded_metadata_file_reads_never_load_oversized_files_and_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix="v067-r1-caps-") as td:

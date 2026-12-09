@@ -18,14 +18,15 @@ import re
 import selectors
 import subprocess
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from .catalog import path_excluded
 
 
 _HEX_SHA = re.compile(r'^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$')
-_SCP_GIT = re.compile(r'^(?:[^@\s]+@)?(?:\[([^\[\]\s]+)\]|([^:/\[\]\s]+)):(.+)$')
+_SCP_GIT = re.compile(r'^(?:[^@\s:/\[\]]+@)?(?:\[([^\[\]\s]+)\]|([^:/\[\]\s]+)):(.+)$')
 _VALID_HOST_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$')
+_VALID_NETWORK_SCHEMES = frozenset({'http', 'https', 'ssh', 'git'})
 _PARTIAL_CONFIG_RE = re.compile(
     r'^\s*(?:promisor\s*=\s*true|partialclonefilter\s*=|partialclone\s*=)',
     re.IGNORECASE | re.MULTILINE,
@@ -64,12 +65,11 @@ def _read_bounded_bytes(path: Path, max_bytes: int) -> tuple[bytes | None, bool]
 
 
 class _RemoteUrlSet(frozenset):
-    """frozenset of normalized remote URLs carrying completeness & raw identity metadata."""
+    """frozenset of canonical network remote URLs carrying completeness metadata."""
 
-    def __new__(cls, iterable=(), *, complete: bool = True, raw_urls: frozenset[str] | None = None):
+    def __new__(cls, iterable=(), *, complete: bool = True):
         obj = super().__new__(cls, iterable)
         obj.complete = complete
-        obj.raw_urls = raw_urls if raw_urls is not None else frozenset(f'net:{u}' for u in obj)
         return obj
 
 
@@ -273,10 +273,11 @@ def _normalize_network_host(host: str, *, bracketed: bool = False) -> str:
 
 
 def normalize_git_url(raw: str | None) -> str:
-    """Normalize HTTPS / SSH / SCP network git remote URLs to a canonical host/path string.
+    """Normalize HTTPS / HTTP / SSH / GIT / SCP network remote URLs to `host/path`.
 
-    Local `file://` URIs (including `file://localhost/...`), filesystem paths, Git remote
-    helpers (`<helper>::...`), and malformed hosts/ports/brackets return '' without raising.
+    Local `file://` URIs, filesystem paths, Git remote helpers (`<helper>::...`), query/fragment
+    URLs, relative/percent-encoded path tricks, and malformed hosts/ports/brackets return ''
+    without raising so callers fail closed (`complete=False`).
     """
     if not isinstance(raw, str):
         return ''
@@ -287,7 +288,9 @@ def normalize_git_url(raw: str | None) -> str:
         try:
             parts = urlsplit(text)
             scheme = (parts.scheme or '').casefold()
-            if scheme == 'file':
+            if scheme not in _VALID_NETWORK_SCHEMES:
+                return ''
+            if parts.query or parts.fragment:
                 return ''
             _ = parts.port
             raw_host = parts.hostname or ''
@@ -306,115 +309,14 @@ def normalize_git_url(raw: str | None) -> str:
         else:
             host = _normalize_network_host(match.group(2) or '', bracketed=False)
         path = match.group(3).strip('/')
-    if not host or not path:
+    if not host or not path or '%' in path:
         return ''
     if path.endswith('.git'):
         path = path[:-4]
     path = path.strip('/')
-    if not path:
+    if not path or any(seg in ('', '.', '..') for seg in path.split('/')):
         return ''
     return f'{host}/{path}'
-
-
-def _is_bare_git_dir(path: Path) -> bool:
-    try:
-        return (path / 'HEAD').is_file() and (path / 'objects').is_dir()
-    except OSError:
-        return False
-
-
-def _is_worktree_git_dir(path: Path) -> bool:
-    try:
-        return path.is_dir() and bool(_fast_git_common_dir(path))
-    except OSError:
-        return False
-
-
-def _canonical_local_remote_path(local_target: str, repo_root: Path | None = None) -> str:
-    """Canonicalize a local filesystem remote to `file:<canonical>` following Git's enter_repo()
-    repository resolution rules.
-
-    - Preserves all literal filename characters (including trailing spaces and Unicode U+2028/U+2029).
-    - Collapses `<repo>/.git` to `<repo>`.
-    - Checks whether `<path>` itself is a real Git repo (bare or worktree) before checking `<path>.git`,
-      so two real bare repos `<name>` and `<name>.git` stay distinct while an ordinary non-repo
-      directory `<name>` beside `<name>.git` resolves to `<name>.git` identically to stock Git.
-    - Returns '' (failing closed via incomplete remote metadata) if no resolvable local Git
-      repository exists at `<path>` or `<path>.git`.
-    """
-    if not local_target or '\0' in local_target or '\n' in local_target or '\r' in local_target:
-        return ''
-    cleaned = re.sub(r'^/+', '/', local_target) if local_target.startswith('/') else local_target
-    try:
-        candidate = Path(cleaned)
-        if not candidate.is_absolute():
-            if repo_root is None:
-                return ''
-            candidate = repo_root / candidate
-        # Normalize path without stripping literal trailing spaces or collapsing existing non-repo dirs.
-        raw_str = os.path.normpath(str(candidate))
-        p = Path(raw_str)
-        if p.name == '.git' and len(p.parts) > 1 and _is_bare_git_dir(p):
-            resolved_path = p.parent.resolve()
-        elif _is_worktree_git_dir(p) or _is_bare_git_dir(p):
-            resolved_path = p.resolve()
-        else:
-            p_dotgit = Path(raw_str + '.git')
-            if _is_bare_git_dir(p_dotgit) or _is_worktree_git_dir(p_dotgit):
-                resolved_path = p_dotgit.resolve()
-            else:
-                return ''
-    except OSError:
-        return ''
-    resolved = os.path.normpath(str(resolved_path))
-    if resolved != '/':
-        resolved = resolved.rstrip('/')
-    return f'file:{resolved}' if resolved else ''
-
-
-def _normalize_raw_remote_identity(raw: str | None, repo_root: Path | None = None) -> str:
-    """Canonicalize network, `file://` (hostless & `localhost`), and local filesystem remotes.
-
-    Never strips significant whitespace from local filesystem paths and never raises on
-    malformed URLs (returning '' so callers mark remote inventory incomplete).
-    """
-    if not isinstance(raw, str):
-        return ''
-    text = raw.rstrip('\r\n')
-    if not text or not text.strip():
-        return ''
-    if _REMOTE_HELPER_RE.match(text.lstrip()):
-        return ''
-    if text.startswith(('/', './', '../')):
-        return _canonical_local_remote_path(text, repo_root=repo_root)
-    if '://' in text:
-        try:
-            parts = urlsplit(text)
-            scheme = (parts.scheme or '').casefold()
-            if scheme == 'file':
-                if parts.port is not None:
-                    return ''
-                if parts.username is not None or parts.password is not None:
-                    return ''
-                host = (parts.hostname or '').casefold().rstrip('.')
-                if host not in ('', 'localhost'):
-                    return ''
-                if parts.query or parts.fragment:
-                    return ''
-                local_target = unquote(parts.path or '')
-                if not local_target.startswith('/'):
-                    return ''
-                return _canonical_local_remote_path(local_target, repo_root=repo_root)
-        except ValueError:
-            return ''
-        norm = normalize_git_url(text)
-        return f'net:{norm}' if norm else ''
-    norm = normalize_git_url(text)
-    if norm:
-        return f'net:{norm}'
-    if repo_root is not None and ':' not in text and '[' not in text and ']' not in text:
-        return _canonical_local_remote_path(text, repo_root=repo_root)
-    return ''
 
 
 _REMOTE_V_SUFFIX_RE = re.compile(r' \((?:fetch|push)\)(?: \[[^\]]+\])?$')
@@ -422,7 +324,7 @@ _REMOTE_V_SUFFIX_RE = re.compile(r' \((?:fetch|push)\)(?: \[[^\]]+\])?$')
 
 def _parse_remote_v_line(line: str) -> str:
     """Extract the complete literal remote URL from an ASCII-LF `git remote -v` record without
-    stripping significant trailing spaces or splitting on Unicode line separators."""
+    stripping significant characters or splitting on Unicode line separators."""
     clean = line.rstrip('\r')
     tab = clean.find('\t')
     if tab < 0:
@@ -436,12 +338,12 @@ def _parse_remote_v_line(line: str) -> str:
 
 def _parse_remote_v_output(repo_root: Path, rc: int | None, raw: bytes | None) -> _RemoteUrlSet:
     if rc != 0 or raw is None:
-        return _RemoteUrlSet((), complete=False, raw_urls=frozenset())
+        return _RemoteUrlSet((), complete=False)
     urls = set()
-    raw_ids = set()
     complete = True
     # Split strictly on ASCII LF (0x0A) so filename characters like U+2028/U+2029/U+0085
-    # are NEVER treated as record separators.
+    # are NEVER treated as record separators. Any non-network (local/file://), helper,
+    # unparseable, or malformed remote marks `complete=False` (fail closed).
     for raw_line in raw.split(b'\n'):
         if not raw_line:
             continue
@@ -453,12 +355,9 @@ def _parse_remote_v_output(repo_root: Path, rc: int | None, raw: bytes | None) -
         norm = normalize_git_url(raw_url)
         if norm:
             urls.add(norm)
-        raw_id = _normalize_raw_remote_identity(raw_url, repo_root=repo_root)
-        if raw_id:
-            raw_ids.add(raw_id)
         else:
             complete = False
-    return _RemoteUrlSet(urls, complete=complete, raw_urls=frozenset(raw_ids))
+    return _RemoteUrlSet(urls, complete=complete)
 
 
 def _git_remote_urls_iter(repo_root: Path):
@@ -756,7 +655,6 @@ class ProjectGitIndex:
                 'aliases': tuple(aliases_by_project.get(pid, ())),
                 'git_repos': tuple(git_repos),
                 'remotes': frozenset(),
-                'raw_remotes': frozenset(),
                 'common_dirs': frozenset(),
                 'has_partial_or_shallow': False,
                 'metadata_incomplete': False,
@@ -821,7 +719,6 @@ class ProjectGitIndex:
             if pid in self._loaded_projects:
                 continue
             remotes: set[str] = set()
-            raw_remotes: set[str] = set()
             common_dirs: set[str] = set()
             has_partial_or_shallow = False
             metadata_incomplete = False
@@ -851,14 +748,8 @@ class ProjectGitIndex:
                 for url in repo_urls:
                     remotes.add(url)
                     self._url_to_projects.setdefault(url, set()).add(pid)
-                raw_ids = getattr(repo_urls, 'raw_urls', None)
-                if raw_ids is not None:
-                    raw_remotes.update(raw_ids)
-                else:
-                    raw_remotes.update(f'net:{u}' for u in repo_urls)
                 yield {'phase': 'scanning'}
             info['remotes'] = frozenset(remotes)
-            info['raw_remotes'] = frozenset(raw_remotes)
             info['common_dirs'] = frozenset(common_dirs)
             info['has_partial_or_shallow'] = has_partial_or_shallow
             info['metadata_incomplete'] = metadata_incomplete
@@ -1022,29 +913,21 @@ class ProjectGitIndex:
             pass
 
     def _partial_repo_may_share_history(self, winner_pid: str, other_pid: str) -> bool:
+        """Fail closed unless both repositories have complete, non-empty, disjoint network remotes.
+
+        Any partial/shallow repository with local/file:// remotes, remote helpers, malformed
+        remotes, or missing remote metadata cannot be proved disjoint without replicating
+        Git's local filesystem resolution or fetching, so it strictly fails closed.
+        """
         winner = self._projects[winner_pid]
         other = self._projects[other_pid]
         if winner.get('metadata_incomplete') or other.get('metadata_incomplete'):
             return True
         if winner['common_dirs'] & other['common_dirs']:
             return True
-        other_raw = other.get('raw_remotes') or frozenset()
-        winner_raw = winner.get('raw_remotes') or frozenset()
-        if not other_raw:
+        if not winner['remotes'] or not other['remotes']:
             return True
-        if winner_raw and (winner_raw & other_raw):
-            return True
-        winner_paths = {
-            str(winner['root']),
-            *(str(r) for r in winner['git_repos']),
-            *winner['common_dirs'],
-        }
-        for ident in other_raw:
-            if ident.startswith('file:'):
-                target = ident[5:]
-                if target in winner_paths or any(target.startswith(p.rstrip('/') + '/') for p in winner_paths):
-                    return True
-        return False
+        return bool(winner['remotes'] & other['remotes'])
 
     def match_by_git_continuity(
         self,

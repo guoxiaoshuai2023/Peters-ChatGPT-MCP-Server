@@ -195,7 +195,7 @@ jobs:
           for f in "$ACTIVE_DIR"/tests/test_*.py; do
             base="$(basename "$f" .py)"
             case "$base" in
-              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration|test_v065_workspace_discovery_availability|test_v067_git_continuity_local_bounded|test_unified_native_file_rights)
+              test_file_source|test_history_limits|test_history_process|test_owner_rehearsal_infrastructure|test_v055_background_qos_and_timeout_recovery|test_history_integration|test_v065_workspace_discovery_availability|test_v067_git_continuity_local_bounded|test_v068_git_continuity_performance|test_unified_native_file_rights)
                 continue
                 ;;
             esac
@@ -211,6 +211,9 @@ jobs:
           )
           if [ -f "$ACTIVE_DIR/tests/test_v067_git_continuity_local_bounded.py" ]; then
             SERIAL_TARGETS+=("test_v067_git_continuity_local_bounded")
+          fi
+          if [ -f "$ACTIVE_DIR/tests/test_v068_git_continuity_performance.py" ]; then
+            SERIAL_TARGETS+=("test_v068_git_continuity_performance")
           fi
           CI_WORKERS="$(python -c 'import os; print(max(1, min(3, (os.cpu_count() or 2) - 1)))')"
           echo "Running ${#TARGETS[@]} deterministic unittest targets in parallel ($ACTIVE_DIR, workers=$CI_WORKERS)..."

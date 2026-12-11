@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sqlite3
 import stat
@@ -45,6 +46,20 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import tools.mcp_lifecycle as lc
+import tools.benchmark_git_continuity as bench_gc
+
+
+def _resolve_active_version_dir() -> tuple[str, Path]:
+    ver_dirs = sorted(
+        (
+            p for p in (REPO_ROOT / "versions").iterdir()
+            if p.is_dir() and re.fullmatch(r"\d+\.\d+\.\d+", p.name) and (p / "BUILD_SPEC.json").is_file()
+        ),
+        key=lambda p: tuple(int(part) for part in p.name.split(".")),
+    )
+    assert ver_dirs, "No versions/<x.y.z>/BUILD_SPEC.json found"
+    active = ver_dirs[-1]
+    return active.name, active
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -232,6 +247,18 @@ class McpLifecycleTests(unittest.TestCase):
         cls.v066_cand, cls.v066_manifest = lc._build_local_candidate(
             REPO_ROOT, "versions/0.6.6", cls.shared_root / "stage-066", Path(sys.executable)
         )
+        # Always also build the active (latest semver) version bundle so lifecycle Probe B1 & upgrade
+        # tests exercise the real shipping/candidate code rather than only frozen historical baselines.
+        cls.active_version, cls.active_version_dir = _resolve_active_version_dir()
+        if cls.active_version == "0.6.6":
+            cls.active_cand, cls.active_manifest = cls.v066_cand, cls.v066_manifest
+        else:
+            cls.active_cand, cls.active_manifest = lc._build_local_candidate(
+                REPO_ROOT,
+                f"versions/{cls.active_version}",
+                cls.shared_root / f"stage-active-{cls.active_version}",
+                Path(sys.executable),
+            )
         # Synthetic Tier 0 v0.6.7 (only comment change in history_redaction.py + version bump)
         red_orig = (REPO_ROOT / "versions" / "0.6.6" / "peters_mcp" / "history_redaction.py").read_text(encoding="utf-8")
         cls.v067_tier0_cand, cls.v067_tier0_manifest = _clone_and_mutate_v066_source(
@@ -3803,9 +3830,251 @@ class McpLifecycleTests(unittest.TestCase):
             self.v067_tier0_manifest["content_fingerprint"],
         )
 
+    def test_issue43_active_bundle_mbp_scale_git_continuity_probe_b1_and_upgrade(self) -> None:
+        """Gate against Issue #43 regressions on the actual active version bundle.
+
+        Verifies that the active/latest version candidate bundle passes BOTH:
+        1. Direct ``run_probe_b1`` under default timeout budgets on an MBP-scale
+           6-project / 16-worktree + partial-clone + 2,500-row Codex DB WITH
+           ``git_sha`` / ``git_origin_url`` (>2,000 continuity candidates), asserting
+           ``O(1)`` request-scoped stamp revalidation and zero promisor lazy-fetches.
+        2. Full legacy ``v0.6.5 -> active_version`` ``cmd_upgrade`` with default
+           Probe B1 budget, zero auto-rollback, intact v2 policy, and valid Layer B
+           attestation.
+        """
+        trap = bench_gc._PromisorTrapServer()
+        self.addCleanup(trap.close)
+
+        fixture_root = self.root / "issue43-fixture"
+        fixture_root.mkdir(mode=0o700)
+        fixture = bench_gc.build_synthetic_fixture(
+            fixture_root,
+            scenario="with_partial_clone",
+            total_rows=2500,
+            continuity_candidates=2050,
+            promisor_port=trap.port,
+        )
+
+        # Install legacy v0.6.5 host with all 6 authorized projects (16 worktrees total)
+        base_dir = self.root / "issue43-legacy-host"
+        launch_dir = self.root / "LaunchAgents-issue43"
+        releases_path = self._write_test_releases_json(
+            self.active_version,
+            extra_entries={
+                self.active_version: self._make_release_entry(
+                    self.active_version,
+                    self.active_manifest,
+                    version_dir=f"versions/{self.active_version}",
+                ),
+            },
+        )
+        install_argv = [
+            "install",
+            "--base-dir", str(base_dir),
+            "--repo-dir", str(REPO_ROOT),
+            "--releases", str(releases_path),
+            "--version", "0.6.5",
+            "--python", sys.executable,
+            "--host-id", "issue43-consumer",
+            "--display-name", "Issue 43 Consumer",
+            "--host-role", "consumer",
+            "--hostname", "mcp-issue43.example.com",
+            "--team-domain", "https://demo-team.cloudflareaccess.com",
+            "--aud", "e" * 64,
+            "--allowed-email", "owner@example.com",
+            "--launch-agents-dir", str(launch_dir),
+            "--candidate-dir", str(self.v065_cand),
+            "--yes", "--no-launchd", "--skip-venv", "--skip-external-https", "--json",
+        ]
+        for proj in fixture["projects"]:
+            install_argv.extend(["--project", f"{proj['id']}={proj['root']}"])
+        inst = lc.cmd_install(lc.build_parser().parse_args(install_argv))
+        self.assertTrue(inst["ok"], inst)
+        self.assertEqual(inst["layout"], "legacy_inplace")
+
+        profile_path = Path(inst["profile_path"])
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        plist_doc = plistlib.loads(Path(profile["origin_plist"]).read_bytes())
+        runtime_dir = base_dir / "runtime"
+        desc_path = base_dir / "private" / "serving-v2" / "policy.json"
+
+        # Enable Codex pointing at the 2,500-row / >2,000-Git-continuity DB
+        env_admin = lc._py_env({"PYTHONPATH": str(self.active_cand)})
+        show_doc = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "show", "--descriptor", str(desc_path)],
+            cwd=str(self.active_cand),
+            env=env_admin,
+            text=True,
+        ))["document"]
+        codex_root = Path(fixture["codex_home"]).resolve()
+        show_doc["sources"]["codex"]["enabled"] = True
+        show_doc["sources"]["codex"]["root"] = str(codex_root)
+        show_doc["sources"]["codex"].pop("root_identity", None)
+        show_doc["legacy_history"] = {
+            "codex_home": str(codex_root),
+            "state_db": "state_5.sqlite",
+            "tool_evidence": [],
+        }
+        mod_doc = self.root / "enable-codex-issue43.json"
+        lc.atomic_write_json(mod_doc, show_doc, mode=0o600)
+        prev = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "preview", "--descriptor", str(desc_path), "--document", str(mod_doc)],
+            cwd=str(self.active_cand),
+            env=env_admin,
+            text=True,
+        ))
+        prev_file = self.root / "enable-codex-issue43-prev.json"
+        lc.atomic_write_json(prev_file, prev, mode=0o600)
+        subprocess.run(
+            [sys.executable, "-B", "-m", "peters_mcp.agent_history_admin", "activate", "--descriptor", str(desc_path), "--preview", str(prev_file), "--preview-sha256", prev["sha256"]],
+            cwd=str(self.active_cand),
+            env=env_admin,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # Part 1: Direct Probe B1 on active_cand under DEFAULT budget with structural call-count sitecustomize
+        counter_site = self.root / "issue43-counter-site"
+        counter_site.mkdir(mode=0o700)
+        counts_file = self.root / "issue43-counts.json"
+        (counter_site / "sitecustomize.py").write_text(
+            "import atexit, json, os\n"
+            "out_path = os.environ.get('ISSUE43_COUNTS_FILE', '')\n"
+            "if out_path:\n"
+            "    import peters_mcp.git_continuity as _gc\n"
+            "    _counts = {'match_by_git_continuity': 0, '_invalidate_stale_projects': 0, '_compute_project_stamp': 0, '_git_remote_urls': 0}\n"
+            "    for _m in ('match_by_git_continuity', '_invalidate_stale_projects', '_compute_project_stamp'):\n"
+            "        _orig = getattr(_gc.ProjectGitIndex, _m, None)\n"
+            "        if _orig is not None:\n"
+            "            def _mk_m(orig, key):\n"
+            "                def _w(self, *a, **kw):\n"
+            "                    _counts[key] += 1\n"
+            "                    return orig(self, *a, **kw)\n"
+            "                return _w\n"
+            "            setattr(_gc.ProjectGitIndex, _m, _mk_m(_orig, _m))\n"
+            "    _orig_rem = getattr(_gc, '_git_remote_urls', None)\n"
+            "    if _orig_rem is not None:\n"
+            "        def _w_rem(*a, **kw):\n"
+            "            _counts['_git_remote_urls'] += 1\n"
+            "            return _orig_rem(*a, **kw)\n"
+            "        _gc._git_remote_urls = _w_rem\n"
+            "    def _flush():\n"
+            "        with open(out_path, 'w', encoding='utf-8') as fh:\n"
+            "            json.dump(_counts, fh)\n"
+            "    atexit.register(_flush)\n",
+            encoding="utf-8",
+        )
+        base_env = dict(plist_doc.get("EnvironmentVariables") or {})
+        probe_env = {
+            **base_env,
+            "PYTHONPATH": f"{counter_site}{os.pathsep}{self.active_cand}",
+            "ISSUE43_COUNTS_FILE": str(counts_file),
+        }
+        active_argv = [
+            str(self.active_cand / "run_release.py") if str(a).endswith("run_release.py") else a
+            for a in plist_doc["ProgramArguments"]
+        ]
+        trap.reset_hits()
+        b1_res = lc.run_probe_b1(
+            runtime_dir=self.active_cand,
+            server_argv=active_argv,
+            python_bin=Path(profile["python_bin"]),
+            env_overrides=probe_env,
+        )
+        self.assertTrue(b1_res["ok"], b1_res)
+        self.assertEqual(b1_res["source_sample_states"]["codex"], "inspected", b1_res)
+        self.assertFalse(b1_res["history_notes"]["codex"]["bounded_timeout"], b1_res)
+        self.assertEqual(b1_res["redaction_leaks_found"], 0, b1_res)
+        self.assertEqual(b1_res["per_source_timeout_s"], lc.resolve_probe_b1_source_timeout(None))
+        self.assertEqual(trap.get_hits(), 0, "Partial clone triggered promisor fetch during active Probe B1")
+
+        counts = json.loads(counts_file.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(
+            counts["match_by_git_continuity"],
+            2000,
+            f"Expected >=2000 Git continuity candidates in Probe B1, got {counts}",
+        )
+        self.assertLessEqual(
+            counts["_invalidate_stale_projects"],
+            2,
+            f"Per-candidate stamp revalidation regression detected! counts={counts}",
+        )
+        self.assertLessEqual(
+            counts["_compute_project_stamp"],
+            18,
+            f"Project stamp computation scaled beyond O(N_projects)! counts={counts}",
+        )
+        self.assertLessEqual(
+            counts["_git_remote_urls"],
+            12,
+            f"Unexpected git remote subprocess amplification! counts={counts}",
+        )
+
+        # Part 2: Full legacy v0.6.5 -> active_version cmd_upgrade under DEFAULT Probe B1 budget
+        pre_policy_bytes = desc_path.read_bytes()
+        svc = _FakeServiceController(
+            initial_runtime_dir=runtime_dir,
+            origin_port=8766,
+            origin_label=lc.DEFAULT_ORIGIN_LABEL,
+            tunnel_label=lc.DEFAULT_TUNNEL_LABEL,
+            tunnel_pid=77743,
+        )
+        svc.bind_runtime_link(runtime_dir)
+        trap.reset_hits()
+        class _FakeHttpsResp43:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self, size: int = -1) -> bytes:
+                return self._body if size < 0 else self._body[:size]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def https_401_opener_43(req, timeout=8.0):
+            url = req.full_url
+            if url.endswith("/mcp"):
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+            return _FakeHttpsResp43(
+                200,
+                json.dumps({
+                    "resource": "https://mcp-issue43.example.com/mcp",
+                    "authorization_servers": ["https://demo-team.cloudflareaccess.com"],
+                }).encode(),
+            )
+
+        up_args = lc.build_parser().parse_args([
+            "upgrade",
+            "--profile", str(profile_path),
+            "--releases", str(releases_path),
+            "--version", self.active_version,
+            "--candidate-dir", str(self.active_cand),
+            "--skip-git-sync", "--yes", "--json",
+        ])
+        up_res = lc.cmd_upgrade(up_args, service=svc, opener=https_401_opener_43)
+        self.assertTrue(up_res["ok"], up_res)
+        self.assertEqual(up_res["active_fingerprint"], self.active_manifest["content_fingerprint"])
+        self.assertEqual(desc_path.read_bytes(), pre_policy_bytes)
+        self.assertEqual(svc.tunnel_pid, 77743)
+        self.assertEqual(trap.get_hits(), 0, "Partial clone triggered promisor fetch during cmd_upgrade")
+        att_doc = json.loads(Path(up_res["attestation_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(lc.verify_self_sha256(att_doc))
+        self.assertTrue(att_doc["all_passed"], att_doc)
+        self.assertTrue(att_doc["probe_b1_ok"], att_doc)
+        self.assertTrue(att_doc["probe_b2_ok"], att_doc)
+        self.assertTrue(att_doc["external_https_401_ok"], att_doc)
+        self.assertEqual(att_doc["source_sample_states"]["codex"], "inspected")
+        self.assertEqual(att_doc["runtime_fingerprint"], self.active_manifest["content_fingerprint"])
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",
+            REPO_ROOT / "tools" / "benchmark_git_continuity.py",
             REPO_ROOT / "tools" / "tests" / "test_mcp_lifecycle.py",
             REPO_ROOT / "tools" / "tests" / "__init__.py",
         ]

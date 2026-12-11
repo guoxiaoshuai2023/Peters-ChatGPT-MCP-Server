@@ -378,9 +378,13 @@ class HistoryAccess:
             return
         cache = config.setdefault("associations", {})
         needs_continuity = False
+        fresh_assoc = 0
         for cwd in candidates_cwds:
             if cwd not in cache:
+                if fresh_assoc:
+                    yield {"phase": "scanning"}
                 cache[cwd] = self.catalog.repositories.associate(cwd, config["snapshots"])
+                fresh_assoc += 1
             if cache[cwd]["state"] != "matched":
                 needs_continuity = True
         if not needs_continuity:
@@ -1075,9 +1079,16 @@ class HistoryAccess:
                 needs_git_metadata = False
                 cwd_exists_cache = {}
                 subdir_match_cache = {}
-                assoc_cache = config.setdefault('associations', {})
+                known_roots = tuple(
+                    os.path.normpath(entry['root'])
+                    for snap in (config.get('snapshots') or {}).values()
+                    for entry in (snap.get('worktrees') or ())
+                    if isinstance(entry.get('root'), str) and entry['root']
+                )
                 denied = config['denied']
-                for values in raw_rows:
+                for idx, values in enumerate(raw_rows):
+                    if idx and idx % 64 == 0:
+                        yield {'phase': 'scanning'}
                     if values[id_idx] in denied:
                         continue
                     sha = values[sha_idx] if sha_idx is not None else None
@@ -1096,12 +1107,10 @@ class HistoryAccess:
                             exists = p.exists() or p.is_symlink()
                             cwd_exists_cache[cwd_val] = exists
                         if exists:
-                            assoc = assoc_cache.get(cwd_val)
-                            if assoc is None:
-                                assoc = self.catalog.repositories.associate(cwd_val, config['snapshots'])
-                                assoc_cache[cwd_val] = assoc
-                            if assoc['state'] != 'matched':
-                                needs_git_metadata = True
+                            if not needs_git_metadata:
+                                norm_cwd = os.path.normpath(cwd_val)
+                                if not any(norm_cwd == r or norm_cwd.startswith(r + '/') for r in known_roots):
+                                    needs_git_metadata = True
                             continue
                         sub_hit = subdir_match_cache.get(cwd_val)
                         if sub_hit is None:
@@ -1124,11 +1133,16 @@ class HistoryAccess:
                     config['_query_project_id'] = project_id
                 def filter_eligible(tuples_list):
                     rows_out, size = {}, 0
+                    assoc_cache = config.setdefault('associations', {})
                     for idx, values in enumerate(tuples_list):
                         if idx and idx % 16 == 0:
                             yield {'phase': 'scanning'}
                         row = dict(zip(selected, values))
-                        if not self._eligible(config, row):
+                        prev_assoc_len = len(assoc_cache)
+                        eligible = self._eligible(config, row)
+                        if len(assoc_cache) > prev_assoc_len:
+                            yield {'phase': 'scanning'}
+                        if not eligible:
                             continue
                         size += sum(len(v.encode('utf-8')) if isinstance(v, str) else 16 for v in values)
                         if len(rows_out) >= MAX_CANDIDATES or size > MAX_METADATA_BYTES:
@@ -1995,9 +2009,16 @@ class HistoryAccess:
             content_bytes=0;content_seconds=0
             if project_id:
                 config['_query_project_id'] = project_id
-            for row in candidates:
+            assoc_cache = config.setdefault('associations', {})
+            for idx, row in enumerate(candidates):
+                if idx and idx % 64 == 0:
+                    yield {'phase': 'scanning'}
+                prev_assoc_len = len(assoc_cache)
                 yield from self._warm_git_continuity_iter(config,row=row)
-                if not self._eligible(config,row):continue
+                eligible = self._eligible(config,row)
+                if len(assoc_cache) > prev_assoc_len:
+                    yield {'phase': 'scanning'}
+                if not eligible:continue
                 begin=time.monotonic()
                 try:
                     yield from self._ensure_iter(config,row)

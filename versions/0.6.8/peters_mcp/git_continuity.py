@@ -466,14 +466,38 @@ def _resolve_linked_gitdir(repo_root: Path) -> Path | None:
         return None
 
 
-def _fast_git_common_dir(path: Path) -> str:
+def _fast_git_common_dir(path: Path, *, walk_parents: bool = False) -> str:
     """Resolve git common dir directly from .git layout without spawning a subprocess."""
-    dotgit = path / '.git'
     try:
+        if walk_parents:
+            cur = path.resolve()
+            if '.git' in cur.parts:
+                return ''
+            root_dev = os.stat(cur).st_dev
+            repo_root = None
+            for _ in range(64):
+                candidate = cur / '.git'
+                if candidate.is_symlink():
+                    return ''
+                if candidate.is_dir() or candidate.is_file():
+                    repo_root = cur
+                    break
+                parent = cur.parent
+                if parent == cur:
+                    break
+                if os.stat(parent).st_dev != root_dev:
+                    break
+                cur = parent
+            if repo_root is None:
+                return ''
+            dotgit = repo_root / '.git'
+        else:
+            repo_root = path
+            dotgit = path / '.git'
         if dotgit.is_dir():
             gitdir = dotgit.resolve()
         elif dotgit.is_file():
-            gitdir = _resolve_linked_gitdir(path)
+            gitdir = _resolve_linked_gitdir(repo_root)
             if gitdir is None:
                 return ''
         else:
@@ -491,17 +515,20 @@ def _fast_git_common_dir(path: Path) -> str:
                 cdir = gitdir
         else:
             cdir = gitdir
-        if (cdir / 'HEAD').exists() or (cdir / 'objects').is_dir():
+        if walk_parents:
+            if (gitdir / 'HEAD').is_file() and (cdir / 'objects').is_dir() and (
+                (cdir / 'refs').is_dir() or (cdir / 'reftable').is_dir()
+            ):
+                return str(cdir)
+        elif (cdir / 'HEAD').exists() or (cdir / 'objects').is_dir():
             return str(cdir)
     except (OSError, RuntimeError):
         return ''
     return ''
 
 
-def _git_common_dir_iter(path: Path):
-    fast = _fast_git_common_dir(path)
-    if fast:
-        return fast
+def _git_common_dir_subprocess_iter(path: Path):
+    """Authoritative local-only Git common-dir lookup via real `git rev-parse`."""
     rc, raw = yield from _run_git_local_iter(path, ('rev-parse', '--path-format=absolute', '--git-common-dir'))
     if rc != 0 or raw is None:
         return ''
@@ -512,6 +539,22 @@ def _git_common_dir_iter(path: Path):
         return str(Path(out).resolve())
     except (OSError, RuntimeError):
         return ''
+
+
+def _git_common_dir_subprocess(path: Path) -> str:
+    gen = _git_common_dir_subprocess_iter(path)
+    while True:
+        try:
+            next(gen)
+        except StopIteration as done:
+            return done.value
+
+
+def _git_common_dir_iter(path: Path):
+    fast = _fast_git_common_dir(path)
+    if fast:
+        return fast
+    return (yield from _git_common_dir_subprocess_iter(path))
 
 
 def _git_common_dir(path: Path) -> str:
@@ -1543,12 +1586,35 @@ class ProjectGitIndex:
             'reason': 'path_alias_continuity' if is_alias else 'project_subdir_continuity',
         }
 
+    def _fast_unrelated_live_common_dir(self, path: Path) -> str | None:
+        """Fast negative-only filter for live directories inside unrelated Git repositories.
+
+        Returns a non-empty common_dir ONLY when request metadata is already loaded and
+        pure-Python ancestor walking identifies a valid Git repository whose common_dir
+        is NOT associated with any authorized project. For ANY potential affirmative hit
+        (common_dir present in `_cdir_to_projects`), missing/non-standard `.git` layout,
+        or unloaded metadata, returns None so callers fall back to real `git rev-parse`.
+        """
+        if self._loaded_gen != self._request_gen or self._pending_revalidation:
+            return None
+        fast = _fast_git_common_dir(path, walk_parents=True)
+        if fast and fast not in self._cdir_to_projects:
+            return fast
+        return None
+
     def _live_common_dir(self, cwd: str) -> str:
         if cwd not in self._common_dir_cache:
             if len(self._common_dir_cache) >= _MAX_CWD_CACHE_ENTRIES:
                 self._common_dir_cache.clear()
             p = Path(cwd)
-            self._common_dir_cache[cwd] = _git_common_dir(p) if p.is_dir() else ''
+            if not p.is_dir():
+                cdir = ''
+            elif _git_common_dir is _DEFAULT_GIT_COMMON_DIR:
+                fast_neg = self._fast_unrelated_live_common_dir(p)
+                cdir = fast_neg if fast_neg is not None else _git_common_dir_subprocess(p)
+            else:
+                cdir = _git_common_dir(p)
+            self._common_dir_cache[cwd] = cdir
         return self._common_dir_cache[cwd]
 
     def _cwd_state(self, cwd: str | None) -> tuple[bool, bool, str]:
@@ -1593,7 +1659,8 @@ class ProjectGitIndex:
             self._cwd_state_cache[cwd] = (exists, is_link, '')
             return ''
         if _git_common_dir is _DEFAULT_GIT_COMMON_DIR:
-            cdir = yield from _git_common_dir_iter(p)
+            fast_neg = self._fast_unrelated_live_common_dir(p)
+            cdir = fast_neg if fast_neg is not None else (yield from _git_common_dir_subprocess_iter(p))
         else:
             cdir = _git_common_dir(p)
         self._common_dir_cache[cwd] = cdir

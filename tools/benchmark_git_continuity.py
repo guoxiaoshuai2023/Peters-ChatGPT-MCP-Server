@@ -123,6 +123,7 @@ def build_synthetic_fixture(
     scenario: str,
     total_rows: int = 6413,
     continuity_candidates: int = 4816,
+    foreign_subdirs: int = 1,
     promisor_port: int | None = None,
 ) -> dict:
     """Build a 6-project / 16-worktree synthetic topology and Codex DB.
@@ -299,9 +300,19 @@ def build_synthetic_fixture(
         tid = f"1000{i:04x}-0000-4000-8000-{i:012x}"
         rows.append((tid, str(sdir / f"rollout-nogit-{tid}.jsonl"), f"/nonexistent/nogit/{i % 20}", f"NoGit {i}", now - 5000 - i, 1, now - 5010 - i, "", "", ""))
 
+    live_foreign_targets: list[tuple[Path, str, str]] = []
+    for fr, fsha, furl in live_foreign_repos:
+        if foreign_subdirs <= 1:
+            live_foreign_targets.append((fr, fsha, furl))
+        else:
+            for sub_i in range(foreign_subdirs):
+                sub_dir = fr / f"component-{sub_i}"
+                sub_dir.mkdir(exist_ok=True)
+                live_foreign_targets.append((sub_dir, fsha, furl))
+
     for i in range(live_foreign_count):
         tid = f"2000{i:04x}-0000-4000-8000-{i:012x}"
-        fr, fsha, furl = live_foreign_repos[i % len(live_foreign_repos)]
+        fr, fsha, furl = live_foreign_targets[i % len(live_foreign_targets)]
         rows.append((tid, str(sdir / f"rollout-livef-{tid}.jsonl"), str(fr), f"LiveForeign {i}", now - 10000 - i, 1 if i < (live_foreign_count * 4 // 5) else 0, now - 10010 - i, fsha, "main", furl))
 
     for i in range(gone_foreign_count):
@@ -554,6 +565,7 @@ def _run_probe_b1_for_version(
     *,
     qos: str,
     timeout_s: float = 120.0,
+    per_source_timeout: float | None = None,
 ) -> dict:
     """Invoke tools/mcp_lifecycle.py run_probe_b1 with default per-source timeout budget."""
     sys.path.insert(0, str(REPO_ROOT))
@@ -603,9 +615,11 @@ def _run_probe_b1_for_version(
     probe_script = r"""
 import json, sys, time
 from pathlib import Path
-repo_root, cand_s, argv_json = sys.argv[1], sys.argv[2], sys.argv[3]
+repo_root, cand_s, argv_json, passed_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 sys.path.insert(0, repo_root)
 import tools.mcp_lifecycle as lc
+passed_timeout = json.loads(passed_json)
+detected_qos = lc.detect_qos()
 t0 = time.perf_counter()
 try:
     res = lc.run_probe_b1(
@@ -613,11 +627,14 @@ try:
         server_argv=json.loads(argv_json),
         python_bin=Path(sys.executable),
         env_overrides={"PYTHONDONTWRITEBYTECODE": "1"},
+        per_source_timeout=passed_timeout,
     )
     dt = time.perf_counter() - t0
     print(json.dumps({
         "ok": bool(res.get("ok")),
         "wall_s": round(dt, 4),
+        "detected_qos": detected_qos,
+        "passed_per_source_timeout": passed_timeout,
         "per_source_timeout_s": res.get("per_source_timeout_s"),
         "codex_state": (res.get("source_sample_states") or {}).get("codex"),
         "codex_elapsed_ms": ((res.get("history_notes") or {}).get("codex") or {}).get("elapsed_ms"),
@@ -632,6 +649,8 @@ except lc.ProbeB1Error as exc:
     print(json.dumps({
         "ok": False,
         "wall_s": round(dt, 4),
+        "detected_qos": detected_qos,
+        "passed_per_source_timeout": passed_timeout,
         "per_source_timeout_s": res.get("per_source_timeout_s"),
         "codex_state": (res.get("source_sample_states") or {}).get("codex"),
         "codex_elapsed_ms": ((res.get("history_notes") or {}).get("codex") or {}).get("elapsed_ms"),
@@ -641,7 +660,16 @@ except lc.ProbeB1Error as exc:
         "error": str(exc),
     }))
 """
-    cmd = [sys.executable, "-B", "-c", probe_script, str(REPO_ROOT), str(candidate_dir), json.dumps(server_argv)]
+    cmd = [
+        sys.executable,
+        "-B",
+        "-c",
+        probe_script,
+        str(REPO_ROOT),
+        str(candidate_dir),
+        json.dumps(server_argv),
+        json.dumps(per_source_timeout),
+    ]
     if qos == "background" and shutil.which("taskpolicy"):
         cmd = ["taskpolicy", "-b", *cmd]
     try:
@@ -731,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--qos", default="normal,background", help="Comma-separated QoS modes: normal, background")
     parser.add_argument("--rows", type=int, default=6413, help="Total synthetic Codex SQLite rows")
     parser.add_argument("--continuity-candidates", type=int, default=4816, help="Rows carrying git_sha & git_origin_url")
+    parser.add_argument("--foreign-subdirs", type=int, default=1, help="Distinct subdirectories per live foreign repo (e.g. 24 -> 144 distinct live cwds)")
     parser.add_argument("--no-probe-b1", action="store_true", help="Skip built-bundle lifecycle Probe B1 comparison")
     parser.add_argument("--worker-timeout", type=float, default=120.0, help="Hard timeout (seconds) per benchmark worker")
     parser.add_argument("--json-out", default="", help="Optional path to write full JSON results")
@@ -779,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
                 "qos_modes": qos_modes,
                 "rows": args.rows,
                 "continuity_candidates": args.continuity_candidates,
+                "foreign_subdirs": args.foreign_subdirs,
                 "include_probe_b1": not args.no_probe_b1,
                 "taskpolicy_available": bool(shutil.which("taskpolicy")),
             },
@@ -793,6 +823,7 @@ def main(argv: list[str] | None = None) -> int:
                 scenario=scen,
                 total_rows=args.rows,
                 continuity_candidates=args.continuity_candidates,
+                foreign_subdirs=args.foreign_subdirs,
                 promisor_port=trap.port if scen == "with_partial_clone" else None,
             )
             policy_desc = init_policy_descriptor(

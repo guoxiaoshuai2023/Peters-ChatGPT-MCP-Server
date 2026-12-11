@@ -172,6 +172,7 @@ def _populate_codex_db(
     topo: dict,
     *,
     continuity_candidates: int,
+    foreign_subdirs: int = 1,
 ) -> dict:
     """Populate state_5.sqlite with real authorized live + migrated rollouts AND
     `continuity_candidates` foreign rows carrying real git_sha + git_origin_url
@@ -247,9 +248,18 @@ def _populate_codex_db(
     live_n = continuity_candidates // 2
     gone_n = continuity_candidates - live_n
     foreign_repos = topo["foreign_repos"]
+    live_targets: list[tuple[Path, str, str]] = []
+    for fr, fsha, furl in foreign_repos:
+        if foreign_subdirs <= 1:
+            live_targets.append((fr, fsha, furl))
+        else:
+            for sub_i in range(foreign_subdirs):
+                sub_dir = fr / f"component-{sub_i}"
+                sub_dir.mkdir(exist_ok=True)
+                live_targets.append((sub_dir, fsha, furl))
     for i in range(live_n):
         tid = f"2000{i:04x}-0000-4000-8000-{i:012x}"
-        fr, fsha, furl = foreign_repos[i % len(foreign_repos)]
+        fr, fsha, furl = live_targets[i % len(live_targets)]
         rows.append((tid, str(sdir / f"rollout-livef-{tid}.jsonl"), str(fr), f"LiveForeign {i}", now - 10000 - i, 1, now - 10010 - i, fsha, "main", furl))
     for i in range(gone_n):
         tid = f"3000{i:04x}-0000-4000-8000-{i:012x}"
@@ -348,9 +358,9 @@ class TestV068GitContinuityPerformance(unittest.TestCase):
                     counts["_compute_project_stamp"] += 1
                     return orig_stamp(self_idx, *a, **kw)
 
-                def spy_fast(path):
+                def spy_fast(*args, **kwargs):
                     counts["_fast_git_common_dir"] += 1
-                    return orig_fast(path)
+                    return orig_fast(*args, **kwargs)
 
                 def spy_rem_iter(repo_root):
                     counts["_git_remote_urls"] += 1
@@ -652,6 +662,209 @@ class TestV068GitContinuityPerformance(unittest.TestCase):
             out = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertTrue(out["ok"])
             self.assertFalse(topo["promisor_marker"].exists(), "Promisor upload-pack must NEVER be invoked!")
+
+    def test_diverse_live_subdirectories_yield_cooperatively_without_step_timeout(self) -> None:
+        """Issue #43 R1 regression: 6 live foreign repos x 24 distinct subdirectories
+        (= 144 distinct live cwds, 2,000 continuity candidates) MUST:
+        1. Still run real `catalog.repositories.associate()` for every distinct live cwd
+           (preserving full authorization & symlink/boundary checks);
+        2. Execute at most 1 fresh `associate()` call per generator yield step (zero
+           un-yielded pre-scan batching and zero 16-call step spikes);
+        3. Resolve subdirectory common_dir via pure-Python parent walk with zero
+           redundant `git rev-parse --git-common-dir` subprocess forks;
+        4. Complete end-to-end through cross-process `AgentHistoryService` under
+           `taskpolicy -b` with default step budget (no `processing_timeout`).
+        """
+        with tempfile.TemporaryDirectory(prefix="v068-diverse-cwd-") as td:
+            root = Path(td).resolve()
+            topo = _build_mbp_scale_topology(root)
+            codex_home = root / "codex-diverse"
+            _populate_codex_db(codex_home, topo, continuity_candidates=2000, foreign_subdirs=24)
+            policy_path, policy, catalog = _setup_v2_policy(root / "pol-diverse", topo["projects_doc"], codex_home)
+            legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)
+            core = AgentHistoryCore(policy, catalog, legacy, b"d" * 32)
+
+            orig_assoc = catalog.repositories.associate
+            assoc_calls = 0
+
+            def spy_associate(*args, **kwargs):
+                nonlocal assoc_calls
+                assoc_calls += 1
+                return orig_assoc(*args, **kwargs)
+
+            orig_run_git = gc._run_git_local_iter
+            common_dir_subprocs = 0
+
+            def spy_run_git(repo_root, git_args, *args, **kwargs):
+                nonlocal common_dir_subprocs
+                if "--git-common-dir" in git_args:
+                    common_dir_subprocs += 1
+                return (yield from orig_run_git(repo_root, git_args, *args, **kwargs))
+
+            max_assoc_per_step = 0
+            find_docs = {
+                "project_id": "proj-docs", "query": "", "agent": "", "source_id": "codex",
+                "cursor": "", "limit": 10, "actor": "a" * 64, "policy_actor": "local",
+            }
+            with patch.object(catalog.repositories, "associate", side_effect=spy_associate), \
+                 patch.object(gc, "_run_git_local_iter", side_effect=spy_run_git), \
+                 local_tool_scope(catalog):
+                it = core.operation_iter("find_agent_threads", find_docs)
+                while True:
+                    before = assoc_calls
+                    try:
+                        next(it)
+                    except StopIteration as stop:
+                        res = stop.value
+                        step_delta = assoc_calls - before
+                        if step_delta > max_assoc_per_step:
+                            max_assoc_per_step = step_delta
+                        break
+                    step_delta = assoc_calls - before
+                    if step_delta > max_assoc_per_step:
+                        max_assoc_per_step = step_delta
+
+            self.assertEqual(res["status"], "ready", res)
+            self.assertEqual(len(res["threads"]), 3, res)
+            self.assertTrue(res["coverage_complete"], res)
+            self.assertGreaterEqual(assoc_calls, 144, f"Expected real associate() on all 144 live subdirs, got {assoc_calls}")
+            self.assertLessEqual(max_assoc_per_step, 1, f"Un-yielded associate() batching detected: max={max_assoc_per_step}")
+            self.assertEqual(common_dir_subprocs, 0, f"Unexpected git rev-parse --git-common-dir forks: {common_dir_subprocs}")
+            self.assertFalse(topo["promisor_marker"].exists(), "Promisor upload-pack must NEVER be invoked!")
+
+            # Cross-process AgentHistoryService under real macOS Background QoS (`taskpolicy -b`)
+            script = root / "bg_diverse_verify.py"
+            script.write_text(
+                "\n".join([
+                    "import json, os, sys, time",
+                    "from pathlib import Path",
+                    "from peters_mcp.agent_history_policy import AgentPolicy",
+                    "from peters_mcp.agent_history_service import AgentHistoryService",
+                    "from peters_mcp.catalog import Catalog",
+                    "from peters_mcp.history import HistoryAccess",
+                    "from peters_mcp.project_guard import local_tool_scope",
+                    "def main():",
+                    "    os.environ['PETERS_MCP_WORK_DIR'] = sys.argv[2]",
+                    "    policy = AgentPolicy(Path(sys.argv[1]), mode='v2')",
+                    "    catalog = Catalog.from_policy(policy)",
+                    "    legacy = HistoryAccess(None, tuple(catalog.projects), catalog, unified_policy=policy)",
+                    "    svc = AgentHistoryService(policy, legacy, local=True)",
+                    "    try:",
+                    "        with local_tool_scope(catalog):",
+                    "            out = {}",
+                    "            for pid, exp_count in (('proj-docs', 3), ('proj-repo-nine', 5)):",
+                    "                states = []",
+                    "                r = svc.find_agent_threads(project_id=pid, query='', source_id='codex', limit=10)",
+                    "                states.append(r.get('status'))",
+                    "                steps = 0",
+                    "                while r.get('status') == 'processing' and steps < 40:",
+                    "                    r = svc.find_agent_threads(project_id=pid, query='', source_id='codex', limit=10, cursor=r['next_cursor'])",
+                    "                    states.append(r.get('status'))",
+                    "                    steps += 1",
+                    "                assert r.get('status') == 'ready', (pid, states, r)",
+                    "                assert len(r.get('threads') or ()) == exp_count, (pid, r)",
+                    "                assert r.get('coverage_complete') is True, (pid, r)",
+                    "                out[pid] = {'states': states, 'titles': [t['title'] for t in r['threads']]}",
+                    "        print(json.dumps({'ok': True, 'results': out}))",
+                    "    finally:",
+                    "        svc.close()",
+                    "if __name__ == '__main__':",
+                    "    main()",
+                ]),
+                encoding="utf-8",
+            )
+            cmd = [sys.executable, "-B", str(script), str(policy_path), str(root / "work-diverse")]
+            if sys.platform == "darwin" and Path("/usr/sbin/taskpolicy").exists():
+                cmd = ["/usr/sbin/taskpolicy", "-b", *cmd]
+            version_root = str(Path(__file__).resolve().parents[1])
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{version_root}:{version_root}/tests"}
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            bg_out = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(bg_out["ok"], bg_out)
+            self.assertIn("RepoNine Migrated 0", bg_out["results"]["proj-repo-nine"]["titles"])
+            self.assertFalse(topo["promisor_marker"].exists(), "Promisor upload-pack must NEVER be invoked!")
+
+    def test_fast_negative_parent_walk_never_expands_affirmative_live_ownership(self) -> None:
+        """Hand-written ancestor lookup MUST ONLY accelerate negative rejection of unrelated
+        repos and MUST NEVER expand affirmative live-directory ownership:
+        1. A spoofed directory whose `.git` pointer/commondir points into an authorized
+           repo's `.git` (which real `git rev-parse` rejects due to invalid HEAD/gitdir)
+           MUST fall back to real `git rev-parse --git-common-dir` and be denied (`None`).
+        2. A real subdirectory inside a genuine linked worktree of an authorized repo
+           MUST ALSO consult real `git rev-parse --git-common-dir` (not hand-written walk)
+           before granting affirmative live-directory continuity.
+        """
+        with tempfile.TemporaryDirectory(prefix="v068-affirm-git-") as td:
+            root = Path(td).resolve()
+            topo = _build_mbp_scale_topology(root)
+            codex_home = root / "codex-affirm"
+            _populate_codex_db(codex_home, topo, continuity_candidates=10)
+            _, _, catalog = _setup_v2_policy(root / "pol-affirm", topo["projects_doc"], codex_home)
+            idx = ProjectGitIndex(catalog, catalog.repositories.discover_all())
+            idx._ensure_git_metadata_loaded()
+
+            auth_cdir = (topo["p1"] / ".git").resolve()
+
+            # Case 1: Spoofed fake gitdir with commondir pointing at authorized repo's .git
+            # and invalid/empty HEAD so real `git rev-parse --git-common-dir` rejects it!
+            spoof_work = root / "spoof-work"
+            spoof_sub = spoof_work / "nested"
+            spoof_sub.mkdir(parents=True)
+            fake_gitdir = root / "spoof-gitdir"
+            fake_gitdir.mkdir()
+            (fake_gitdir / "HEAD").write_text("not-a-valid-ref-or-sha\n", encoding="utf-8")
+            (fake_gitdir / "commondir").write_text(f"{auth_cdir}\n", encoding="utf-8")
+            (spoof_work / ".git").write_text(f"gitdir: {fake_gitdir}\n", encoding="utf-8")
+            # Confirm pure-Python walk WOULD see auth_cdir (proving the guard actually triggers!)
+            self.assertEqual(gc._fast_git_common_dir(spoof_sub, walk_parents=True), str(auth_cdir))
+
+            subproc_calls: list[Path] = []
+            orig_sub = gc._git_common_dir_subprocess_iter
+
+            def spy_sub(p: Path):
+                subproc_calls.append(p)
+                return (yield from orig_sub(p))
+
+            with patch.object(gc, "_git_common_dir_subprocess_iter", side_effect=spy_sub):
+                spoof_hit = idx.match_by_git_continuity(
+                    str(spoof_sub),
+                    ("https://github.com/example/repo-nine.git",),
+                    (topo["sha1"],),
+                    project_id="proj-repo-nine",
+                )
+            self.assertIsNone(spoof_hit, f"Spoofed .git directory MUST NOT receive affirmative ownership: {spoof_hit}")
+            self.assertEqual(len(subproc_calls), 1, "Potential affirmative hit MUST consult real git rev-parse")
+
+            # Case 2: Genuine linked worktree subdirectory sharing auth_cdir MUST also
+            # verify via real `git rev-parse` before granting affirmative continuity.
+            real_sub = topo["p1_wts"][1] / "legit-sub"
+            real_sub.mkdir()
+            subproc_calls.clear()
+            with patch.object(gc, "_git_common_dir_subprocess_iter", side_effect=spy_sub):
+                real_hit = idx.match_by_git_continuity(
+                    str(real_sub),
+                    ("https://github.com/example/repo-nine.git",),
+                    (topo["sha1"],),
+                    project_id="proj-repo-nine",
+                )
+            self.assertIsNotNone(real_hit, "Genuine linked worktree subdir should pass real Git verification")
+            self.assertEqual(real_hit["project_id"], "proj-repo-nine")
+            self.assertEqual(len(subproc_calls), 1, "Affirmative live-cwd attribution MUST consult real git rev-parse")
+
+            # Case 3: Clearly unrelated live foreign subdirectory MUST skip subprocess entirely!
+            foreign_sub = topo["foreign_repos"][0][0] / "unrelated-sub"
+            foreign_sub.mkdir()
+            subproc_calls.clear()
+            with patch.object(gc, "_git_common_dir_subprocess_iter", side_effect=spy_sub):
+                foreign_hit = idx.match_by_git_continuity(
+                    str(foreign_sub),
+                    ("https://github.com/example/repo-nine.git",),
+                    (topo["sha1"],),
+                    project_id="proj-repo-nine",
+                )
+            self.assertIsNone(foreign_hit)
+            self.assertEqual(len(subproc_calls), 0, "Unrelated live foreign subdir should be rejected via fast negative filter")
 
 
 if __name__ == "__main__":

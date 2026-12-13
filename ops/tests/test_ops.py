@@ -6147,8 +6147,8 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 "origin_port": 8766,
             }
 
-            # 1) Live origin alive (PID present) but returning HTTP 503 with 16 established sockets ->
-            #    MUST flag origin_concurrency_saturated + origin_connections_near_limit:16!
+            # 1) Persistent HTTP 503 saturation ([503, 503, 503], 16 established sockets) ->
+            #    MUST fail health.ok with origin_concurrency_saturated while reporting pressure in warnings/availability!
             import time as _time
             started_str = _time.strftime("%a %b %d %H:%M:%S %Y", _time.localtime(_time.time() + 120))
             with (
@@ -6162,15 +6162,63 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             self.assertFalse(snap_sat["health"]["ok"])
             self.assertIn("http_status_unexpected:503", snap_sat["health"]["issues"])
             self.assertIn("origin_concurrency_saturated", snap_sat["health"]["issues"])
-            self.assertIn("origin_connections_near_limit:16", snap_sat["health"]["issues"])
-            avail = snap_sat["health"]["availability"]
-            self.assertIs(avail["process_alive"], True)
-            self.assertIs(avail["origin_loopback_ready"], False)
-            self.assertIs(avail["origin_saturated"], True)
-            self.assertEqual(avail["origin_established_connections"], 16)
+            self.assertNotIn("origin_connections_near_limit:16", snap_sat["health"]["issues"])
+            self.assertIn("origin_connections_elevated:16", snap_sat["health"]["warnings"])
+            live_sat = snap_sat["health"]["availability"]["current_live"]
+            self.assertIs(live_sat["process_alive"], True)
+            self.assertIs(live_sat["origin_loopback_ready"], False)
+            self.assertEqual(live_sat["origin_loopback_state"], "persistent_saturated")
+            self.assertIs(live_sat["origin_saturated"], True)
+            self.assertIs(live_sat["origin_transient_busy"], False)
+            self.assertEqual(live_sat["origin_established_connections"], 16)
+            self.assertEqual(live_sat["origin_headroom"], 0)
+            self.assertEqual(live_sat["origin_pressure"], "saturated")
+            self.assertIs(live_sat["live_business_rpc_checked"], False)
+            self.assertEqual(live_sat["live_business_status"], "not_probed_live")
             self.assertEqual(snap_sat["runtime"]["origin_established_connections"], 16)
 
-            # 2) Healthy origin (HTTP 401, 1 established socket) -> clean availability layer!
+            # 1b) R1 P1 regression: 12 legitimate active slow requests (HTTP 401, 12/16 sockets) ->
+            #     MUST stay health.ok=True (elevated load warning, NOT a hard failure)!
+            with (
+                patch.object(ih_mod, "_launchctl_pid", return_value=42424),
+                patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
+                patch.object(ih_mod, "_live_process_cwd", return_value=rt_dir.resolve()),
+                patch.object(ih_mod, "_http_probe", return_value=401),
+                patch.object(ih_mod, "_count_established_tcp_connections", return_value=12),
+            ):
+                snap_active12 = inspect_host(prof, skip_live_service_checks=False, write_snapshot=False)
+            self.assertTrue(snap_active12["health"]["ok"], snap_active12["health"])
+            self.assertEqual(snap_active12["health"]["issues"], [])
+            self.assertIn("origin_connections_elevated:12", snap_active12["health"]["warnings"])
+            live_12 = snap_active12["health"]["availability"]["current_live"]
+            self.assertIs(live_12["origin_loopback_ready"], True)
+            self.assertEqual(live_12["origin_loopback_state"], "ready")
+            self.assertIs(live_12["origin_saturated"], False)
+            self.assertEqual(live_12["origin_established_connections"], 12)
+            self.assertEqual(live_12["origin_headroom"], 4)
+            self.assertEqual(live_12["origin_pressure"], "elevated")
+
+            # 1c) R1 P1 regression: single transient 503 recovering on recheck ([503, 401]) ->
+            #     distinguished from persistent_saturated as non-failing transient_busy!
+            with (
+                patch.object(ih_mod, "_launchctl_pid", return_value=42424),
+                patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
+                patch.object(ih_mod, "_live_process_cwd", return_value=rt_dir.resolve()),
+                patch.object(ih_mod, "_http_probe", side_effect=[503, 401]),
+                patch.object(ih_mod, "_count_established_tcp_connections", return_value=12),
+            ):
+                snap_trans = inspect_host(prof, skip_live_service_checks=False, write_snapshot=False)
+            self.assertTrue(snap_trans["health"]["ok"], snap_trans["health"])
+            self.assertEqual(snap_trans["health"]["issues"], [])
+            self.assertIn("origin_transient_503_recovered", snap_trans["health"]["warnings"])
+            live_tr = snap_trans["health"]["availability"]["current_live"]
+            self.assertEqual(live_tr["origin_loopback_state"], "transient_busy")
+            self.assertEqual(live_tr["origin_http_probe_statuses"], [503, 401])
+            self.assertIs(live_tr["origin_saturated"], False)
+            self.assertIs(live_tr["origin_transient_busy"], True)
+            self.assertEqual(live_tr["origin_pressure"], "transient_busy")
+
+            # 2) Healthy idle origin (HTTP 401, 1 established socket) -> clean availability layer!
             with (
                 patch.object(ih_mod, "_launchctl_pid", return_value=42424),
                 patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
@@ -6180,13 +6228,26 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             ):
                 snap_ok = inspect_host(prof, skip_live_service_checks=False, write_snapshot=False)
             self.assertTrue(snap_ok["health"]["ok"], snap_ok["health"])
+            self.assertEqual(snap_ok["health"]["warnings"], [])
+            self.assertEqual(snap_ok["health"]["health_scope"], "runtime_binding_and_loopback_liveness_only")
             avail_ok = snap_ok["health"]["availability"]
-            self.assertIs(avail_ok["process_alive"], True)
-            self.assertIs(avail_ok["origin_loopback_ready"], True)
-            self.assertIs(avail_ok["origin_saturated"], False)
-            self.assertEqual(avail_ok["origin_established_connections"], 1)
+            self.assertNotIn("edge_reachability_verified", avail_ok)
+            self.assertNotIn("http_transport_contract_verified", avail_ok)
+            live_ok = avail_ok["current_live"]
+            self.assertIs(live_ok["process_alive"], True)
+            self.assertIs(live_ok["origin_loopback_ready"], True)
+            self.assertIs(live_ok["origin_saturated"], False)
+            self.assertEqual(live_ok["origin_established_connections"], 1)
+            self.assertEqual(live_ok["origin_headroom"], 15)
+            self.assertEqual(live_ok["origin_pressure"], "normal")
+            self.assertIs(live_ok["live_external_edge_checked"], False)
+            self.assertIs(live_ok["live_business_rpc_checked"], False)
+            self.assertEqual(live_ok["live_business_status"], "not_probed_live")
+            self.assertIs(avail_ok["last_probe_attestation"]["present"], False)
+            self.assertIs(avail_ok["last_probe_attestation"]["represents_current_live_state"], False)
 
-            # 3) Attestation passthrough & fail-closed for http_transport_contract_ok / stateless_get_rejected_405.
+            # 3) R1 P2 regression: aged 2025-01-02 attestation MUST be clearly marked historical/stale
+            #    and never masquerade as current live availability, while keeping attestation binding valid!
             rt = snap_ok["runtime"]
             base_att = self._make_signed_probe_attestation(
                 snap_ok,
@@ -6198,12 +6259,41 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 sources_checked=["codex", "antigravity"],
                 external_mcp_401_ok=True,
                 external_oauth_discovery_ok=True,
+                captured_at_utc="2025-01-02T00:00:00Z",
             )
             att_good_body = {k: v for k, v in base_att.items() if k != "self_sha256"}
             att_good_body["http_transport_contract_ok"] = True
             att_good_body["stateless_get_rejected_405"] = True
+            aged_signed_att = with_self_sha256(att_good_body)
+            with (
+                patch.object(ih_mod, "_launchctl_pid", return_value=42424),
+                patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
+                patch.object(ih_mod, "_live_process_cwd", return_value=rt_dir.resolve()),
+                patch.object(ih_mod, "_http_probe", return_value=401),
+                patch.object(ih_mod, "_count_established_tcp_connections", return_value=0),
+            ):
+                snap_aged = inspect_host(
+                    prof,
+                    skip_live_service_checks=False,
+                    write_snapshot=False,
+                    host_probe_attestation=aged_signed_att,
+                )
+            self.assertTrue(snap_aged["health"]["ok"], snap_aged["health"])
+            hist_att = snap_aged["health"]["availability"]["last_probe_attestation"]
+            self.assertIs(hist_att["present"], True)
+            self.assertEqual(hist_att["captured_at_utc"], "2025-01-02T00:00:00.000000Z")
+            self.assertGreater(hist_att["age_hours"], 24.0)
+            self.assertIs(hist_att["fresh_within_24h"], False)
+            self.assertIs(hist_att["represents_current_live_state"], False)
+            self.assertIs(hist_att["edge_reachability_verified_at_probe"], True)
+            self.assertIs(hist_att["http_transport_contract_verified_at_probe"], True)
+            self.assertIs(hist_att["stateless_get_rejected_405_at_probe"], True)
+            self.assertIs(snap_aged["health"]["availability"]["current_live"]["live_external_edge_checked"], False)
+            self.assertIs(snap_aged["health"]["availability"]["current_live"]["live_business_rpc_checked"], False)
+
+            # Attestation passthrough & fail-closed validation for http_transport_contract_ok / stateless_get_rejected_405.
             parsed_good = validate_host_probe_attestation(
-                with_self_sha256(att_good_body),
+                aged_signed_att,
                 host_id="avail-v071",
                 live_rt_fp=rt["content_fingerprint"],
                 live_pid=42424,

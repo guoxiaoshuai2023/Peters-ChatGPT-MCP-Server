@@ -244,11 +244,14 @@ with tempfile.TemporaryDirectory(prefix="bench-state-") as td:
         except (AccessError, TypeError):
             big_log_tail_ok = False
 
-        # 2. Equal-workload full-repo search (both versions scan full repo; median of 5 calls).
+        # 2. Default-config repo search (different coverage: v0.6.8 walks runtime_venv & skips .mjs;
+        # v0.7.0 skips runtime_venv & searches .mjs — reported separately from equal-workload metrics!).
         sr_times = []
         sr_matches = 0
         sr_files_scanned = 0
-        sr_complete = False
+        sr_stopped_reason = None
+        sr_traversal_complete = False
+        sr_coverage_complete = False
         for _ in range(5):
             t0 = time.perf_counter()
             with local_tool_scope(catalog):
@@ -256,7 +259,15 @@ with tempfile.TemporaryDirectory(prefix="bench-state-") as td:
             sr_times.append((time.perf_counter() - t0) * 1000)
             sr_matches = len(sres["matches"])
             sr_files_scanned = sres["files_scanned"]
-            sr_complete = bool(sres.get("traversal_complete", sres.get("complete")))
+            sr_stopped_reason = sres.get("stopped_reason")
+            # Distinguish traversal completion (stopped_reason is None) from full coverage completeness
+            # (v0.6.8 sets complete=False whenever any unsupported file such as .mjs is skipped).
+            sr_traversal_complete = (
+                bool(sres["traversal_complete"])
+                if "traversal_complete" in sres
+                else (sr_stopped_reason is None)
+            )
+            sr_coverage_complete = bool(sres.get("complete"))
 
         # 3a. FileDiscovery page-1 latency (limit=50; early-stop on v0.7.0 vs full-scan cache on v0.6.8).
         ff_page1_times = []
@@ -272,7 +283,8 @@ with tempfile.TemporaryDirectory(prefix="bench-state-") as td:
                     ff_busy += 1
                     discovery = FileDiscovery(sources, lock=lock, instance_id=f"bench-{i}")
 
-        # 3b. Equal-workload FileDiscovery FULL DRAIN (all matching *.mjs pages to completion).
+        # 3b. FileDiscovery FULL DRAIN (all matching *.mjs pages; equal-workload ratio only emitted
+        # when BOTH versions drain to completion AND produce the exact same sorted path set!).
         discovery_drain = FileDiscovery(sources, lock=lock, instance_id="bench-drain")
         t0 = time.perf_counter()
         cur = ""
@@ -286,9 +298,15 @@ with tempfile.TemporaryDirectory(prefix="bench-state-") as td:
             drain_paths.extend(row["path"] for row in fres.get("files", []))
             cur = fres.get("next_cursor") or ""
             if not cur:
-                drain_complete = bool(fres.get("traversal_complete", fres.get("scan_complete")))
+                drain_complete = (
+                    bool(fres["traversal_complete"])
+                    if "traversal_complete" in fres
+                    else (fres.get("stopped_reason") is None and not fres.get("has_more"))
+                )
                 break
         ff_full_drain_ms = (time.perf_counter() - t0) * 1000
+        sorted_drain_paths = sorted(set(drain_paths))
+        drain_paths_sha256 = hashlib.sha256("\n".join(sorted_drain_paths).encode("utf-8")).hexdigest()
 
         # 4. E2E "Understand codebase & verify 5 concrete backend evidence targets" workflow.
         # Verifies actual evidence content (not merely `succeeded` status counts!).
@@ -348,12 +366,15 @@ with tempfile.TemporaryDirectory(prefix="bench-state-") as td:
             "mjs_readable": mjs_readable,
             "big_log_tail_ok": big_log_tail_ok,
             "search_ms": round(statistics.median(sr_times), 2),
-            "search_traversal_complete": sr_complete,
+            "search_stopped_reason": sr_stopped_reason,
+            "search_traversal_complete": sr_traversal_complete,
+            "search_coverage_complete": sr_coverage_complete,
             "search_mjs_hits": sr_matches,
             "search_files_scanned": sr_files_scanned,
             "find_files_page1_ms": round(statistics.median(ff_page1_times), 2) if ff_page1_times else None,
             "find_files_full_drain_ms": round(ff_full_drain_ms, 2),
-            "find_files_full_drain_count": len(set(drain_paths)),
+            "find_files_full_drain_count": len(sorted_drain_paths),
+            "find_files_full_drain_paths_sha256": drain_paths_sha256,
             "find_files_full_drain_pages": drain_pages,
             "find_files_full_drain_complete": drain_complete,
             "find_files_busy_errors": ff_busy,
@@ -400,11 +421,34 @@ def main() -> int:
             bg = mode == "background"
             b_res = run_for_version(base_dir, ws["repo"], ws["sibling"], background_qos=bg)
             c_res = run_for_version(cand_dir, ws["repo"], ws["sibling"], background_qos=bg)
+            drain_equal = (
+                bool(b_res["find_files_full_drain_complete"])
+                and bool(c_res["find_files_full_drain_complete"])
+                and b_res["find_files_full_drain_count"] == c_res["find_files_full_drain_count"]
+                and b_res["find_files_full_drain_paths_sha256"] == c_res["find_files_full_drain_paths_sha256"]
+            )
             equal_workload_speedups = {
                 "warm_read_file_x": round(b_res["warm_read_file_ms"] / max(0.01, c_res["warm_read_file_ms"]), 2),
-                "full_search_x": round(b_res["search_ms"] / max(0.01, c_res["search_ms"]), 2),
-                "find_files_full_drain_x": round(
-                    b_res["find_files_full_drain_ms"] / max(0.01, c_res["find_files_full_drain_ms"]), 2
+                "find_files_full_drain_equal_set": drain_equal,
+                "find_files_full_drain_x": (
+                    round(b_res["find_files_full_drain_ms"] / max(0.01, c_res["find_files_full_drain_ms"]), 2)
+                    if drain_equal else None
+                ),
+            }
+            different_coverage_comparisons = {
+                "default_search_latency_ratio_x": round(b_res["search_ms"] / max(0.01, c_res["search_ms"]), 2),
+                "baseline_files_scanned": b_res["search_files_scanned"],
+                "candidate_files_scanned": c_res["search_files_scanned"],
+                "baseline_mjs_hits": b_res["search_mjs_hits"],
+                "candidate_mjs_hits": c_res["search_mjs_hits"],
+                "baseline_traversal_complete": b_res["search_traversal_complete"],
+                "candidate_traversal_complete": c_res["search_traversal_complete"],
+                "baseline_coverage_complete": b_res["search_coverage_complete"],
+                "candidate_coverage_complete": c_res["search_coverage_complete"],
+                "note": (
+                    "Different coverage, not equal workload: baseline walks the 150-file runtime_venv "
+                    "while skipping .mjs (0 hits); candidate skips runtime_venv by default while "
+                    "searching .mjs (1 hit)."
                 ),
             }
             first_page_speedups = {
@@ -423,6 +467,7 @@ def main() -> int:
                 "baseline": b_res,
                 "candidate": c_res,
                 "equal_workload_speedups": equal_workload_speedups,
+                "different_coverage_comparisons": different_coverage_comparisons,
                 "first_page_speedups": first_page_speedups,
                 "workflow_and_coverage": workflow_comparison,
             }

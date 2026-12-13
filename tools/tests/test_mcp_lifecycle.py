@@ -4071,10 +4071,69 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertEqual(att_doc["source_sample_states"]["codex"], "inspected")
         self.assertEqual(att_doc["runtime_fingerprint"], self.active_manifest["content_fingerprint"])
 
+    def test_v070_semantic_tiers_core_save_full_probe_b2_and_legacy_compat(self) -> None:
+        # 1. Verify active v0.7.0 bundle carries semantic {"core", "save", "full"} tool_schema_digests
+        #    and passes 3-tier schema authentication alongside legacy v0.6.6 {"14", "18", "27"}.
+        self.assertEqual(set(self.active_manifest["tool_schema_digests"]), {"core", "save", "full"})
+        self.assertEqual(set(self.v066_manifest["tool_schema_digests"]), {"14", "18", "27"})
+        lc._verify_tool_schema_digests_3tier(self.active_cand, self.active_manifest, Path(sys.executable))
+        lc._verify_tool_schema_digests_3tier(self.v066_cand, self.v066_manifest, Path(sys.executable))
+
+        # 2. Forged "full" digest fails closed.
+        forged = json.loads(json.dumps(self.active_manifest))
+        forged["tool_schema_digests"]["full"] = "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "Forged or mismatched tool_schema_digests"):
+            lc._verify_tool_schema_digests_3tier(self.active_cand, forged, Path(sys.executable))
+
+        # 3. Legacy v0.6.6 -> v0.7.0 classifies as tier2_major (tool_schema_digests_changed).
+        cls = lc.classify_tier(self.v066_manifest, self.active_manifest)
+        self.assertEqual(cls["tier"], "tier2_major")
+        self.assertIn("tool_schema_digests_changed", cls["reasons"])
+
+        # 4. Probe B2 on v0.7.0 verifies exact 16-tool 'core' and 29-tool 'full' surfaces + digests!
+        tmp_ref = self.root / "v070-b2-ref"
+        tmp_ref.mkdir(mode=0o700)
+        f_cfg = tmp_ref / "files.json"
+        f_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        e_cfg = tmp_ref / "exports.json"
+        e_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        core_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-inspection-only"]
+        full_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-export-config", str(e_cfg)]
+
+        b2_core = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=core_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertEqual(b2_core["tier"], "core")
+        self.assertEqual(b2_core["tool_count"], 16)
+        self.assertIn("read_files", b2_core["tool_names"])
+        self.assertIn("git_inspect", b2_core["tool_names"])
+        self.assertEqual(b2_core["observed_tool_schema_digest"], self.active_manifest["tool_schema_digests"]["core"])
+
+        b2_full = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=full_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertEqual(b2_full["tier"], "full")
+        self.assertEqual(b2_full["tool_count"], 29)
+        self.assertIn("read_files", b2_full["tool_names"])
+        self.assertIn("git_inspect", b2_full["tool_names"])
+        self.assertIn("find_files", b2_full["tool_names"])
+        self.assertEqual(b2_full["observed_tool_schema_digest"], self.active_manifest["tool_schema_digests"]["full"])
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",
             REPO_ROOT / "tools" / "benchmark_git_continuity.py",
+            REPO_ROOT / "tools" / "benchmark_project_evidence.py",
             REPO_ROOT / "tools" / "tests" / "test_mcp_lifecycle.py",
             REPO_ROOT / "tools" / "tests" / "__init__.py",
         ]

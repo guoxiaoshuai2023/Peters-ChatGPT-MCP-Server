@@ -42,6 +42,8 @@ from .common import (
     atomic_write_json,
     icloud_placeholder_real_name,
     is_icloud_placeholder,
+    is_valid_tool_schema_digests,
+    normalize_tool_tier_for_schema,
     parse_utc,
     read_json_strict,
     sha256_canonical,
@@ -135,18 +137,14 @@ def target_domain_key(
 
 
 def live_tool_schema_digest(runtime: dict[str, Any] | None) -> str | None:
-    """Extract the active tool schema digest ONLY when exact {"14", "18", "27"} schema map is present (P1-01)."""
+    """Extract the active tool schema digest ONLY when exact legacy {14,18,27} or semantic {core,save,full} map is present."""
     if not isinstance(runtime, dict):
         return None
     schemas = runtime.get("tool_schema_digests")
-    if (
-        not isinstance(schemas, dict)
-        or set(schemas.keys()) != REQUIRED_TOOL_SCHEMA_TIERS
-        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in schemas.values())
-    ):
+    if not is_valid_tool_schema_digests(schemas):
         return None
-    tier = runtime.get("active_tool_tier")
-    if isinstance(tier, str) and tier in schemas:
+    tier = normalize_tool_tier_for_schema(runtime.get("active_tool_tier"), schemas.keys())
+    if tier is not None:
         direct = runtime.get("active_tool_schema_digest")
         if isinstance(direct, str) and SHA256_RE.fullmatch(direct) and direct != schemas[tier]:
             return None

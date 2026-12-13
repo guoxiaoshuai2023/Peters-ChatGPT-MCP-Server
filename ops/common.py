@@ -35,6 +35,31 @@ DEFAULT_OUTPUT_FILENAMES = (
 HOST_ROLES = frozenset({"producer", "consumer"})
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REQUIRED_TOOL_SCHEMA_TIERS = frozenset({"14", "18", "27"})
+SEMANTIC_TOOL_SCHEMA_TIERS = frozenset({"core", "save", "full"})
+VALID_TOOL_SCHEMA_TIER_SETS = (REQUIRED_TOOL_SCHEMA_TIERS, SEMANTIC_TOOL_SCHEMA_TIERS)
+LEGACY_TO_SEMANTIC_TIER = {"14": "core", "18": "save", "27": "full"}
+SEMANTIC_TO_LEGACY_TIER = {"core": "14", "save": "18", "full": "27"}
+
+
+def is_valid_tool_schema_digests(schemas: Any) -> bool:
+    """Return True iff `schemas` has exact legacy {14,18,27} OR semantic {core,save,full} SHA-256 keys."""
+    if not isinstance(schemas, dict) or set(schemas.keys()) not in VALID_TOOL_SCHEMA_TIER_SETS:
+        return False
+    return all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in schemas.values())
+
+
+def normalize_tool_tier_for_schema(tier: str | None, schema_keys: Any) -> str | None:
+    """Map legacy ('14'/'18'/'27') or semantic ('core'/'save'/'full') tier to match `schema_keys`."""
+    if not isinstance(tier, str) or not tier:
+        return None
+    keys = set(schema_keys) if schema_keys is not None else set()
+    if tier in keys:
+        return tier
+    if tier in LEGACY_TO_SEMANTIC_TIER and LEGACY_TO_SEMANTIC_TIER[tier] in keys:
+        return LEGACY_TO_SEMANTIC_TIER[tier]
+    if tier in SEMANTIC_TO_LEGACY_TIER and SEMANTIC_TO_LEGACY_TIER[tier] in keys:
+        return SEMANTIC_TO_LEGACY_TIER[tier]
+    return None
 CANONICAL_MANIFEST_DOMAINS = (
     "core_auth",
     "project_files_read",
@@ -585,13 +610,9 @@ def verify_runtime_payload(root: Path, *, ignore_top: tuple[str, ...] = ("work",
             if exp_proto != recomputed_exp_proto:
                 raise RuntimeError(f"Manifest export_protocol_digest mismatch in {root}")
 
-            # 2. Require exact tool_schema_digests key set {"14", "18", "27"}
+            # 2. Require exact tool_schema_digests key set: legacy {"14", "18", "27"} OR semantic {"core", "save", "full"}
             schemas = manifest.get("tool_schema_digests")
-            if (
-                not isinstance(schemas, dict)
-                or set(schemas.keys()) != REQUIRED_TOOL_SCHEMA_TIERS
-                or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in schemas.values())
-            ):
+            if not is_valid_tool_schema_digests(schemas):
                 raise RuntimeError(f"Incomplete or invalid manifest tool_schema_digests in {root}")
 
             # 3. Require exact 11-key domain_code_digests & domain_code_modules; enforce EXACT minimal BFS closure (P1-01 Bypass 1)!

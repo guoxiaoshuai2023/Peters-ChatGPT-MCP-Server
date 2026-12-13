@@ -13,7 +13,10 @@ from .common import (
     COMMIT_SHA_RE,
     EXPORT_PROTOCOL_PATHS,
     REQUIRED_TOOL_SCHEMA_TIERS,
+    SEMANTIC_TOOL_SCHEMA_TIERS,
+    VALID_TOOL_SCHEMA_TIER_SETS,
     SHA256_RE,
+    is_valid_tool_schema_digests,
     _manifest_json_nl,
     parse_utc,
     read_json_strict,
@@ -124,9 +127,10 @@ def _validate_optional_v2_manifest_fields(entry: dict[str, Any], label: str) -> 
                 for k, v in val.items()
             ):
                 raise ValueError(f"Invalid {map_key} in {label}")
-            if map_key == "tool_schema_digests" and set(val.keys()) != REQUIRED_TOOL_SCHEMA_TIERS:
+            if map_key == "tool_schema_digests" and set(val.keys()) not in VALID_TOOL_SCHEMA_TIER_SETS:
                 raise ValueError(
-                    f"tool_schema_digests in {label} must contain exact tiers {sorted(REQUIRED_TOOL_SCHEMA_TIERS)}, got {sorted(val.keys())}"
+                    f"tool_schema_digests in {label} must contain exact legacy {sorted(REQUIRED_TOOL_SCHEMA_TIERS)} "
+                    f"or semantic {sorted(SEMANTIC_TOOL_SCHEMA_TIERS)} tiers, got {sorted(val.keys())}"
                 )
             if map_key == "domain_code_digests" and set(val.keys()) != CANONICAL_MANIFEST_DOMAINS_SET:
                 raise ValueError(
@@ -153,11 +157,7 @@ def has_complete_v2_digests(manifest: dict[str, Any] | None) -> bool:
         if not isinstance(val, str) or not SHA256_RE.fullmatch(val):
             return False
     schemas = manifest.get("tool_schema_digests")
-    if (
-        not isinstance(schemas, dict)
-        or set(schemas.keys()) != REQUIRED_TOOL_SCHEMA_TIERS
-        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in schemas.values())
-    ):
+    if not is_valid_tool_schema_digests(schemas):
         return False
     domains = manifest.get("domain_code_digests")
     if (

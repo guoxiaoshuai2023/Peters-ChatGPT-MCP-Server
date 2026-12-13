@@ -58,6 +58,8 @@ DEFAULT_ORIGIN_HOST = "127.0.0.1"
 DEFAULT_ORIGIN_PORT = 8766
 DEFAULT_EXPECTED_HTTP = 401
 DEFAULT_SERVER_NAME = "Peters ChatGPT MCP Server"
+ORIGIN_CONCURRENCY_LIMIT = 16
+ORIGIN_CONCURRENCY_WARN_THRESHOLD = 12
 THROTTLE_INTERVAL_SECONDS = 10.0
 MIN_PYTHON = (3, 12)
 EXPORT_PROTOCOL_VERSION = "2026-07-28"
@@ -102,6 +104,7 @@ EXPORT_PROTOCOL_PATHS = (
 )
 TIER2_UNMAPPED_ENTRYPOINTS = frozenset({
     "peters_mcp/cloudflare.py",
+    "peters_mcp/http_transport.py",
     "peters_mcp/_file_release_mode.py",
     "run_release.py",
 })
@@ -2013,6 +2016,33 @@ class ServiceController:
         except OSError:
             return None
 
+    def get_established_tcp_count(self, pid: int | None, port: int) -> int | None:
+        """Count inbound ESTABLISHED TCP sockets bound to local `:<port>` for `pid` (read-only via lsof)."""
+        if pid is None or pid <= 0 or not (1 <= int(port) <= 65535):
+            return None
+        lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else "lsof"
+        try:
+            res = subprocess.run(
+                [lsof_bin, "-nP", "-a", "-p", str(pid), f"-iTCP:{int(port)}", "-FnT"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0:
+            return None
+        count = 0
+        current_name: str | None = None
+        suffix = f":{int(port)}"
+        for line in res.stdout.splitlines():
+            if line.startswith("n"):
+                current_name = line[1:]
+            elif line == "TST=ESTABLISHED" and current_name and "->" in current_name:
+                if current_name.split("->", 1)[0].endswith(suffix):
+                    count += 1
+        return count
+
     def bootout_bootstrap_origin(self, label: str, plist_path: Path) -> None:
         domain = f"gui/{os.getuid()}"
         target = f"{domain}/{label}"
@@ -2948,7 +2978,7 @@ def main():
 
     sandbox = Path(tempfile.mkdtemp(prefix="peters-probe-b2-", dir=str(sandbox_parent))).resolve()
     os.chmod(sandbox, 0o700)
-    files = exports = legacy = None
+    files = exports = http_exports = legacy = None
     try:
         proj_dir = sandbox / "project"
         proj_dir.mkdir(mode=0o700)
@@ -3100,16 +3130,178 @@ def main():
             "export_protocol_version": export_proto,
             "tools": tools_payload,
         })
+
+        # In-process ASGI HTTP transport contract check against the bundle's real cloudflare.build_app(...)
+        # Closes the Probe B2 blind spot (~30 ms, zero network/ports, verifies real auth + HTTP method/lifecycle contract).
+        import inspect
+        import time
+        from types import SimpleNamespace
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        import jwt
+        from starlette.testclient import TestClient
+        from peters_mcp.cloudflare import AccessSettings, build_app
+
+        has_http_transport = (runtime_dir / "peters_mcp" / "http_transport.py").is_file()
+        priv_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        probe_settings = AccessSettings(
+            "https://probe-team.cloudflareaccess.com",
+            "a" * 64,
+            "probe.example.invalid",
+            ("probe@example.invalid",),
+        )
+        now_ts = int(time.time())
+        probe_token = jwt.encode(
+            {
+                "iss": probe_settings.team_domain,
+                "aud": [probe_settings.audience],
+                "exp": now_ts + 300,
+                "iat": now_ts - 10,
+                "sub": "probe-b2-user",
+                "email": "probe@example.invalid",
+            },
+            priv_key,
+            algorithm="RS256",
+            headers={"kid": "probe-b2-kid"},
+        )
+        if export_enabled and export_cfg_path is not None:
+            http_exports = load_export_service(
+                export_cfg_path,
+                catalog,
+                legacy,
+                files=files,
+                protected_paths=(desc_path, sandbox / "work"),
+                inspection_only=False,
+            )
+        build_kwargs = {
+            "audit": None,
+            "history": legacy,
+            "files": files,
+            "file_inspection_only": file_insp_only,
+            "exports": http_exports,
+        }
+        if "agent_policy" in inspect.signature(build_app).parameters:
+            build_kwargs["agent_policy"] = policy
+        http_app = build_app(catalog, probe_settings, **build_kwargs)
+        cur = http_app
+        access_mw = None
+        for _ in range(8):
+            if hasattr(cur, "verifier"):
+                access_mw = cur
+                break
+            nxt = getattr(cur, "app", None)
+            if nxt is None or nxt is cur:
+                break
+            cur = nxt
+        if access_mw is None:
+            raise RuntimeError("http_transport_probe_missing_access_middleware")
+        access_mw.verifier.keys = SimpleNamespace(
+            get_signing_key_from_jwt=lambda _tok: SimpleNamespace(key=priv_key.public_key())
+        )
+
+        auth_hdrs = {
+            "Host": probe_settings.public_hostname,
+            "CF-Access-JWT-Assertion": probe_token,
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-11-25",
+        }
+        with TestClient(http_app, base_url=f"https://{probe_settings.public_hostname}") as hc:
+            r_unauth_post = hc.post("/mcp", content=b"{}", headers={"Content-Type": "application/json"})
+            r_unauth_get = hc.get("/mcp", headers={"Accept": "text/event-stream"})
+            unauth_ok = (
+                r_unauth_post.status_code == 401
+                and r_unauth_get.status_code == 401
+                and "no-store" in r_unauth_post.headers.get("cache-control", "")
+                and "no-store" in r_unauth_get.headers.get("cache-control", "")
+            )
+            r_init = hc.post(
+                "/mcp",
+                headers=auth_hdrs,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "probe-b2", "version": "1.0"},
+                    },
+                },
+            )
+            r_list = hc.post(
+                "/mcp",
+                headers=auth_hdrs,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            )
+            post_tools_count = None
+            if r_list.status_code == 200:
+                try:
+                    post_tools_count = len(r_list.json().get("result", {}).get("tools") or [])
+                except Exception:
+                    post_tools_count = -1
+            post_ok = (
+                r_init.status_code == 200
+                and r_list.status_code == 200
+                and post_tools_count == len(tools_payload)
+            )
+            post_close_ok = (
+                r_init.headers.get("connection") == "close"
+                and r_list.headers.get("connection") == "close"
+                and r_unauth_post.headers.get("connection") == "close"
+            )
+            stateless_get_rejected_405 = None
+            get_status = None
+            delete_status = None
+            if has_http_transport:
+                r_get = hc.get(
+                    "/mcp",
+                    headers={**auth_hdrs, "Accept": "text/event-stream"},
+                )
+                r_del = hc.delete("/mcp", headers=auth_hdrs)
+                get_status = r_get.status_code
+                delete_status = r_del.status_code
+                stateless_get_rejected_405 = bool(
+                    r_get.status_code == 405
+                    and r_get.headers.get("allow") == "POST"
+                    and "no-store" in r_get.headers.get("cache-control", "")
+                    and r_get.headers.get("connection") == "close"
+                    and r_del.status_code == 405
+                    and r_del.headers.get("allow") == "POST"
+                    and r_del.headers.get("connection") == "close"
+                )
+                http_transport_contract_ok = bool(unauth_ok and post_ok and post_close_ok and stateless_get_rejected_405)
+            else:
+                http_transport_contract_ok = bool(unauth_ok and post_ok)
+
         print(json.dumps({
-            "ok": overlap_rejected,
+            "ok": bool(overlap_rejected and http_transport_contract_ok),
             "tier": tier,
             "server_name": server_info_name or getattr(server, "name", ""),
             "tool_names": [t["name"] for t in tools_payload],
             "tool_count": len(tools_payload),
             "observed_tool_schema_digest": schema_digest,
             "private_root_overlap_rejected": overlap_rejected,
+            "http_transport_contract_ok": http_transport_contract_ok,
+            "stateless_get_rejected_405": stateless_get_rejected_405,
+            "http_transport_connection_close": post_close_ok if has_http_transport else None,
+            "http_transport_detail": {
+                "has_http_transport": has_http_transport,
+                "unauth_post": r_unauth_post.status_code,
+                "unauth_get": r_unauth_get.status_code,
+                "init_status": r_init.status_code,
+                "tools_list_status": r_list.status_code,
+                "tools_list_count": post_tools_count,
+                "get_status": get_status,
+                "delete_status": delete_status,
+                "connection_close": post_close_ok,
+            },
         }))
     finally:
+        if http_exports is not None:
+            try:
+                http_exports.close()
+            except Exception:
+                pass
         if exports is not None:
             try:
                 exports.close()
@@ -3478,6 +3670,16 @@ def run_probe_b2(
                 f"Probe B2 tool_schema_digest mismatch for tier {tier}: "
                 f"observed={result.get('observed_tool_schema_digest')} expected={expected_digests[tier]}"
             )
+    if result.get("http_transport_contract_ok") is not True:
+        raise RuntimeError(
+            f"Probe B2 failed: HTTP transport contract check failed ({result.get('http_transport_detail')})"
+        )
+    if (runtime_dir.resolve() / "peters_mcp" / "http_transport.py").is_file():
+        if result.get("stateless_get_rejected_405") is not True:
+            raise RuntimeError(
+                f"Probe B2 failed: stateless GET /mcp was not rejected with 405 + Allow: POST + Connection: close "
+                f"({result.get('http_transport_detail')})"
+            )
     return result
 
 
@@ -3649,11 +3851,19 @@ def write_host_probe_attestation(
     }
     any_source_failed = any(v in ("unavailable", "timed_out") for v in source_sample_states.values())
     inspected_without_bodies = any(v == "inspected" for v in source_sample_states.values()) and scanned_bodies <= 0
+    http_contract_ok = probe_b2.get("http_transport_contract_ok")
+    if not isinstance(http_contract_ok, bool):
+        http_contract_ok = None
+    stateless_get_ok = probe_b2.get("stateless_get_rejected_405")
+    if not isinstance(stateless_get_ok, bool):
+        stateless_get_ok = None
     # R2-P1-4: Strictly require affirmative True on BOTH external_mcp_401_ok AND external_oauth_discovery_ok,
     # all 3 negative checks, and zero unavailable/timed_out sources for all_passed=True!
     all_passed = bool(
         probe_b1.get("ok") is True
         and probe_b2.get("ok") is True
+        and http_contract_ok is not False
+        and stateless_get_ok is not False
         and external_https_ok is True
         and external_mcp_401_ok is True
         and external_oauth_discovery_ok is True
@@ -3664,7 +3874,7 @@ def write_host_probe_attestation(
         and not any_source_failed
         and not inspected_without_bodies
     )
-    doc = with_self_sha256({
+    att_body: dict[str, Any] = {
         "schema_version": 1,
         "host_id": host_id,
         "captured_at_utc": utc_iso(),
@@ -3689,7 +3899,12 @@ def write_host_probe_attestation(
         "redaction_leaks_found": int(probe_b1.get("redaction_leaks_found") or 0),
         "negative_checks_passed": neg_passed,
         "all_passed": all_passed,
-    })
+    }
+    if http_contract_ok is not None:
+        att_body["http_transport_contract_ok"] = http_contract_ok
+    if stateless_get_ok is not None:
+        att_body["stateless_get_rejected_405"] = stateless_get_ok
+    doc = with_self_sha256(att_body)
     out_path = output_dir / ".local-host-probe.json"
     atomic_write_json(out_path, doc, mode=0o600)
     return out_path
@@ -5605,9 +5820,15 @@ def cmd_status(args: argparse.Namespace, *, service: ServiceController | None = 
     with timing.phase("preflight"):
         origin_pid = None if skip_launchd else svc.get_pid(profile.get("origin_label"))
         tunnel_pid = None if skip_launchd else svc.get_pid(profile.get("tunnel_label"))
+        origin_port = int(profile.get("origin_port", DEFAULT_ORIGIN_PORT))
         http_status = None if skip_launchd else svc.check_http_loopback(
             profile.get("origin_host", DEFAULT_ORIGIN_HOST),
-            int(profile.get("origin_port", DEFAULT_ORIGIN_PORT)),
+            origin_port,
+        )
+        est_conns = (
+            None
+            if (skip_launchd or not origin_pid)
+            else getattr(svc, "get_established_tcp_count", lambda *_a, **_k: None)(origin_pid, origin_port)
         )
         live_cwd = None if (skip_launchd or not origin_pid) else svc.get_live_cwd(origin_pid)
         cwd_matches = None if live_cwd is None else (live_cwd.resolve() == resolved)
@@ -5619,7 +5840,12 @@ def cmd_status(args: argparse.Namespace, *, service: ServiceController | None = 
 
     service_ok = bool(
         skip_launchd
-        or (origin_pid is not None and http_status == int(profile.get("expected_http_status", 401)) and cwd_matches is True)
+        or (
+            origin_pid is not None
+            and http_status == int(profile.get("expected_http_status", 401))
+            and cwd_matches is True
+            and (est_conns is None or est_conns < ORIGIN_CONCURRENCY_WARN_THRESHOLD)
+        )
     )
     out = {
         "ok": bool(integrity_ok and service_ok),
@@ -5639,6 +5865,9 @@ def cmd_status(args: argparse.Namespace, *, service: ServiceController | None = 
         "origin_pid": origin_pid,
         "tunnel_pid": tunnel_pid,
         "http_status": http_status,
+        "origin_saturated": None if skip_launchd else (http_status == 503),
+        "origin_established_connections": est_conns,
+        "origin_concurrency_limit": ORIGIN_CONCURRENCY_LIMIT,
         "live_cwd_matches": cwd_matches,
         "supports_work_dir_env": supports_work_dir_env(resolved, manifest) if integrity_ok else False,
         "timing": timing.to_dict(),
@@ -5736,14 +5965,28 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
             skip_launchd = bool(getattr(args, "skip_launchd", False))
             if not skip_launchd:
                 pid = svc.get_pid(profile.get("origin_label"))
+                origin_port = int(profile.get("origin_port", DEFAULT_ORIGIN_PORT))
                 http_code = svc.check_http_loopback(
                     profile.get("origin_host", DEFAULT_ORIGIN_HOST),
-                    int(profile.get("origin_port", DEFAULT_ORIGIN_PORT)),
+                    origin_port,
                 )
                 expected_http = int(profile.get("expected_http_status", DEFAULT_EXPECTED_HTTP))
                 add_check("origin_service", bool(pid), f"pid={pid}", "Load origin LaunchAgent via `launchctl bootstrap`.")
-                add_check("loopback_http_401", http_code == expected_http, f"http={http_code}", "Check origin stderr log.")
+                http_hint = (
+                    f"Origin HTTP 503: Uvicorn limit_concurrency={ORIGIN_CONCURRENCY_LIMIT} saturated (check established connections and origin stderr log)."
+                    if http_code == 503
+                    else "Check origin stderr log."
+                )
+                add_check("loopback_http_401", http_code == expected_http, f"http={http_code}", http_hint)
                 if pid:
+                    est_conns = getattr(svc, "get_established_tcp_count", lambda *_a, **_k: None)(pid, origin_port)
+                    if est_conns is not None:
+                        add_check(
+                            "origin_connection_headroom",
+                            est_conns < ORIGIN_CONCURRENCY_WARN_THRESHOLD,
+                            f"established={est_conns}/{ORIGIN_CONCURRENCY_LIMIT}",
+                            f"Active/leaked connections approaching limit_concurrency={ORIGIN_CONCURRENCY_LIMIT}; inspect origin sockets and stderr log.",
+                        )
                     cwd = svc.get_live_cwd(pid)
                     add_check(
                         "live_cwd_binding",
@@ -5786,7 +6029,12 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                                 else None
                             ),
                         )
-                    add_check("layer_b_probe_b2", True, f"tier={b2['tier']} tools={b2['tool_count']}")
+                    b2_http_tag = (
+                        f" http_contract=ok get_405={b2['stateless_get_rejected_405']}"
+                        if b2.get("stateless_get_rejected_405") is not None
+                        else " http_contract=ok"
+                    )
+                    add_check("layer_b_probe_b2", True, f"tier={b2['tier']} tools={b2['tool_count']}{b2_http_tag}")
                 except Exception as exc:
                     add_check("layer_b_probe_b2", False, str(exc))
 
@@ -5794,7 +6042,7 @@ def cmd_doctor(args: argparse.Namespace, *, service: ServiceController | None = 
                 if pub_host and not args.skip_external_https:
                     try:
                         ext = probe_external_https(pub_host, timing=timing, opener=opener)
-                        add_check("external_mcp_401", bool(ext.get("mcp_401_ok")), f"{ext['mcp_url']} HTTP {ext['unauthenticated_status']}")
+                        add_check("external_mcp_401", bool(ext.get("mcp_401_ok")), f"{ext['mcp_url']} HTTP {ext['unauthenticated_status']} (edge reachability)")
                         add_check("external_oauth_discovery", bool(ext.get("oauth_discovery_ok")), f"{ext['mcp_url']} RFC 9728 metadata OK")
                     except ExternalHttpsProbeError as exc:
                         add_check("external_mcp_401", exc.mcp_401_ok, f"mcp_401_ok={exc.mcp_401_ok}", "Verify Cloudflare Tunnel & origin.")
@@ -5908,14 +6156,28 @@ def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = 
 
         if not skip_launchd:
             pid = svc.get_pid(profile.get("origin_label"))
+            origin_port = int(profile.get("origin_port", DEFAULT_ORIGIN_PORT))
             http_code = svc.check_http_loopback(
                 profile.get("origin_host", DEFAULT_ORIGIN_HOST),
-                int(profile.get("origin_port", DEFAULT_ORIGIN_PORT)),
+                origin_port,
             )
             expected_http = int(profile.get("expected_http_status", DEFAULT_EXPECTED_HTTP))
             add_check("origin_service", bool(pid), f"pid={pid}", "Load origin LaunchAgent.")
-            add_check("loopback_http_401", http_code == expected_http, f"http={http_code}", "Check origin stderr log.")
+            http_hint = (
+                f"Origin HTTP 503: Uvicorn limit_concurrency={ORIGIN_CONCURRENCY_LIMIT} saturated (check established connections and origin stderr log)."
+                if http_code == 503
+                else "Check origin stderr log."
+            )
+            add_check("loopback_http_401", http_code == expected_http, f"http={http_code}", http_hint)
             if pid:
+                est_conns = getattr(svc, "get_established_tcp_count", lambda *_a, **_k: None)(pid, origin_port)
+                if est_conns is not None:
+                    add_check(
+                        "origin_connection_headroom",
+                        est_conns < ORIGIN_CONCURRENCY_WARN_THRESHOLD,
+                        f"established={est_conns}/{ORIGIN_CONCURRENCY_LIMIT}",
+                        f"Active/leaked connections approaching limit_concurrency={ORIGIN_CONCURRENCY_LIMIT}; inspect origin sockets and stderr log.",
+                    )
                 cwd = svc.get_live_cwd(pid)
                 add_check(
                     "live_cwd_binding",
@@ -5961,7 +6223,12 @@ def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = 
                         else None
                     ),
                 )
-            add_check("layer_b_probe_b2", True, f"tier={probe_b2['tier']} tools={probe_b2['tool_count']}")
+            b2_http_tag = (
+                f" http_contract=ok get_405={probe_b2['stateless_get_rejected_405']}"
+                if probe_b2.get("stateless_get_rejected_405") is not None
+                else " http_contract=ok"
+            )
+            add_check("layer_b_probe_b2", True, f"tier={probe_b2['tier']} tools={probe_b2['tool_count']}{b2_http_tag}")
         except Exception as exc:
             add_check("layer_b_probe_b2", False, str(exc))
 
@@ -5969,7 +6236,7 @@ def cmd_verify(args: argparse.Namespace, *, service: ServiceController | None = 
         if pub_host and not args.skip_external_https:
             try:
                 ext_res = probe_external_https(pub_host, timing=timing, opener=opener)
-                add_check("external_mcp_401", bool(ext_res.get("mcp_401_ok")), f"{ext_res['mcp_url']} HTTP {ext_res['unauthenticated_status']}")
+                add_check("external_mcp_401", bool(ext_res.get("mcp_401_ok")), f"{ext_res['mcp_url']} HTTP {ext_res['unauthenticated_status']} (edge reachability)")
                 add_check("external_oauth_discovery", bool(ext_res.get("oauth_discovery_ok")), f"{ext_res['mcp_url']} RFC 9728 metadata OK")
             except ExternalHttpsProbeError as exc:
                 ext_res = {

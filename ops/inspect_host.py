@@ -1160,6 +1160,39 @@ def _live_process_cwd(pid: int) -> Path | None:
     return None
 
 
+_ORIGIN_CONCURRENCY_LIMIT = 16
+_ORIGIN_CONCURRENCY_WARN_THRESHOLD = 12
+
+
+def _count_established_tcp_connections(pid: int | None, port: int) -> int | None:
+    """Count inbound ESTABLISHED TCP sockets bound to local `:<port>` for `pid` (read-only via lsof)."""
+    if pid is None or pid <= 0 or not (1 <= int(port) <= 65535):
+        return None
+    lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else "lsof"
+    try:
+        res = subprocess.run(
+            [lsof_bin, "-nP", "-a", "-p", str(pid), f"-iTCP:{int(port)}", "-FnT"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    count = 0
+    current_name: str | None = None
+    suffix = f":{int(port)}"
+    for line in res.stdout.splitlines():
+        if line.startswith("n"):
+            current_name = line[1:]
+        elif line == "TST=ESTABLISHED" and current_name and "->" in current_name:
+            local_part = current_name.split("->", 1)[0]
+            if local_part.endswith(suffix):
+                count += 1
+    return count
+
+
 def _http_probe(host: str, port: int) -> int | None:
     try:
         conn = http.client.HTTPConnection(host, port, timeout=2)
@@ -1362,11 +1395,23 @@ def validate_host_probe_attestation(
     if ext_oauth_ok is not None and type(ext_oauth_ok) is not bool:
         return None
 
+    has_http_contract = "http_transport_contract_ok" in att
+    http_contract_ok = att.get("http_transport_contract_ok")
+    if http_contract_ok is not None and type(http_contract_ok) is not bool:
+        return None
+
+    has_stateless_get = "stateless_get_rejected_405" in att
+    stateless_get_ok = att.get("stateless_get_rejected_405")
+    if stateless_get_ok is not None and type(stateless_get_ok) is not bool:
+        return None
+
     neg_set = set(neg_passed)
     effective_all_passed = bool(
         att["all_passed"] is True
         and att["probe_b1_ok"] is True
         and att["probe_b2_ok"] is True
+        and (http_contract_ok is not False)
+        and (stateless_get_ok is not False)
         and att["external_https_401_ok"] is True
         and ext_mcp_401_ok is True
         and ext_oauth_ok is True
@@ -1415,6 +1460,10 @@ def validate_host_probe_attestation(
         out["external_mcp_401_ok"] = ext_mcp_401_ok
     if has_ext_oauth:
         out["external_oauth_discovery_ok"] = ext_oauth_ok
+    if has_http_contract:
+        out["http_transport_contract_ok"] = http_contract_ok
+    if has_stateless_get:
+        out["stateless_get_rejected_405"] = stateless_get_ok
     return out
 
 
@@ -2453,11 +2502,20 @@ def inspect_host(
                     issues.append("runtime_manifest_metadata_mismatch")
 
     port = probe_result.get("port") or profile.get("origin_port") or 8766
+    expected_http = int(profile.get("expected_http_status", 401))
+    origin_established_connections: int | None = None
     if not skip_live_service_checks:
         http_status = _http_probe(profile.get("origin_host", "127.0.0.1"), int(port))
-        expected_http = int(profile.get("expected_http_status", 401))
         if http_status != expected_http:
             issues.append(f"http_status_unexpected:{http_status}")
+            if http_status == 503:
+                issues.append("origin_concurrency_saturated")
+        origin_established_connections = _count_established_tcp_connections(pid, int(port))
+        if (
+            origin_established_connections is not None
+            and origin_established_connections >= _ORIGIN_CONCURRENCY_WARN_THRESHOLD
+        ):
+            issues.append(f"origin_connections_near_limit:{origin_established_connections}")
 
     policy_info = probe_result.get("policy") or {}
     if policy_info.get("lint_findings"):
@@ -2765,6 +2823,7 @@ def inspect_host(
         "plist_matches_live_process": plist_matches_live,
         "port": port,
         "http_status": http_status,
+        "origin_established_connections": origin_established_connections,
         "tunnel_label": tunnel_label,
         "tunnel_pid": tunnel_pid,
         "tunnel_alive": tunnel_alive,
@@ -2848,6 +2907,26 @@ def inspect_host(
         "health": {
             "ok": len(issues) == 0,
             "issues": sorted(set(issues)),
+            "availability": {
+                "process_alive": None if skip_live_service_checks else (pid is not None),
+                "origin_loopback_ready": None if skip_live_service_checks else (http_status == expected_http),
+                "origin_saturated": None if skip_live_service_checks else (http_status == 503),
+                "origin_established_connections": origin_established_connections,
+                "origin_concurrency_limit": _ORIGIN_CONCURRENCY_LIMIT,
+                "edge_reachability_verified": (
+                    bool(
+                        validated_attestation.get("external_mcp_401_ok")
+                        and validated_attestation.get("external_oauth_discovery_ok")
+                    )
+                    if validated_attestation is not None
+                    else None
+                ),
+                "http_transport_contract_verified": (
+                    validated_attestation.get("http_transport_contract_ok")
+                    if validated_attestation is not None
+                    else None
+                ),
+            },
         },
     }
     if validated_attestation is not None:

@@ -6110,6 +6110,161 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
                 live_tool_schema_digests=rt["tool_schema_digests"], live_active_tool_tier="core",
             ))
 
+    def test_51_v071_origin_saturation_503_connection_headroom_and_http_contract_attestation(self) -> None:
+        """v0.7.1 health checks distinguish process liveness, origin 503 saturation, TCP headroom, and HTTP contract."""
+        from unittest.mock import patch
+        from ops import inspect_host as ih_mod
+        from ops.releases import TIER2_UNMAPPED_ENTRYPOINTS, classify_upgrade_tier
+
+        self.assertIn("peters_mcp/http_transport.py", TIER2_UNMAPPED_ENTRYPOINTS)
+
+        with tempfile.TemporaryDirectory(prefix="ops-v071-avail-") as td:
+            root = Path(td).resolve()
+            rt_dir, _, argv = self._build_v2_fixture(root / "h-avail")
+            state_dir = root / "state"
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True)
+            plist_path = root / "com.peters.test.origin.plist"
+            plist_doc = {
+                "Label": "com.peters.test.origin",
+                "ProgramArguments": argv,
+                "WorkingDirectory": str(rt_dir),
+                "ProcessType": "Background",
+            }
+            import plistlib
+            plist_path.write_bytes(plistlib.dumps(plist_doc))
+
+            prof = {
+                "host_id": "avail-v071",
+                "display_name": "Availability Host",
+                "host_role": "consumer",
+                "runtime_dir": str(rt_dir),
+                "python_bin": sys.executable,
+                "state_dir": str(state_dir),
+                "output_dir": str(out_dir),
+                "origin_label": "com.peters.test.origin",
+                "origin_plist": str(plist_path),
+                "origin_port": 8766,
+            }
+
+            # 1) Live origin alive (PID present) but returning HTTP 503 with 16 established sockets ->
+            #    MUST flag origin_concurrency_saturated + origin_connections_near_limit:16!
+            import time as _time
+            started_str = _time.strftime("%a %b %d %H:%M:%S %Y", _time.localtime(_time.time() + 120))
+            with (
+                patch.object(ih_mod, "_launchctl_pid", return_value=42424),
+                patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
+                patch.object(ih_mod, "_live_process_cwd", return_value=rt_dir.resolve()),
+                patch.object(ih_mod, "_http_probe", return_value=503),
+                patch.object(ih_mod, "_count_established_tcp_connections", return_value=16),
+            ):
+                snap_sat = inspect_host(prof, skip_live_service_checks=False, write_snapshot=False)
+            self.assertFalse(snap_sat["health"]["ok"])
+            self.assertIn("http_status_unexpected:503", snap_sat["health"]["issues"])
+            self.assertIn("origin_concurrency_saturated", snap_sat["health"]["issues"])
+            self.assertIn("origin_connections_near_limit:16", snap_sat["health"]["issues"])
+            avail = snap_sat["health"]["availability"]
+            self.assertIs(avail["process_alive"], True)
+            self.assertIs(avail["origin_loopback_ready"], False)
+            self.assertIs(avail["origin_saturated"], True)
+            self.assertEqual(avail["origin_established_connections"], 16)
+            self.assertEqual(snap_sat["runtime"]["origin_established_connections"], 16)
+
+            # 2) Healthy origin (HTTP 401, 1 established socket) -> clean availability layer!
+            with (
+                patch.object(ih_mod, "_launchctl_pid", return_value=42424),
+                patch.object(ih_mod, "_ps_process_info", return_value=(started_str, " ".join(argv))),
+                patch.object(ih_mod, "_live_process_cwd", return_value=rt_dir.resolve()),
+                patch.object(ih_mod, "_http_probe", return_value=401),
+                patch.object(ih_mod, "_count_established_tcp_connections", return_value=1),
+            ):
+                snap_ok = inspect_host(prof, skip_live_service_checks=False, write_snapshot=False)
+            self.assertTrue(snap_ok["health"]["ok"], snap_ok["health"])
+            avail_ok = snap_ok["health"]["availability"]
+            self.assertIs(avail_ok["process_alive"], True)
+            self.assertIs(avail_ok["origin_loopback_ready"], True)
+            self.assertIs(avail_ok["origin_saturated"], False)
+            self.assertEqual(avail_ok["origin_established_connections"], 1)
+
+            # 3) Attestation passthrough & fail-closed for http_transport_contract_ok / stateless_get_rejected_405.
+            rt = snap_ok["runtime"]
+            base_att = self._make_signed_probe_attestation(
+                snap_ok,
+                upgrade_tier="tier2_major",
+                tool_tier=rt["active_tool_tier"],
+                observed_tool_count=16 if rt["active_tool_tier"] == "core" else 14,
+                observed_tool_schema_digest=rt["active_tool_schema_digest"],
+                source_sample_states={"codex": "absent", "antigravity": "absent"},
+                sources_checked=["codex", "antigravity"],
+                external_mcp_401_ok=True,
+                external_oauth_discovery_ok=True,
+            )
+            att_good_body = {k: v for k, v in base_att.items() if k != "self_sha256"}
+            att_good_body["http_transport_contract_ok"] = True
+            att_good_body["stateless_get_rejected_405"] = True
+            parsed_good = validate_host_probe_attestation(
+                with_self_sha256(att_good_body),
+                host_id="avail-v071",
+                live_rt_fp=rt["content_fingerprint"],
+                live_pid=42424,
+                live_security_fp=snap_ok["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=rt["tool_schema_digests"],
+                live_active_tool_tier=rt["active_tool_tier"],
+            )
+            self.assertIsNotNone(parsed_good)
+            assert parsed_good is not None
+            self.assertTrue(parsed_good["all_passed"])
+            self.assertIs(parsed_good["http_transport_contract_ok"], True)
+            self.assertIs(parsed_good["stateless_get_rejected_405"], True)
+
+            att_bad_body = {**att_good_body, "stateless_get_rejected_405": False}
+            parsed_bad = validate_host_probe_attestation(
+                with_self_sha256(att_bad_body),
+                host_id="avail-v071",
+                live_rt_fp=rt["content_fingerprint"],
+                live_pid=42424,
+                live_security_fp=snap_ok["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=rt["tool_schema_digests"],
+                live_active_tool_tier=rt["active_tool_tier"],
+            )
+            self.assertIsNotNone(parsed_bad)
+            assert parsed_bad is not None
+            self.assertFalse(parsed_bad["all_passed"])
+
+            att_malformed = {**att_good_body, "http_transport_contract_ok": "yes"}
+            self.assertIsNone(validate_host_probe_attestation(
+                with_self_sha256(att_malformed),
+                host_id="avail-v071",
+                live_rt_fp=rt["content_fingerprint"],
+                live_pid=42424,
+                live_security_fp=snap_ok["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=rt["tool_schema_digests"],
+                live_active_tool_tier=rt["active_tool_tier"],
+            ))
+
+            # 4) Verify v0.7.0 -> v0.7.1 tier classification marks peters_mcp/http_transport.py as tier2_major.
+            v070_dir = REPO_ROOT / "versions" / "0.7.0"
+            v071_dir = REPO_ROOT / "versions" / "0.7.1"
+            if (v070_dir / "BUILD_SPEC.json").is_file() and (v071_dir / "BUILD_SPEC.json").is_file():
+                m070 = json.loads((self._build_version_candidate(v070_dir, root / "b070") / "manifest.json").read_text(encoding="utf-8"))
+                m071 = json.loads((self._build_version_candidate(v071_dir, root / "b071") / "manifest.json").read_text(encoding="utf-8"))
+                tier_info = classify_upgrade_tier(m070, m071)
+                self.assertEqual(tier_info["tier"], "tier2_major", tier_info)
+                self.assertIn("unmapped_entrypoint_changed:peters_mcp/http_transport.py", tier_info["reasons"])
+
+    @staticmethod
+    def _build_version_candidate(version_dir: Path, out_dir: Path) -> Path:
+        spec = json.loads((version_dir / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+        cmd = [
+            sys.executable, "-B", str(version_dir / "tools" / "build_file_release.py"),
+            "--source", str(version_dir), "--output", str(out_dir),
+            "--snapshot-id", spec["snapshot_id"],
+        ]
+        for item in spec["include"]:
+            cmd.extend(["--include", item])
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+        return out_dir / "candidate"
+
 
 if __name__ == "__main__":
     unittest.main()

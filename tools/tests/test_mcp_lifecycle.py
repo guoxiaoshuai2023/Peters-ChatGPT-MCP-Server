@@ -4129,11 +4129,126 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("find_files", b2_full["tool_names"])
         self.assertEqual(b2_full["observed_tool_schema_digest"], self.active_manifest["tool_schema_digests"]["full"])
 
+    def test_v071_probe_b2_http_transport_contract_saturation_doctor_and_tier2(self) -> None:
+        # 1. Active v0.7.1 bundle passes Probe B2 HTTP transport contract on BOTH core & full tiers
+        #    (unauth 401, auth GET/DELETE -> 405 + Allow: POST + Connection: close, auth POST 200 + Connection: close).
+        tmp_ref = self.root / "v071-b2-ref"
+        tmp_ref.mkdir(mode=0o700)
+        f_cfg = tmp_ref / "files.json"
+        f_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        e_cfg = tmp_ref / "exports.json"
+        e_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        core_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-inspection-only"]
+        full_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-export-config", str(e_cfg)]
+
+        b2_core = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=core_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_core["http_transport_contract_ok"], b2_core)
+        self.assertTrue(b2_core["stateless_get_rejected_405"], b2_core)
+        self.assertTrue(b2_core["http_transport_connection_close"], b2_core)
+
+        b2_full = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=full_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_full["http_transport_contract_ok"], b2_full)
+        self.assertTrue(b2_full["stateless_get_rejected_405"], b2_full)
+        self.assertTrue(b2_full["http_transport_connection_close"], b2_full)
+
+        # Legacy v0.6.6 bundle still passes Probe B2 (verifies unauth 401 + auth POST 200; skips GET 405 cleanly).
+        b2_legacy = lc.run_probe_b2(
+            runtime_dir=self.v066_cand,
+            server_argv=core_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.v066_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_legacy["http_transport_contract_ok"], b2_legacy)
+        self.assertIsNone(b2_legacy["stateless_get_rejected_405"])
+
+        # 2. Broken v0.7.1 bundle whose StatelessPostOnlyMiddleware stops rejecting GET /mcp MUST fail closed in Probe B2!
+        broken_dir = self.root / "broken-http-transport"
+        shutil.copytree(self.active_cand, broken_dir)
+        for p in broken_dir.rglob("*"):
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+        os.chmod(broken_dir, 0o700)
+        ht_path = broken_dir / "peters_mcp" / "http_transport.py"
+        ht_src = ht_path.read_text(encoding="utf-8")
+        # Mutate method rejection to return 200 instead of 405 (simulates regression of Issue #46 without hanging TestClient).
+        self.assertIn("status_code=405", ht_src)
+        ht_path.write_text(ht_src.replace("status_code=405", "status_code=200", 1), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "HTTP transport contract check failed"):
+            lc.run_probe_b2(
+                runtime_dir=broken_dir,
+                server_argv=core_argv,
+                python_bin=Path(sys.executable),
+                reference_dir=tmp_ref,
+                manifest=self.active_manifest,
+                extra_forbidden_roots=[],
+            )
+
+        # 3. status/doctor/verify MUST diagnose HTTP 503 saturation AND high established TCP connections cleanly!
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+
+        class _SaturatedService(_FakeServiceController):
+            def check_http_loopback(self, host: str, port: int, *, timeout: float = 1.5) -> int | None:
+                return 503
+
+            def get_established_tcp_count(self, pid: int | None, port: int) -> int | None:
+                return 14
+
+        sat_svc = _SaturatedService(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        sat_svc.bind_runtime_link(runtime_current)
+        st_res = lc.cmd_status(
+            lc.build_parser().parse_args(["status", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=sat_svc,
+        )
+        self.assertFalse(st_res["ok"])
+        self.assertEqual(st_res["http_status"], 503)
+        self.assertIs(st_res["origin_saturated"], True)
+        self.assertEqual(st_res["origin_established_connections"], 14)
+
+        doc_res = lc.cmd_doctor(
+            lc.build_parser().parse_args(["doctor", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=sat_svc,
+        )
+        self.assertFalse(doc_res["ok"])
+        checks_by_name = {c["check"]: c for c in doc_res["checks"]}
+        self.assertFalse(checks_by_name["loopback_http_401"]["ok"])
+        self.assertIn("503", checks_by_name["loopback_http_401"].get("hint", ""))
+        self.assertIn("limit_concurrency=16", checks_by_name["loopback_http_401"].get("hint", ""))
+        self.assertFalse(checks_by_name["origin_connection_headroom"]["ok"])
+        self.assertEqual(checks_by_name["origin_connection_headroom"]["detail"], "established=14/16")
+
+        # 4. v0.7.0 -> v0.7.1 classifies as tier2_major with http_transport.py tracked in TIER2_UNMAPPED_ENTRYPOINTS.
+        self.assertIn("peters_mcp/http_transport.py", lc.TIER2_UNMAPPED_ENTRYPOINTS)
+        v070_dir = REPO_ROOT / "versions" / "0.7.0"
+        if (v070_dir / "BUILD_SPEC.json").is_file() and self.active_version == "0.7.1":
+            _, m070 = lc._build_local_candidate(
+                REPO_ROOT, "versions/0.7.0", self.root / "cand-v070-t46", Path(sys.executable)
+            )
+            tier_res = lc.classify_tier(m070, self.active_manifest)
+            self.assertEqual(tier_res["tier"], "tier2_major", tier_res)
+            self.assertIn("unmapped_entrypoint_changed:peters_mcp/http_transport.py", tier_res["reasons"])
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",
             REPO_ROOT / "tools" / "benchmark_git_continuity.py",
             REPO_ROOT / "tools" / "benchmark_project_evidence.py",
+            REPO_ROOT / "tools" / "benchmark_transport_soak.py",
             REPO_ROOT / "tools" / "tests" / "test_mcp_lifecycle.py",
             REPO_ROOT / "tools" / "tests" / "__init__.py",
         ]

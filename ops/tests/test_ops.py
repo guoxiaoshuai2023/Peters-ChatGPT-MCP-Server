@@ -362,14 +362,16 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def test_01_releases_json_matches_frozen_build_specs(self) -> None:
         errors = validate_releases_against_repo(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(self.releases_doc["current_stable"], "0.6.8")
+        self.assertEqual(self.releases_doc["current_stable"], "0.7.0")
         self.assertEqual(self.releases_doc["acceptance_contract_version"], "v2")
-        ent_068 = self.releases_doc["releases"]["0.6.8"]
-        self.assertEqual(ent_068["status"], "approved_production")
-        self.assertEqual(ent_068["recommended_rollback_version"], "0.6.6")
-        self.assertEqual(ent_068["l4_frozen_commit"], "1a0dbe9f727b3e7ec62f132731f08f5108e1259b")
-        self.assertIsNone(ent_068["git_main_commit"])
-        self.assertTrue(has_complete_v2_digests(ent_068))
+        ent_070 = self.releases_doc["releases"]["0.7.0"]
+        self.assertEqual(ent_070["status"], "approved_production")
+        self.assertEqual(ent_070["recommended_rollback_version"], "0.6.8")
+        self.assertEqual(ent_070["l4_frozen_commit"], "af3db2e49e08903a8a4441247ea1bd8265de23cd")
+        self.assertIsNone(ent_070["git_main_commit"])
+        self.assertTrue(has_complete_v2_digests(ent_070))
+        self.assertEqual(set(ent_070["tool_schema_digests"].keys()), {"core", "save", "full"})
+        self.assertEqual(self.releases_doc["releases"]["0.6.8"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.7"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.6"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.5"]["status"], "frozen_rollback_supported")

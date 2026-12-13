@@ -21,7 +21,7 @@
 ## 2. 统一多主机标准接入步骤（最小权限、零核心代码修改、可复用）
 
 ### 前提条件
-- 主机已按 [`MAINTAINING.md`](MAINTAINING.md) 正常运行 Peters MCP 正式版（推荐当前稳定版 **`v0.6.4`**，兼容 14 工具与 27 工具两种主机部署配置）与 Cloudflare Tunnel + Cloudflare Access Managed OAuth。
+- 主机已按 [`MAINTAINING.md`](MAINTAINING.md) 与 [`RELEASES.json`](RELEASES.json) 正常运行 Peters MCP 正式版（当前稳定版 **`v0.7.0`** 支持语义化 `core`/`save`/`full` 即 16/20/29 工具档位，并兼容既有 `v0.6.4`–`v0.6.8` 的 14/18/27 工具部署配置）与 Cloudflare Tunnel + Cloudflare Access Managed OAuth。
 - 已有一套正常可用的个人 Google 账号（支持 Gemini Custom Connected Apps，且已开启 Gemini 历史记录）。
 
 ### Step 1：（可选，多主机强烈推荐）设置主机显示名

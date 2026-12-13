@@ -379,6 +379,74 @@ class V070SecurityAndTextTests(unittest.TestCase):
         self.assertEqual(raw_bytes_total, len(raw))
         self.assertEqual("".join(reconstructed), raw.decode("utf-8", errors="replace"))
 
+    def test_r1_universal_newlines_lossless_long_line_tail_eof_casefold_and_late_pep263(self):
+        # 1. Universal newlines (\r\n, \n, \r ONLY — never U+2028) match between search and read_file.
+        samples = {
+            "cr.js": (b"first\rkeytext\rlast\r", 2, 3),
+            "lf.js": (b"first\nkeytext\nlast\n", 2, 3),
+            "crlf.js": (b"first\r\nkeytext\r\nlast\r\n", 2, 3),
+            "sep.mjs": ("first\u2028keytext\nlast\n".encode("utf-8"), 1, 2),
+            "late.py": (b"# coding: cp1252\n" + b"# padding\n" * 900 + b'keytext = "caf\xe9"\n', 902, 902),
+            "fold.liquid": (("ß" * 202 + "keytext").encode("utf-8"), 1, 1),
+        }
+        for name, (raw, _exp_ln, _exp_lines) in samples.items():
+            self.write_bytes(name, raw)
+
+        sres = self.catalog.search("demo", "keytext", limit=50)
+        hits = {m["path"]: m for m in sres["matches"]}
+        for name, (_raw, exp_ln, exp_lines) in samples.items():
+            full = self.catalog.read_file("demo", name)
+            self.assertEqual(full["total_lines"], exp_lines, name)
+            self.assertIn(name, hits, name)
+            self.assertEqual(hits[name]["line"], exp_ln, name)
+            self.assertIn("keytext", hits[name]["snippet"], name)
+            reread = self.catalog.read_file("demo", name, start_line=exp_ln, end_line=exp_ln, limit=64000)
+            self.assertIn("keytext", reread["text"], name)
+
+        # 2. Long-line lossless continuation via next_offset / next_byte_offset (next_start_line is None!).
+        self.write_bytes("module.mjs", b"start\n" + b"a" * 80000 + b"LASTMARK\nend")
+        p1 = self.catalog.read_file("demo", "module.mjs", mode="lines", start_line=2, limit=2048)
+        self.assertTrue(p1["truncated_line"])
+        self.assertTrue(p1["truncated"])
+        self.assertIsNone(p1["next_start_line"])
+        self.assertEqual(p1["next_offset"], 6 + 2048)
+        self.assertEqual(p1["next_byte_offset"], 6 + 2048)
+        # Resume via offset all the way through LASTMARK without dropping a single character.
+        collected = [p1["text"]]
+        off = p1["next_offset"]
+        while off is not None:
+            nxt = self.catalog.read_file("demo", "module.mjs", offset=off, limit=40000)
+            collected.append(nxt["text"])
+            off = nxt["next_offset"]
+        self.assertEqual("".join(collected), "a" * 80000 + "LASTMARK\nend")
+
+        # 3. Exact EOF without trailing newline hitting limit MUST NOT falsely report truncated_line.
+        self.write_bytes("cut.py", b"A" * 500 + b"\n" + b"B" * 499 + b"\nTAIL")
+        expected = [
+            (500, 1, None, True),
+            (501, 1, 2, False),
+            (502, 2, None, True),
+            (1004, 3, None, True),
+            (1005, 3, None, False),
+        ]
+        for lim, exp_last, exp_next_ln, exp_trunc in expected:
+            r = self.catalog.read_file("demo", "cut.py", mode="lines", limit=lim)
+            self.assertEqual(
+                (r["last_line"], r["next_start_line"], r["truncated_line"]),
+                (exp_last, exp_next_ln, exp_trunc),
+                f"limit={lim}",
+            )
+
+        # 4. tail_lines=1 on a long line marks truncated=True and truncated_line=True on both <=8 MiB and >8 MiB.
+        self.write_bytes("short.txt", b"first\n" + b"a" * 2048 + b"finish")
+        self.write_bytes("large.txt", b"first\n" + b"a" * (MAX_FILE_BYTES + 600_000) + b"finish")
+        for fn in ("short.txt", "large.txt"):
+            t = self.catalog.read_file("demo", fn, mode="tail", tail_lines=1, limit=256)
+            self.assertEqual(len(t["text"]), 256, fn)
+            self.assertTrue(t["text"].endswith("finish"), fn)
+            self.assertTrue(t["truncated"], fn)
+            self.assertTrue(t["truncated_line"], fn)
+
 
 if __name__ == "__main__":
     unittest.main()

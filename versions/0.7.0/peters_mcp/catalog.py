@@ -26,7 +26,7 @@ from .file_security import (
     is_definite_binary_path, is_sensitive_parts, is_sensitive_step,
     is_venv_dir_fd, is_venv_dir_names,
     read_fd_bounded, resolve_encoding_for_head, sensitive_reason_for_parts,
-    walk_order2, _validate_decoded_text_controls,
+    split_universal_lines, walk_order2, _validate_decoded_text_controls,
 )
 
 
@@ -210,6 +210,20 @@ _UNICODE_ASCII_CASEFOLD_MARKERS = (
 
 def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
+
+
+def _folded_index_to_orig_index(line: str, folded_index: int) -> int:
+    """Map a character index in `line.casefold()` back to its exact index in `line`."""
+    if folded_index <= 0:
+        return 0
+    if line.isascii():
+        return min(folded_index, len(line))
+    acc = 0
+    for orig_idx, ch in enumerate(line):
+        if acc >= folded_index:
+            return orig_idx
+        acc += len(ch.casefold())
+    return len(line)
 
 
 def _find_line_match(haystack: str, terms: tuple[str, ...], match_mode: str) -> int:
@@ -399,7 +413,7 @@ def _read_and_search_fd(
             if not any(t in folded_all for t in active_terms):
                 return size, [], 0, None, 0, False
 
-    lines = text.splitlines()
+    lines = split_universal_lines(text, keepends=False)
     matches = []
     total_matches = 0
     first_line = 0
@@ -420,7 +434,8 @@ def _read_and_search_fd(
         if output_mode == "matches":
             if file_digest is None:
                 file_digest = sha256(raw).hexdigest()
-            snippet_start = max(0, index - 120)
+            orig_index = index if (case_sensitive or len(haystack) == len(line)) else _folded_index_to_orig_index(line, index)
+            snippet_start = max(0, orig_index - 120)
             item = {
                 "line": number,
                 "snippet": line[snippet_start:snippet_start + 500],
@@ -685,7 +700,7 @@ class Catalog:
         return projects[project_id]
 
     @_protected_operation
-    def parts(self, project, path, allow_root=False):
+    def parts(self, project, path, allow_root=False, *, allow_carveout_parent=False):
         if not isinstance(path, str) or len(path) > 4096:
             raise AccessError("Invalid relative path.", code="invalid_path")
         base_root = project.exclude_root or project.root
@@ -694,7 +709,10 @@ class Catalog:
             if (project.exclude and project.root != base_root
                     and project.root.is_relative_to(base_root)
                     and path_excluded(project.root.relative_to(base_root).parts, project.exclude)):
-                raise AccessError("Path excluded by project configuration.", code="configured_exclusion")
+                if not (allow_carveout_parent and exclude_carveout_children(
+                    project.root.relative_to(base_root).parts, project.exclude
+                )):
+                    raise AccessError("Path excluded by project configuration.", code="configured_exclusion")
             return ()
         parts = tuple(path.split("/"))
         if any(not p or p in (".", "..") or "\\" in p or any(ord(c) < 32 for c in p)
@@ -708,7 +726,10 @@ class Catalog:
             self._check_private_path(project.root.joinpath(*parts[:i + 1]))
         full_path = project.root.joinpath(*parts)
         if full_path.is_relative_to(base_root):
-            excluded = path_excluded(full_path.relative_to(base_root).parts, project.exclude)
+            rel_base = full_path.relative_to(base_root).parts
+            excluded = path_excluded(rel_base, project.exclude)
+            if excluded and allow_carveout_parent and exclude_carveout_children(rel_base, project.exclude):
+                excluded = False
         else:
             excluded = path_excluded(parts, project.exclude, positive_only=True)
         if excluded:
@@ -795,7 +816,7 @@ class Catalog:
         if current.repository_id is not None or self.unified_policy is not None:
             self.repositories.resolve(current.id)
 
-    def _read_target(self, project_id, path, worktree_id="", allow_root=False):
+    def _read_target(self, project_id, path, worktree_id="", allow_root=False, *, allow_carveout_parent=False):
         if not isinstance(worktree_id, str):
             raise AccessError("[invalid_worktree] Working-directory ID must be a string.")
         project = self.project(project_id)
@@ -810,7 +831,7 @@ class Catalog:
         if selected["state"] != "valid":
             raise AccessError(f"[worktree_unavailable] Working directory is {selected['state']}.")
         selected_project = replace(project, root=Path(selected["root"]), exclude_root=project.root)
-        parts = self.parts(selected_project, path, allow_root=allow_root)
+        parts = self.parts(selected_project, path, allow_root=allow_root, allow_carveout_parent=allow_carveout_parent)
         full = Path(selected["root"]).joinpath(*parts)
         # Old main-relative paths into a registered nested worktree remain usable,
         # but their provenance is switched to the actual working directory.
@@ -824,7 +845,7 @@ class Catalog:
                                directory_identity=project.directory_identity if root == project.root else None,
                                registration_identity=project.registration_identity if root == project.root else None,
                                exclude_root=project.root)
-        self.parts(read_project, relative, allow_root=allow_root)
+        self.parts(read_project, relative, allow_root=allow_root, allow_carveout_parent=allow_carveout_parent)
         return read_project, relative, selected, discovery["fingerprint"], self._config_digest
 
     def _readback_scope(self, project_id, selected, fingerprint, config_digest):
@@ -844,55 +865,78 @@ class Catalog:
                 "note": "HEAD identifies the checked-out revision, not uncommitted file bytes. Use file SHA-256 for content identity."}
 
     def _entries(self, project, directory):
-        parts = self.parts(project, directory, allow_root=True)
+        parts = self.parts(project, directory, allow_root=True, allow_carveout_parent=True)
+        base_root = project.exclude_root or project.root
+        full_dir = project.root.joinpath(*parts)
+        is_exc_dir = False
+        carveouts: tuple[str, ...] = ()
+        if parts and project.exclude and full_dir.is_relative_to(base_root):
+            rel_base = full_dir.relative_to(base_root).parts
+            if path_excluded(rel_base, project.exclude):
+                is_exc_dir = True
+                carveouts = exclude_carveout_children(rel_base, project.exclude)
         with self.open_path(project, parts, directory=True) as fd:
             entries = []
-            with os.scandir(fd) as scan:
-                for index, entry in enumerate(scan):
-                    if index >= MAX_DIRECTORY_ENTRIES:
-                        raise AccessError("Directory too large; narrow the configured root.")
-                    path = "/".join((*parts, entry.name))
+            raw_items: list[tuple[str, os.stat_result]] = []
+            if is_exc_dir:
+                # Never enumerate an excluded directory; probe only explicit !carveout child names.
+                for cname in sorted(carveouts):
                     try:
-                        self.parts(project, path)
-                        info = entry.stat(follow_symlinks=False)
-                    except AccessError as exc:
-                        if exc.code.startswith("private_") and exc.code != "private_path":
-                            raise
-                        continue
+                        info = os.stat(cname, dir_fd=fd, follow_symlinks=False)
                     except OSError:
                         continue
-                    if stat.S_ISDIR(info.st_mode):
-                        nested_git = False
-                        browser_profile = False
-                        venv_dir = False
-                        child_fd = None
+                    raw_items.append((cname, info))
+            else:
+                with os.scandir(fd) as scan:
+                    for index, entry in enumerate(scan):
+                        if index >= MAX_DIRECTORY_ENTRIES:
+                            raise AccessError("Directory too large; narrow the configured root.")
                         try:
-                            child_fd = os.open(entry.name, DIRECTORY_FLAGS, dir_fd=fd)
-                            if is_browser_profile_dir(child_fd):
-                                browser_profile = True
-                            else:
-                                venv_dir = is_venv_dir_fd(child_fd)
-                                os.stat(".git", dir_fd=child_fd, follow_symlinks=False)
-                                nested_git = True
-                        except FileNotFoundError:
-                            pass
+                            info = entry.stat(follow_symlinks=False)
                         except OSError:
-                            nested_git = True
-                        finally:
-                            if child_fd is not None:
-                                _close_source_fd(child_fd)
-                        if browser_profile:
                             continue
-                        entries.append({"path": path, "type": "directory", "repository_boundary": nested_git,
-                                        "default_search_indexed": (
-                                            entry.name.casefold() not in SEARCH_SKIP_NAMES
-                                            and not nested_git
-                                            and not venv_dir
-                                        )})
-                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                        entries.append({"path": path, "type": "file", "bytes": info.st_size,
-                                        "readable_size": info.st_size <= MAX_STREAM_FILE_BYTES,
-                                        "format_supported": self.is_text(path)})
+                        raw_items.append((entry.name, info))
+
+            for name, info in raw_items:
+                path = "/".join((*parts, name))
+                try:
+                    self.parts(project, path, allow_carveout_parent=stat.S_ISDIR(info.st_mode))
+                except AccessError as exc:
+                    if exc.code.startswith("private_") and exc.code != "private_path":
+                        raise
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    nested_git = False
+                    browser_profile = False
+                    venv_dir = False
+                    child_fd = None
+                    try:
+                        child_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
+                        if is_browser_profile_dir(child_fd):
+                            browser_profile = True
+                        else:
+                            venv_dir = is_venv_dir_fd(child_fd)
+                            os.stat(".git", dir_fd=child_fd, follow_symlinks=False)
+                            nested_git = True
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        nested_git = True
+                    finally:
+                        if child_fd is not None:
+                            _close_source_fd(child_fd)
+                    if browser_profile:
+                        continue
+                    entries.append({"path": path, "type": "directory", "repository_boundary": nested_git,
+                                    "default_search_indexed": (
+                                        name.casefold() not in SEARCH_SKIP_NAMES
+                                        and not nested_git
+                                        and not venv_dir
+                                    )})
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    entries.append({"path": path, "type": "file", "bytes": info.st_size,
+                                    "readable_size": info.st_size <= MAX_STREAM_FILE_BYTES,
+                                    "format_supported": self.is_text(path)})
             return sorted(entries, key=lambda item: (item["type"] != "directory", item["path"]))
 
     @staticmethod
@@ -1212,7 +1256,7 @@ class Catalog:
         cursor="",
     ):
         project, actual_directory, selected, fingerprint, policy = self._read_target(
-            project_id, directory, worktree_id, allow_root=True
+            project_id, directory, worktree_id, allow_root=True, allow_carveout_parent=True
         )
         if view not in ("entries", "map"):
             raise AccessError("[invalid_arguments] view must be 'entries' or 'map'.")
@@ -1230,7 +1274,7 @@ class Catalog:
         eff_depth = (3 if view == "map" else 1) if max_depth == 0 else max_depth
 
         if view == "map":
-            start_parts = self.parts(project, actual_directory, allow_root=True)
+            start_parts = self.parts(project, actual_directory, allow_root=True, allow_carveout_parent=True)
             discovery = self.repositories.discover_for_project(project_id)
             valid_nested = {}
             for row in discovery["worktrees"]:
@@ -1253,7 +1297,7 @@ class Catalog:
                 "resolved_directory": actual_directory,
                 **map_data,
                 "working_directory": self._readback_scope(project_id, selected, fingerprint, policy),
-                "note": "Objective BFS structure map only (sensitive/excluded/linked paths omitted before counting). Caches and virtualenvs are directly readable; include_caches expands them. Live listing, not a snapshot.",
+                "note": f"Objective BFS structure map (max_depth={eff_depth}; sensitive/excluded/linked paths omitted before counting). Pattern/extensions filter files within max_depth. Caches and virtualenvs are directly readable; include_caches expands them. Live listing, not a snapshot.",
             }
 
         # Standard flat single-directory listing (100% backward-compatible).
@@ -1263,8 +1307,6 @@ class Catalog:
                 filtered = []
                 for item in entries:
                     if item["type"] == "directory":
-                        if not pattern and not suffixes:
-                            filtered.append(item)
                         continue
                     rel_str = item["path"]
                     name = Path(rel_str).name
@@ -1278,16 +1320,17 @@ class Catalog:
             return {
                 "project": project_id,
                 "directory": directory,
+                "max_depth": 1,
                 "entries": entries[offset:end],
                 "total": len(entries),
                 "next_offset": end if end < len(entries) else None,
                 "working_directory": self._readback_scope(project_id, selected, fingerprint, policy),
                 "resolved_directory": actual_directory,
-                "note": "Sensitive/explicitly excluded and linked files are omitted. Unsupported formats are labeled. Live listing, not a snapshot.",
+                "note": "Single-directory listing (max_depth=1); pattern/extensions filter files only in this directory unless max_depth >= 2 is requested. Sensitive/excluded/linked paths are omitted. Live listing, not a snapshot.",
             }
 
         # Recursive / cursor-paginated entries listing via unified walk_order2.
-        start_parts = self.parts(project, actual_directory, allow_root=True)
+        start_parts = self.parts(project, actual_directory, allow_root=True, allow_carveout_parent=True)
         if start_parts:
             with self.open_path(project, start_parts, directory=True):
                 pass
@@ -1297,6 +1340,8 @@ class Catalog:
         ).encode("utf-8")).hexdigest()[:24]
 
         after_path = ""
+        after_is_dir = False
+        include_after = False
         prev_skipped = False
         prev_cache_skips = False
         if cursor:
@@ -1307,9 +1352,13 @@ class Catalog:
                     or decoded.get("fp") != fingerprint
                     or decoded.get("cd") != policy
                     or decoded.get("qh") != query_hash
-                    or not isinstance(decoded.get("ap"), str)):
+                    or not isinstance(decoded.get("ap"), str)
+                    or decoded.get("ad", 0) not in (0, 1)
+                    or decoded.get("ai", 0) not in (0, 1)):
                 raise AccessError("Listing cursor is invalid or scope changed; restart list_files.", code="cursor_invalid")
             after_path = decoded["ap"]
+            after_is_dir = bool(decoded.get("ad", 0))
+            include_after = bool(decoded.get("ai", 0))
             prev_skipped = bool(decoded.get("sk", 0))
             prev_cache_skips = bool(decoded.get("cs", 0))
 
@@ -1331,6 +1380,8 @@ class Catalog:
                 guard,
                 start_parts=start_parts,
                 after_path=after_path,
+                after_is_dir=after_is_dir,
+                include_after_path=include_after,
                 max_depth=eff_depth - 1,
                 include_caches=include_caches,
                 skip_names=SEARCH_SKIP_NAMES,
@@ -1387,13 +1438,20 @@ class Catalog:
                 "qh": query_hash, "ap": entries[-1]["path"], "sk": int(any_skipped), "cs": int(any_cache_skips),
             })
         elif stopped is not None:
-            last_p = walk_summary.get("last_path", "")
-            if last_p and last_p != after_path:
+            res_p = walk_summary.get("resume_path", "")
+            res_d = bool(walk_summary.get("resume_is_dir", False))
+            res_i = bool(walk_summary.get("resume_inclusive", False))
+            if res_p:
                 has_more = True
-                next_cursor = encode_hmac_cursor(self._cursor_key, "list-v1", {
+                cur_payload = {
                     "p": project_id, "w": selected["id"], "fp": fingerprint, "cd": policy,
-                    "qh": query_hash, "ap": last_p, "sk": int(any_skipped), "cs": int(any_cache_skips),
-                })
+                    "qh": query_hash, "ap": res_p, "sk": int(any_skipped), "cs": int(any_cache_skips),
+                }
+                if res_d:
+                    cur_payload["ad"] = 1
+                if res_i:
+                    cur_payload["ai"] = 1
+                next_cursor = encode_hmac_cursor(self._cursor_key, "list-v1", cur_payload)
 
         traversal_complete = stopped is None and not has_more
         return {
@@ -1403,6 +1461,7 @@ class Catalog:
             "view": "entries",
             "max_depth": eff_depth,
             "entries": entries,
+            "entries_scanned": walk_summary.get("entries_scanned", 0),
             "has_more": has_more,
             "next_cursor": next_cursor,
             "traversal_complete": traversal_complete,
@@ -1413,7 +1472,7 @@ class Catalog:
             "default_cache_directories_skipped": cache_skips,
             "venv_directories_skipped": venv_skips,
             "working_directory": self._readback_scope(project_id, selected, fingerprint, policy),
-            "note": "Recursive Order-2 listing (sensitive/excluded/linked paths omitted). Caches and virtualenvs are directly readable; include_caches opts into descending into them. Live listing, not a snapshot.",
+            "note": f"Recursive Order-2 listing (max_depth={eff_depth}; sensitive/excluded/linked paths omitted). Stateless pagination re-reads flat directories per page. Caches and virtualenvs are directly readable; include_caches opts into descending into them. Live listing, not a snapshot.",
         }
 
     def _text(self, project, path):
@@ -1540,7 +1599,7 @@ class Catalog:
         cursor="",
     ):
         project, actual_directory, selected, fingerprint, policy = self._read_target(
-            project_id, directory, worktree_id, allow_root=True
+            project_id, directory, worktree_id, allow_root=True, allow_carveout_parent=True
         )
         terms = _parse_search_terms(query, match_mode)
         integer(limit, "limit", 1, 100)
@@ -1559,7 +1618,7 @@ class Catalog:
             raise AccessError("[cursor_invalid] cursor must be a string.", code="cursor_invalid")
         suffixes = _validate_extensions(extensions)
 
-        start_parts = self.parts(project, actual_directory, allow_root=True)
+        start_parts = self.parts(project, actual_directory, allow_root=True, allow_carveout_parent=True)
         # Validate target subdirectory & intermediate boundaries up front before walking.
         if start_parts:
             with self.open_path(project, start_parts, directory=True):
@@ -1573,6 +1632,7 @@ class Catalog:
 
         after_path = ""
         after_line = 0
+        after_is_dir = False
         include_after = False
         prev_skipped = False
         prev_cache_skips = False
@@ -1586,14 +1646,17 @@ class Catalog:
                     or decoded.get("qh") != query_hash
                     or not isinstance(decoded.get("ap"), str)
                     or type(decoded.get("al")) is not int
-                    or decoded["al"] < -1):
+                    or decoded["al"] < -1
+                    or decoded.get("ad", 0) not in (0, 1)
+                    or decoded.get("ai", 0) not in (0, 1)):
                 raise AccessError(
                     "Search cursor is invalid or project scope changed; restart search.",
                     code="cursor_invalid",
                 )
             after_path = decoded["ap"]
             after_line = decoded["al"]
-            include_after = after_line != 0
+            after_is_dir = bool(decoded.get("ad", 0))
+            include_after = bool(decoded.get("ai", 0)) or (after_line != 0)
             prev_skipped = bool(decoded.get("sk", False))
             prev_cache_skips = bool(decoded.get("cs", False))
 
@@ -1622,6 +1685,8 @@ class Catalog:
         stopped = None
         resume_path = ""
         resume_line = 0
+        resume_is_dir = False
+        resume_inclusive = False
 
         def _note_skip(reason: str):
             nonlocal skipped
@@ -1635,6 +1700,7 @@ class Catalog:
                 guard,
                 start_parts=start_parts,
                 after_path=after_path,
+                after_is_dir=after_is_dir,
                 include_after_path=include_after,
                 max_depth=24,
                 include_caches=include_caches,
@@ -1725,10 +1791,12 @@ class Catalog:
         walk_stopped = walk_summary.get("stopped_reason")
         if stopped is None and walk_stopped is not None:
             stopped = walk_stopped
-            last_p = walk_summary.get("last_path", "")
-            if last_p and last_p != after_path:
-                resume_path = last_p
+            res_p = walk_summary.get("resume_path", "")
+            if res_p:
+                resume_path = res_p
                 resume_line = 0
+                resume_is_dir = bool(walk_summary.get("resume_is_dir", False))
+                resume_inclusive = bool(walk_summary.get("resume_inclusive", False))
 
         for reason, count in (walk_summary.get("skipped_reasons") or {}).items():
             skipped += count
@@ -1740,7 +1808,7 @@ class Catalog:
         any_cache_skips = prev_cache_skips or optimization_skips > 0
         next_cursor = None
         if stopped is not None and resume_path:
-            next_cursor = encode_hmac_cursor(self._cursor_key, "search-v1", {
+            cur_payload = {
                 "p": project_id,
                 "w": selected["id"],
                 "fp": fingerprint,
@@ -1750,7 +1818,12 @@ class Catalog:
                 "al": resume_line,
                 "sk": int(any_skipped),
                 "cs": int(any_cache_skips),
-            })
+            }
+            if resume_is_dir:
+                cur_payload["ad"] = 1
+            if resume_inclusive:
+                cur_payload["ai"] = 1
+            next_cursor = encode_hmac_cursor(self._cursor_key, "search-v1", cur_payload)
 
         response = {
             "project": project_id,
@@ -1868,8 +1941,8 @@ class Catalog:
                             "Batch outline mode is limited to 2 MiB per file; call read_file directly for larger files.",
                             code="size_limit",
                         )
-                    est_raw = min(st.st_size, 256 * 1024) if st.st_size > MAX_FILE_BYTES else st.st_size
-                    if raw_bytes_read + est_raw > MAX_BATCH_RAW_BYTES_READ:
+                    rem_raw_budget = MAX_BATCH_RAW_BYTES_READ - raw_bytes_read
+                    if rem_raw_budget <= 0 or (st.st_size <= MAX_FILE_BYTES and st.st_size > rem_raw_budget):
                         budget_exhausted = True
                         failed += 1
                         results.append({
@@ -1880,21 +1953,26 @@ class Catalog:
                         })
                         continue
 
-                    payload = read_fd_bounded(
-                        fd,
-                        rel,
-                        mode=mode,
-                        offset=offset,
-                        limit=eff_limit,
-                        start_line=start_line,
-                        end_line=end_line,
-                        tail_lines=tail_lines,
-                        byte_offset=byte_offset,
-                        encoding=encoding,
-                        expected_sha256=expected_sha256,
-                        expected_fingerprint=expected_fingerprint,
-                    )
-                    raw_bytes_read += est_raw
+                    item_io = [0]
+                    try:
+                        payload = read_fd_bounded(
+                            fd,
+                            rel,
+                            mode=mode,
+                            offset=offset,
+                            limit=eff_limit,
+                            start_line=start_line,
+                            end_line=end_line,
+                            tail_lines=tail_lines,
+                            byte_offset=byte_offset,
+                            encoding=encoding,
+                            expected_sha256=expected_sha256,
+                            expected_fingerprint=expected_fingerprint,
+                            max_raw_bytes_budget=rem_raw_budget,
+                            raw_bytes_counter=item_io,
+                        )
+                    finally:
+                        raw_bytes_read += item_io[0]
 
                 item_out = {"path": raw_path, "resolved_path": rel, "ok": True, **payload}
                 item_json_len = len(json.dumps(item_out, ensure_ascii=False).encode("utf-8"))
@@ -1914,6 +1992,16 @@ class Catalog:
                 succeeded += 1
                 results.append(item_out)
             except AccessError as exc:
+                if exc.code == "batch_budget_exhausted":
+                    budget_exhausted = True
+                    failed += 1
+                    results.append({
+                        "path": raw_path,
+                        "ok": False,
+                        "error_code": "batch_budget_exceeded",
+                        "error": "Batch raw-byte read budget (16 MiB) reached during read/scan.",
+                    })
+                    continue
                 if exc.code in _FATAL_BATCH_CODES or (exc.code.startswith("private_") and exc.code != "private_path"):
                     raise
                 failed += 1

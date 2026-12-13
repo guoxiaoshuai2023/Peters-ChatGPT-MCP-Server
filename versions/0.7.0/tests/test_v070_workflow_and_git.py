@@ -269,6 +269,84 @@ class V070WorkflowAndGitTests(unittest.TestCase):
         # Without agent_service or files: 10 legacy + read_files + git_inspect = 12 tools.
         self.assertEqual(len(tools), 12)
 
+    def test_r1_read_files_enforces_actual_pread_budget_and_git_inspect_bounds_and_errors(self):
+        from unittest.mock import patch
+        import peters_mcp.git_inspect as gi
+
+        repo = _init_repo(self.base / "r1-batch-git")
+        # 9 MiB file (>8 MiB windowed path) where start_line=3 forces scanning to EOF.
+        large = repo / "large.txt"
+        large.write_bytes(b"first\n" + b"a" * 9_000_000 + b"finish")
+        # 3-state tracked file to verify diff_basis: staged (index vs HEAD) vs unstaged (working tree vs index).
+        f3 = repo / "three.mjs"
+        f3.write_text("export const V = 1;\n", encoding="utf-8")
+        big_diff = repo / "big.txt"
+        big_diff.write_text("seed\n", encoding="utf-8")
+        fixture_git(repo, "add", "three.mjs", "big.txt")
+        fixture_git(repo, "commit", "-m", "seed three and big")
+        f3.write_text("export const V = 2;\n", encoding="utf-8")
+        fixture_git(repo, "add", "three.mjs")
+        f3.write_text("export const V = 3;\n", encoding="utf-8")
+        big_diff.write_bytes(b"x" * 6_000_000 + b"\n")
+
+        catalog = Catalog([Project("demo", "Demo", repo, repository_id=RepositoryRegistry.identity(repo))])
+
+        # 1. read_files MUST enforce 16 MiB actual cumulative pread budget (not fake 256 KiB estimates).
+        with patch("os.pread", wraps=os.pread) as spy:
+            res = catalog.read_files("demo", [{"path": "large.txt", "start_line": 3, "end_line": 3}] * 4)
+        actual_pread = sum(call.args[1] for call in spy.call_args_list)
+        self.assertTrue(res["budget_exhausted"])
+        self.assertEqual(res["succeeded"], 1)
+        self.assertLessEqual(actual_pread, 16 * 1024 * 1024)
+        self.assertLessEqual(res["raw_bytes_read"], 16 * 1024 * 1024)
+        self.assertGreater(res["raw_bytes_read"], 9_000_000)
+
+        # Small tail windows on the same 9 MiB file stay tiny (~272 KiB each) and all 4 succeed.
+        res_small = catalog.read_files("demo", [{"path": "large.txt", "mode": "tail", "tail_lines": 1, "limit": 64}] * 4)
+        self.assertFalse(res_small["budget_exhausted"])
+        self.assertEqual(res_small["succeeded"], 4)
+        self.assertLess(res_small["raw_bytes_read"], 2 * 1024 * 1024)
+
+        # 2. git_inspect diff distinguishes index_vs_head (staged=True) vs working_tree_vs_index (staged=False).
+        d_staged = catalog.git_inspect("demo", action="diff", path="three.mjs", staged=True)
+        d_work = catalog.git_inspect("demo", action="diff", path="three.mjs", staged=False)
+        self.assertEqual(d_staged["diff_basis"], "index_vs_head")
+        self.assertEqual(d_work["diff_basis"], "working_tree_vs_index")
+        self.assertIn("-export const V = 1;", d_staged["diff"])
+        self.assertIn("+export const V = 2;", d_staged["diff"])
+        self.assertIn("-export const V = 2;", d_work["diff"])
+        self.assertIn("+export const V = 3;", d_work["diff"])
+
+        # 3. git_inspect 6 MB diff with max_chars=2000 MUST stop reading pipe early (<< 6 MB) & set total_diff_chars=None.
+        real_os_read = os.read
+        pipe_bytes = [0]
+        def _count_read(fd, n):
+            chunk = real_os_read(fd, n)
+            pipe_bytes[0] += len(chunk)
+            return chunk
+        with patch("os.read", side_effect=_count_read):
+            out = catalog.git_inspect("demo", action="diff", path="big.txt", max_chars=2000)
+        self.assertLess(pipe_bytes[0], 256 * 1024)
+        self.assertTrue(out["truncated"])
+        self.assertTrue(out["truncated_at_capture_limit"])
+        self.assertFalse(out["complete"])
+        self.assertIsNone(out["total_diff_chars"])
+        self.assertEqual(len(out["diff"]), 2000)
+
+        # 4. git_inspect non-empty HEAD log failure MUST raise git_log_failed (never silent empty history!).
+        real_raw = gi._run_git_raw
+        def _fail_log(root, args, **kw):
+            if args and args[0] == "log":
+                return 128, b"", b"object unavailable in local store"
+            return real_raw(root, args, **kw)
+        with patch.object(gi, "_run_git_raw", side_effect=_fail_log):
+            with self.assertRaises(AccessError) as exc:
+                catalog.git_inspect("demo", action="log")
+            self.assertEqual(exc.exception.code, "git_log_failed")
+            ov = catalog.git_inspect("demo", action="overview")
+            self.assertFalse(ov["complete"])
+            self.assertIn("recent_commits_unavailable", ov["warnings"])
+
 
 if __name__ == "__main__":
     unittest.main()

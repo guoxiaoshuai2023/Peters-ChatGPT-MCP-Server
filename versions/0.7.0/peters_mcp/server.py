@@ -170,12 +170,13 @@ def create_server(catalog: Catalog, audit: logging.Logger | None = None, history
         lifespan=lifespan,
         instructions=(
             "Read access to explicitly configured local projects; create-only candidate delivery. Start with list_projects, "
-            "then list_worktrees to resolve a requested checked-out branch, then list_files (supports view='map' for a "
-            "budgeted BFS project structure map, or recursive pattern/extension filtering), search (literal, word, or "
+            "then list_worktrees to resolve a requested checked-out branch, then list_files (view='map' renders a "
+            "budgeted BFS map with default max_depth=3; view='entries' defaults to max_depth=1 current directory only, "
+            "or pass max_depth=2..6 for recursive pattern/extension filtering), search (literal, word, or "
             "any_literal with path_glob, context_lines, output_mode, and next_cursor), read_file (auto-detected UTF-8/BOM/"
             "declared-encoding text/code, line ranges, outline, or >8 MiB bounded windows), read_files (single-worktree "
-            "batch read up to 20 files/slices; NOT an atomic snapshot), and git_inspect (checked-out HEAD metadata and live "
-            "working-tree/staged diff only; no arbitrary historical blobs). Omit worktree_id for the configured default "
+            "batch read up to 20 files/slices; NOT an atomic snapshot), and git_inspect (checked-out HEAD metadata, "
+            "working-tree vs index diff, and staged index vs HEAD diff only; no arbitrary historical blobs). Omit worktree_id for the configured default "
             "directory. Do not confuse live working-copy bytes with committed HEAD, or objective outline with complete source. "
             "Unchecked-out branches are unsupported. Read results include provenance and SHA-256 (or file_fingerprint for >8 MiB "
             "windowed reads); pass expected_sha256/expected_fingerprint when continuing a file. "
@@ -402,11 +403,12 @@ def create_server(catalog: Catalog, audit: logging.Logger | None = None, history
     ) -> dict:
         """Browse one directory, recursively filter files, or render an objective BFS map (view='map').
 
-        Empty directory means root. Use view='map' (default depth 3, max 6) to inspect project
+        Empty directory means root. Use view='map' (default max_depth=3, max 6) to inspect project
         structure in one call without depth-first starvation; caches, virtualenvs, and nested
-        Git boundaries are labeled objectively. Use view='entries' with max_depth=1 (default)
-        for flat listing (follow next_offset), or max_depth=2..6 / pattern / extensions for
-        recursive Order-2 listing (follow next_cursor). Live listing, not a snapshot.
+        Git boundaries are labeled objectively. Use view='entries' with max_depth=1 (default:
+        current directory only; pattern/extensions only match files in this directory, follow
+        next_offset), or explicitly set max_depth=2..6 for recursive Order-2 filtering (follow
+        next_cursor). Live listing, not a snapshot.
         """
         return invoke(
             "list_files",
@@ -488,6 +490,8 @@ def create_server(catalog: Catalog, audit: logging.Logger | None = None, history
         Up to 8 MiB: full streaming SHA-256 with mode='auto'|'lines'|'head'|'tail'|'bytes'|'outline'
         (max 64,000 chars per call). Above 8 MiB up to 512 MiB: bounded O(256 KiB) windowed reads
         (head/tail/bytes/lines) returning window_sha256 and file_fingerprint (sha256 is null).
+        Line numbers use universal CR/LF/CRLF breaks matching search; when truncated_line=true,
+        next_start_line is null and next_offset/next_byte_offset resume the line losslessly.
         encoding='auto' is deterministic (never guesses GB18030); pass an explicit encoding if needed.
         mode='outline' returns objective line-regex symbol headings, NOT complete source or AST.
         Pass expected_sha256 or expected_fingerprint when paging. Binary files require export_file.
@@ -546,9 +550,9 @@ def create_server(catalog: Catalog, audit: logging.Logger | None = None, history
 
         action: 'overview' (branch, HEAD, ahead/behind, dirty summary, recent commits),
         'status' (filtered staged/unstaged/untracked paths), 'log' (checked-out HEAD ancestry
-        metadata and filtered numstat), or 'diff' (working-tree or staged diff against HEAD).
-        Never accesses network, hooks, filters, arbitrary historical blobs, or unchecked-out
-        branches. Excluded and sensitive paths are filtered out and only counted.
+        metadata and filtered numstat), or 'diff' (staged=false: working tree vs Git index;
+        staged=true: Git index vs checked-out HEAD). Never accesses network, hooks, filters,
+        arbitrary historical blobs, or unchecked-out branches. Excluded/sensitive paths are omitted.
         """
         return invoke(
             "git_inspect",

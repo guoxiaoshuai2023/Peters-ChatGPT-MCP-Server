@@ -231,9 +231,11 @@ class SourceScope:
         except (OSError, ValueError, TypeError):
             raise _error('scope_changed') from None
 
-    def _parts(self, relative, allow_root=False):
+    def _parts(self, relative, allow_root=False, *, allow_carveout_parent=False):
         self._owner()
-        parts = self.sources.catalog.parts(self.project, relative, allow_root=allow_root)
+        parts = self.sources.catalog.parts(
+            self.project, relative, allow_root=allow_root, allow_carveout_parent=allow_carveout_parent
+        )
         _fixed_path(self.root.joinpath(*parts))
         for index, part in enumerate(parts):
             if any(ord(c) == 127 for c in part):
@@ -242,8 +244,8 @@ class SourceScope:
         return parts
 
     @contextmanager
-    def _open(self, relative, directory):
-        parts = self._parts(relative, allow_root=directory)
+    def _open(self, relative, directory, *, allow_carveout_parent=False):
+        parts = self._parts(relative, allow_root=directory, allow_carveout_parent=allow_carveout_parent)
         fd = None
         opened = False
         try:
@@ -289,8 +291,8 @@ class SourceScope:
                 owned, fd = fd, None
                 _close_owned(owned)
 
-    def open_directory(self, relative=''):
-        return self._open(relative, True)
+    def open_directory(self, relative='', *, allow_carveout_parent=False):
+        return self._open(relative, True, allow_carveout_parent=allow_carveout_parent)
 
     def open_file(self, relative):
         return self._open(relative, False)
@@ -400,8 +402,9 @@ class FileDiscovery:
                 if s <= self._min_valid_seq[actor_key]:
                     del entries[s]
 
-    def _encode_cursor(self, actor_key, query_hash, scope_key, seq, exp_mono, after_path, prev_skipped):
-        return encode_hmac_cursor(self._mac_key, self._namespace(), {
+    def _encode_cursor(self, actor_key, query_hash, scope_key, seq, exp_mono, after_path, prev_skipped,
+                       *, after_is_dir=False, include_after=False):
+        payload = {
             'a': actor_key,
             'q': query_hash,
             'k': scope_key,
@@ -409,7 +412,12 @@ class FileDiscovery:
             'e': exp_mono,
             'ap': after_path,
             'sk': int(bool(prev_skipped)),
-        })
+        }
+        if after_is_dir:
+            payload['ad'] = 1
+        if include_after:
+            payload['ai'] = 1
+        return encode_hmac_cursor(self._mac_key, self._namespace(), payload)
 
     def _decode_cursor(self, actor, query_hash, cursor):
         data = decode_hmac_cursor(self._mac_key, self._namespace(), cursor, max_len=2048)
@@ -420,19 +428,23 @@ class FileDiscovery:
         exp_mono = data.get('e')
         after_path = data.get('ap')
         scope_key = data.get('k')
+        after_is_dir = data.get('ad', 0)
+        include_after = data.get('ai', 0)
         if (actor_key != actor.key
                 or data.get('q') != query_hash
                 or type(seq) is not int or seq <= 0
                 or type(exp_mono) not in (int, float)
                 or not isinstance(after_path, str) or not after_path
-                or not isinstance(scope_key, str) or not scope_key):
+                or not isinstance(scope_key, str) or not scope_key
+                or after_is_dir not in (0, 1)
+                or include_after not in (0, 1)):
             raise _error('discovery_cursor_unavailable')
         with self.lock:
             now = self.monotonic()
             self._reap_locked(now)
             if self._closed or exp_mono <= now or self._is_revoked_locked(actor.key, seq):
                 raise _error('discovery_cursor_unavailable')
-        return seq, exp_mono, scope_key, after_path, bool(data.get('sk', 0))
+        return seq, exp_mono, scope_key, after_path, bool(data.get('sk', 0)), bool(after_is_dir), bool(include_after)
 
     def _make_guard(self, view):
         extra_paths = self.sources.protected_paths
@@ -464,12 +476,15 @@ class FileDiscovery:
         exp_mono = 0.0
         expected_scope_key = None
         after_path = ''
+        after_is_dir = False
+        include_after = False
         prev_skipped = False
         owner_acquired = False
 
         try:
             if cursor:
-                seq, exp_mono, expected_scope_key, after_path, prev_skipped = self._decode_cursor(
+                (seq, exp_mono, expected_scope_key, after_path,
+                 prev_skipped, after_is_dir, include_after) = self._decode_cursor(
                     actor, query_hash, cursor
                 )
             with self.lock:
@@ -485,9 +500,9 @@ class FileDiscovery:
             with self.sources.scope(actor, project_id, worktree_id) as view:
                 if expected_scope_key is not None and view.scope_key != expected_scope_key:
                     raise _error('scope_changed')
-                start_parts = view._parts(norm_dir, allow_root=True)
+                start_parts = view._parts(norm_dir, allow_root=True, allow_carveout_parent=True)
                 # Validate requested directory & intermediate boundaries before walking.
-                with view.open_directory(norm_dir):
+                with view.open_directory(norm_dir, allow_carveout_parent=True):
                     pass
                 guard = self._make_guard(view)
 
@@ -500,6 +515,8 @@ class FileDiscovery:
                         guard,
                         start_parts=start_parts,
                         after_path=after_path,
+                        after_is_dir=after_is_dir,
+                        include_after_path=include_after,
                         max_depth=64,
                         include_caches=False,
                         skip_names=_SKIP,
@@ -577,11 +594,14 @@ class FileDiscovery:
                     actor.key, query_hash, scope_key, seq, exp_mono, files[-1]['path'], any_skipped
                 )
             elif stopped is not None:
-                last_p = walk_summary.get('last_path', '')
-                if last_p and last_p != after_path:
+                res_p = walk_summary.get('resume_path', '')
+                res_d = bool(walk_summary.get('resume_is_dir', False))
+                res_i = bool(walk_summary.get('resume_inclusive', False))
+                if res_p:
                     has_more = True
                     next_cursor = self._encode_cursor(
-                        actor.key, query_hash, scope_key, seq, exp_mono, last_p, any_skipped
+                        actor.key, query_hash, scope_key, seq, exp_mono, res_p, any_skipped,
+                        after_is_dir=res_d, include_after=res_i,
                     )
 
             traversal_complete = stopped is None and not has_more

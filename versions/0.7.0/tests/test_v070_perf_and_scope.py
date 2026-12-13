@@ -330,5 +330,158 @@ class V070AsyncConcurrencyAndAuditTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(str(self.base), line)
 
 
+class V070R1CarveoutAndCursorProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory(prefix="v070-r1-walk-")
+        self.addCleanup(self.td.cleanup)
+        self.base = Path(self.td.name).resolve()
+
+    def test_excluded_dir_carveouts_emitted_across_all_discovery_tools_without_sibling_leak(self):
+        repo = _init_repo(self.base / "repo")
+        files = [
+            "public.md",
+            "src/a.mjs",
+            "library/approved.mjs",
+            "library/approved_b.mjs",
+            "library/hidden.mjs",
+            "library/sub/deep.mjs",
+            "library/sub/secret.mjs",
+            "secret_only/nope.mjs",
+        ]
+        for rel in files:
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("export const MATCH = 1;\n", encoding="utf-8")
+        fixture_git(repo, "add", ".")
+        fixture_git(repo, "commit", "-m", "seed")
+
+        priv_ctrl = self.base / "priv"
+        priv_ctrl.mkdir(mode=0o700)
+        spool = self.base / "spool"
+        reg = PrivateRootRegistry(priv_ctrl, allowed_roots=[spool])
+        reg.initialize()
+        cat = Catalog(
+            [Project(
+                "demo", "Demo", repo,
+                exclude=("library", "!library/approved.mjs", "!library/approved_b.mjs", "!library/sub/deep.mjs", "secret_only"),
+                repository_id=RepositoryRegistry.identity(repo),
+            )],
+            private_registry=reg,
+        )
+        sources = FileSources(cat)
+        disc = FileDiscovery(sources, lock=threading.RLock(), instance_id="r1-carve")
+        actor = ExportActor(hashlib.sha256(b"r1-actor").hexdigest(), 10**12, 10**12)
+
+        expected = {"README.md", "public.md", "src/a.mjs", "library/approved.mjs", "library/approved_b.mjs", "library/sub/deep.mjs"}
+
+        # Root search, find_files, recursive list_files, and map all include exact carveouts and zero hidden siblings.
+        sres = cat.search("demo", "MATCH", include_caches=True)
+        self.assertTrue(sres["complete"])
+        self.assertEqual({m["path"] for m in sres["matches"]}, expected - {"README.md"})
+
+        fres = disc.find(actor, "demo", "main", limit=50)
+        self.assertTrue(fres["scan_complete"])
+        self.assertEqual({f["path"] for f in fres["files"]}, expected)
+
+        lres = cat.list_files("demo", max_depth=4, include_caches=True)
+        self.assertTrue(lres["complete"])
+        self.assertEqual({e["path"] for e in lres["entries"]}, expected)
+
+        # Direct directory="library" works via carveout-only probe mode and paginates with limit=1 cleanly.
+        flat_lib = cat.list_files("demo", directory="library")
+        self.assertEqual({e["path"] for e in flat_lib["entries"]}, {"library/approved.mjs", "library/approved_b.mjs", "library/sub"})
+        self.assertNotIn("library/hidden.mjs", {e["path"] for e in flat_lib["entries"]})
+
+        paged_list = []
+        cur = ""
+        for _ in range(10):
+            pg = cat.list_files("demo", directory="library", max_depth=4, limit=1, cursor=cur)
+            paged_list.extend(e["path"] for e in pg["entries"])
+            cur = pg["next_cursor"] or ""
+            if not cur:
+                break
+        self.assertEqual(paged_list, ["library/approved.mjs", "library/approved_b.mjs", "library/sub/deep.mjs"])
+
+        paged_find = []
+        cur = ""
+        for _ in range(10):
+            pg = disc.find(actor, "demo", "main", directory="library", limit=1, cursor=cur)
+            paged_find.extend(e["path"] for e in pg["files"])
+            cur = pg["next_cursor"] or ""
+            if not cur:
+                break
+        self.assertEqual(paged_find, ["library/approved.mjs", "library/approved_b.mjs", "library/sub/deep.mjs"])
+
+        s_lib = cat.search("demo", "MATCH", directory="library")
+        self.assertEqual({m["path"] for m in s_lib["matches"]}, {"library/approved.mjs", "library/approved_b.mjs", "library/sub/deep.mjs"})
+
+        # Excluded directory WITHOUT any carveout still fails closed!
+        with self.assertRaises(AccessError) as exc:
+            cat.list_files("demo", directory="secret_only")
+        self.assertEqual(exc.exception.code, "configured_exclusion")
+        with self.assertRaises(AccessError) as exc:
+            disc.find(actor, "demo", "main", directory="secret_only")
+        self.assertEqual(exc.exception.code, "configured_exclusion")
+
+    def test_empty_subtree_entry_limit_advances_cursor_to_reach_trailing_files(self):
+        repo = _init_repo(self.base / "archive-repo")
+
+        # 300 empty subdirectories before z-workbench/app.mjs with small max_entries=100 cap.
+        for d in range(15):
+            day = repo / "archive" / f"day{d:03d}"
+            day.mkdir(parents=True)
+            for p in range(20):
+                (day / f"part{p:03d}").mkdir()
+        target = repo / "archive" / "z-workbench" / "app.mjs"
+        target.parent.mkdir(parents=True)
+        target.write_text("export const Found = 1234;\n", encoding="utf-8")
+
+        priv_ctrl = self.base / "priv2"
+        priv_ctrl.mkdir(mode=0o700)
+        spool = self.base / "spool2"
+        reg = PrivateRootRegistry(priv_ctrl, allowed_roots=[spool])
+        reg.initialize()
+        cat = Catalog(
+            [Project("demo", "Demo", repo, repository_id=RepositoryRegistry.identity(repo))],
+            private_registry=reg,
+        )
+        sources = FileSources(cat)
+        disc = FileDiscovery(sources, lock=threading.RLock(), instance_id="r1-progress", max_entries=100)
+        actor = ExportActor(hashlib.sha256(b"r1-prog").hexdigest(), 10**12, 10**12)
+
+        # FileDiscovery must emit next_cursor even on 0-hit entry_limit pages and reach target!
+        found_paths = []
+        pages = 0
+        cur = ""
+        for _ in range(10):
+            pg = disc.find(actor, "demo", "main", directory="archive", name_pattern="*.mjs", cursor=cur)
+            pages += 1
+            found_paths.extend(f["path"] for f in pg["files"])
+            cur = pg["next_cursor"] or ""
+            if not cur:
+                self.assertTrue(pg["traversal_complete"])
+                break
+        self.assertGreater(pages, 1)
+        self.assertEqual(found_paths, ["archive/z-workbench/app.mjs"])
+
+        # Recursive list_files must likewise advance cleanly across 0-hit entry_limit pages!
+        from unittest.mock import patch
+        import peters_mcp.catalog as cat_mod
+        found_list = []
+        pages_list = 0
+        cur = ""
+        with patch.object(cat_mod, "MAX_DIRECTORY_ENTRIES", 100):
+            for _ in range(10):
+                pg = cat.list_files("demo", directory="archive", pattern="*.mjs", max_depth=5, cursor=cur)
+                pages_list += 1
+                found_list.extend(e["path"] for e in pg["entries"])
+                cur = pg["next_cursor"] or ""
+                if not cur:
+                    self.assertTrue(pg["traversal_complete"])
+                    break
+        self.assertGreater(pages_list, 1)
+        self.assertEqual(found_list, ["archive/z-workbench/app.mjs"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -652,14 +652,38 @@ def resolve_encoding_for_head(head: bytes, requested_encoding: str = "auto") -> 
     if b"\x00" in head or bad_control_ratio(head) > _CTRL_RATIO_LIMIT:
         raise AccessError("Binary content is not supported.", code="unsupported_format")
 
-    # Stage 3: Strict UTF-8 fast path (covers ~99.996% of text/code files).
-    if _is_valid_utf8_prefix(head):
-        return "utf-8", "utf-8", 0, False
-
-    # Stage 4: Reliable explicit encoding header in head[:512] (PEP 263 / XML / HTML).
+    # Stage 3: Reliable explicit encoding header in head[:512] (PEP 263 / XML / HTML).
+    # Checked BEFORE defaulting pure-ASCII prefixes to UTF-8 so a cp1252/latin-1/gb18030
+    # file with >8 KiB of leading ASCII comments still honors its explicit declaration.
     declared = detect_declared_encoding(head)
     if declared is not None:
+        if declared == "utf-8":
+            if not _is_valid_utf8_prefix(head):
+                raise AccessError(
+                    "File declares UTF-8 encoding but contains invalid UTF-8 bytes.",
+                    code="unsupported_encoding",
+                )
+            return "utf-8", "declared_header", 0, False
+        sample = head
+        decoded_decl = None
+        for trim in range(0, min(4, len(sample) + 1)):
+            cand = sample[:-trim] if trim else sample
+            try:
+                decoded_decl = cand.decode(declared)
+                break
+            except UnicodeDecodeError:
+                continue
+        if decoded_decl is None:
+            raise AccessError(
+                f"File declares {declared} encoding but contains invalid encoded bytes.",
+                code="unsupported_encoding",
+            )
+        _validate_decoded_text_controls(decoded_decl)
         return declared, "declared_header", 0, False
+
+    # Stage 4: Strict UTF-8 fast path (covers ~99.996% of undeclared text/code files).
+    if _is_valid_utf8_prefix(head):
+        return "utf-8", "utf-8", 0, False
 
     # Stage 5: Honest fail — NO heuristic GB18030 / CP1252 guessing.
     raise AccessError(
@@ -834,12 +858,12 @@ def _align_utf16_window(buf: bytes, codec: str) -> bytes:
     return aligned
 
 
-def _align_utf8_start_at(fd: int, byte_offset: int, buf: bytes) -> int:
+def _align_utf8_start_at(fd: int, byte_offset: int, buf: bytes, *, pread_fn=os.pread) -> int:
     """Return number of leading continuation bytes (0..3) to skip at `byte_offset` ONLY if splitting a valid sequence."""
     if byte_offset <= 0 or not buf or not (0x80 <= buf[0] <= 0xBF):
         return 0
     peek_start = max(0, byte_offset - 3)
-    prev = os.pread(fd, byte_offset - peek_start, peek_start)
+    prev = pread_fn(fd, byte_offset - peek_start, peek_start)
     # Find nearest lead byte within 1..3 bytes before byte_offset.
     for back in range(1, len(prev) + 1):
         lead = prev[-back]
@@ -857,6 +881,44 @@ def _align_utf8_start_at(fd: int, byte_offset: int, buf: bytes) -> int:
         if not (0x80 <= lead <= 0xBF):
             return 0
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 2b-ii. Canonical Universal Newline Semantics (\r\n, \n, \r ONLY — never U+2028/VT/FF)
+# ---------------------------------------------------------------------------
+
+_UNIVERSAL_LINE_KEEP_RE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+_UNIVERSAL_NL_RE = re.compile(r"\r\n|\r|\n")
+
+
+def split_universal_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split `text` strictly on CR-LF, LF, or CR (never U+2028/U+2029/VT/FF/NEL)."""
+    if not text:
+        return []
+    if keepends:
+        return _UNIVERSAL_LINE_KEEP_RE.findall(text)
+    out: list[str] = []
+    for seg in _UNIVERSAL_LINE_KEEP_RE.findall(text):
+        if seg.endswith("\r\n"):
+            out.append(seg[:-2])
+        elif seg.endswith(("\n", "\r")):
+            out.append(seg[:-1])
+        else:
+            out.append(seg)
+    return out
+
+
+def count_universal_newlines(text: str) -> int:
+    """Count universal line breaks (`\\r\\n`, `\\n`, or standalone `\\r`) in `text`."""
+    if not text:
+        return 0
+    if "\r" not in text:
+        return text.count("\n")
+    return len(_UNIVERSAL_NL_RE.findall(text))
+
+
+def _utf8_len_fast(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -961,6 +1023,8 @@ def read_fd_bounded(
     encoding: str = "auto",
     expected_sha256: str = "",
     expected_fingerprint: str = "",
+    max_raw_bytes_budget: int | None = None,
+    raw_bytes_counter: list[int] | None = None,
 ) -> dict:
     """Read text/outline from an already-opened O_NOFOLLOW regular single-link FD with O(window) RAM.
 
@@ -1023,8 +1087,25 @@ def read_fd_bounded(
         if byte_offset > size:
             raise AccessError("[invalid_arguments] byte_offset is beyond the end of the file.", code="invalid_arguments")
 
+    local_io = 0
+
+    def _pread_budgeted(target_fd: int, nbytes: int, off: int) -> bytes:
+        nonlocal local_io
+        if nbytes <= 0:
+            return b""
+        if max_raw_bytes_budget is not None and local_io + nbytes > max_raw_bytes_budget:
+            raise AccessError(
+                "[batch_budget_exhausted] Cumulative batch I/O budget exceeded.",
+                code="batch_budget_exhausted",
+            )
+        chunk = os.pread(target_fd, nbytes, off)
+        local_io += len(chunk)
+        if raw_bytes_counter is not None:
+            raw_bytes_counter[0] += len(chunk)
+        return chunk
+
     # Mandatory byte-0 head sniff (BEFORE any tail/mid-file read!).
-    head_8k = os.pread(fd, min(8192, size), 0) if size > 0 else b""
+    head_8k = _pread_budgeted(fd, min(8192, size), 0) if size > 0 else b""
     codec, encoding_basis, bom_len, is_lossy = resolve_encoding_for_head(head_8k, encoding)
     display_encoding = "utf-8-replace" if is_lossy else codec
 
@@ -1038,6 +1119,7 @@ def read_fd_bounded(
             start_line=start_line, end_line=end_line, tail_lines=tail_lines,
             byte_offset=byte_offset, expected_sha256=expected_sha256,
             expected_fingerprint=expected_fingerprint,
+            pread_fn=_pread_budgeted,
         )
 
     # Branch B: > 8 MiB up to 512 MiB (bounded windowed path, O(256 KiB) RAM).
@@ -1061,6 +1143,7 @@ def read_fd_bounded(
         limit=limit, start_line=start_line, end_line=end_line,
         tail_lines=tail_lines, byte_offset=byte_offset,
         expected_fingerprint=expected_fingerprint,
+        pread_fn=_pread_budgeted,
     )
 
 
@@ -1084,17 +1167,18 @@ def _read_full_hash_streaming(
     byte_offset: int,
     expected_sha256: str,
     expected_fingerprint: str,
+    pread_fn=os.pread,
 ) -> dict:
     """Stream `<= 8 MiB` file in 64 KiB chunks: exact full raw SHA-256 + bounded RAM decoding."""
     size = before.st_size
     hasher = hashlib.sha256()
     raw_codec = "utf-8" if codec == "utf-8-sig" else codec
     is_wide = codec.startswith(("utf-16", "utf-32"))
+    is_utf8_exact = (codec in ("utf-8", "utf-8-sig")) and not is_lossy
     inc_decoder = codecs.getincrementaldecoder(raw_codec)(errors="replace" if is_lossy else "strict")
 
     total_chars = 0
-    total_lines = 0
-    last_char = ""
+    total_lines_count = 0
     replacement_count = 0
 
     # State per mode
@@ -1102,12 +1186,24 @@ def _read_full_hash_streaming(
     collected_chars = 0
     first_line = 1
     last_line = 1
+    first_emitted_char_offset = 0
+    first_emitted_byte_offset: int | None = None
+    last_line_truncated = False
     newlines_before_start = 0
+    prev_auto_cr = False
+    prev_before_cr = False
+    prev_total_cr = False
 
-    # For lines / tail / outline modes: bounded line assembly
+    # For lines / tail / outline modes: bounded universal-newline line assembly
     line_buf = ""
+    line_full_len = 0
+    line_start_char = 0
+    line_start_byte = bom_len
+    running_utf8_bytes = bom_len
+    pending_cr = False
     current_lineno = 0
-    tail_deque: deque[tuple[int, str]] = deque(maxlen=max(1, tail_lines)) if eff_mode == "tail" else deque()
+    # tail_deque items: (lineno, tail_slice, full_line_len, line_start_char)
+    tail_deque: deque[tuple[int, str, int, int]] = deque(maxlen=max(1, tail_lines)) if eff_mode == "tail" else deque()
     outline_pat = outline_pattern_for_path(rel_path) if eff_mode == "outline" else None
     outline_matched = 0
     outline_truncated = False
@@ -1116,31 +1212,35 @@ def _read_full_hash_streaming(
     byte_mode_window = bytearray()
     byte_mode_start = byte_offset
 
-    # Stream using os.pread (never mutates shared FD cursor)
+    # Stream using pread_fn (reuse head_8k for the first <=8 KiB to avoid double-reading!)
     pos = 0
     bytes_read = 0
     seen_bom_skip = bom_len
     tail_8k_buf = b""
     bad_ctrl_checked = 0
 
-    def _consume_line(lineno: int, line_text: str) -> None:
-        nonlocal collected_chars, first_line, last_line, outline_matched, outline_truncated
+    def _consume_line(lineno: int, line_piece: str, full_len: int, l_start_char: int, l_start_byte: int) -> None:
+        nonlocal collected_chars, first_line, last_line, first_emitted_char_offset, first_emitted_byte_offset
+        nonlocal last_line_truncated, outline_matched, outline_truncated
         if eff_mode == "lines":
             if lineno >= start_line and (end_line == 0 or lineno <= end_line):
-                if collected_chars == 0:
-                    first_line = lineno
                 rem = limit - collected_chars
                 if rem > 0:
-                    piece = line_text[:rem]
-                    collected.append(piece)
-                    collected_chars += len(piece)
+                    if collected_chars == 0:
+                        first_line = lineno
+                        first_emitted_char_offset = l_start_char
+                        first_emitted_byte_offset = l_start_byte if is_utf8_exact else None
+                    emit = line_piece[:rem]
+                    collected.append(emit)
+                    collected_chars += len(emit)
                     last_line = lineno
+                    last_line_truncated = len(emit) < full_len
         elif eff_mode == "tail":
-            # Keep bounded line length in deque so a single 8 MiB line doesn't keep full copy unnecessarily.
-            tail_deque.append((lineno, line_text[-(limit + 1):] if len(line_text) > limit + 1 else line_text))
+            kept = line_piece[-limit:] if len(line_piece) > limit else line_piece
+            tail_deque.append((lineno, kept, full_len, l_start_char))
         elif eff_mode == "outline":
-            stripped = line_text.rstrip("\r\n")
-            if len(stripped) <= 400 and outline_pat.match(stripped):
+            stripped = line_piece.rstrip("\r\n")
+            if full_len <= 400 and outline_pat.match(stripped):
                 entry = f"L{lineno}: {stripped[:240]}"
                 added = len(entry) + (1 if collected else 0)
                 if collected_chars + added <= limit:
@@ -1150,8 +1250,120 @@ def _read_full_hash_streaming(
                 else:
                     outline_truncated = True
 
+    def _append_line_seg(seg: str, *, active_line: bool) -> None:
+        nonlocal line_buf, line_full_len, running_utf8_bytes
+        if not seg:
+            return
+        line_full_len += len(seg)
+        if is_utf8_exact:
+            running_utf8_bytes += _utf8_len_fast(seg)
+        if eff_mode == "outline":
+            if len(line_buf) <= 410:
+                line_buf += seg[: 420 - len(line_buf)]
+        elif eff_mode == "tail":
+            if len(seg) >= limit:
+                line_buf = seg[-limit:]
+            else:
+                line_buf = (line_buf + seg)[-limit:]
+        elif active_line:
+            if len(line_buf) < limit:
+                line_buf += seg[: limit - len(line_buf)]
+
+    def _emit_current_line(next_start_char: int) -> None:
+        nonlocal line_buf, line_full_len, line_start_char, line_start_byte, current_lineno
+        current_lineno += 1
+        _consume_line(current_lineno, line_buf, line_full_len, line_start_char, line_start_byte)
+        line_buf = ""
+        line_full_len = 0
+        line_start_char = next_start_char
+        line_start_byte = running_utf8_bytes
+
+    def _feed_piece(piece: str, *, piece_start_char: int, is_final: bool = False) -> None:
+        nonlocal total_lines_count, newlines_before_start, prev_auto_cr, prev_before_cr, prev_total_cr
+        nonlocal pending_cr
+        if eff_mode in ("auto", "head"):
+            if piece:
+                req_start = 0 if eff_mode == "head" else offset
+                req_end = req_start + limit
+                if piece_start_char < req_start:
+                    before_end = min(len(piece), req_start - piece_start_char)
+                    bseg = piece[:before_end]
+                    if prev_before_cr and bseg.startswith("\n"):
+                        newlines_before_start += count_universal_newlines(bseg[1:])
+                    else:
+                        newlines_before_start += count_universal_newlines(bseg)
+                    prev_before_cr = bseg.endswith("\r")
+                ov_s = max(piece_start_char, req_start)
+                ov_e = min(piece_start_char + len(piece), req_end)
+                if ov_e > ov_s:
+                    seg = piece[ov_s - piece_start_char : ov_e - piece_start_char]
+                    collected.append(seg)
+                if prev_total_cr and piece.startswith("\n"):
+                    total_lines_count += count_universal_newlines(piece[1:])
+                else:
+                    total_lines_count += count_universal_newlines(piece)
+                prev_total_cr = piece.endswith("\r")
+            return
+
+        if eff_mode not in ("lines", "tail", "outline"):
+            if piece:
+                if prev_total_cr and piece.startswith("\n"):
+                    total_lines_count += count_universal_newlines(piece[1:])
+                else:
+                    total_lines_count += count_universal_newlines(piece)
+                prev_total_cr = piece.endswith("\r")
+            return
+
+        # Universal-newline streaming state machine for lines / tail / outline.
+        idx = 0
+        plen = len(piece)
+        if pending_cr:
+            pending_cr = False
+            next_lineno = current_lineno + 1
+            active = (eff_mode != "lines") or (next_lineno >= start_line and (end_line == 0 or next_lineno <= end_line))
+            if plen > 0 and piece[0] == "\n":
+                _append_line_seg("\r\n", active_line=active)
+                _emit_current_line(piece_start_char + 1)
+                idx = 1
+            else:
+                _append_line_seg("\r", active_line=active)
+                _emit_current_line(piece_start_char)
+
+        while idx < plen:
+            next_lineno = current_lineno + 1
+            active = (eff_mode != "lines") or (next_lineno >= start_line and (end_line == 0 or next_lineno <= end_line))
+            m = _UNIVERSAL_NL_RE.search(piece, idx)
+            if m is None:
+                _append_line_seg(piece[idx:], active_line=active)
+                break
+            nl_start, nl_end = m.start(), m.end()
+            if nl_start > idx:
+                _append_line_seg(piece[idx:nl_start], active_line=active)
+            br = piece[nl_start:nl_end]
+            if br == "\r" and nl_end == plen and not is_final:
+                # Hold trailing CR across chunk boundary to check for LF at byte 0 of next chunk.
+                pending_cr = True
+                break
+            _append_line_seg(br, active_line=active)
+            _emit_current_line(piece_start_char + nl_end)
+            idx = nl_end
+
+        if is_final:
+            next_lineno = current_lineno + 1
+            active = (eff_mode != "lines") or (next_lineno >= start_line and (end_line == 0 or next_lineno <= end_line))
+            if pending_cr:
+                pending_cr = False
+                _append_line_seg("\r", active_line=active)
+                _emit_current_line(piece_start_char + plen)
+            elif line_full_len > 0:
+                _emit_current_line(piece_start_char + plen)
+
+    last_char = ""
     while pos < size:
-        chunk = os.pread(fd, min(65536, size - pos), pos)
+        if pos == 0 and head_8k:
+            chunk = head_8k
+        else:
+            chunk = pread_fn(fd, min(65536, size - pos), pos)
         if not chunk:
             break
         chunk_start = pos
@@ -1161,11 +1373,9 @@ def _read_full_hash_streaming(
         if pos >= size - 8192:
             tail_8k_buf = (tail_8k_buf + chunk)[-8192:]
 
-        # Binary check on non-wide streams
         if not is_wide and b"\x00" in chunk:
             raise AccessError("[unsupported_format] Binary content is not supported.", code="unsupported_format")
 
-        # For byte_offset mode, slice raw bytes around byte_mode_start (up to WINDOW_MAX_BYTES)
         if eff_mode == "bytes":
             win_end = byte_mode_start + WINDOW_MAX_BYTES
             ov_s = max(chunk_start, byte_mode_start)
@@ -1203,60 +1413,10 @@ def _read_full_hash_streaming(
         piece_start_char = total_chars
         total_chars += len(piece)
         last_char = piece[-1]
+        _feed_piece(piece, piece_start_char=piece_start_char, is_final=False)
 
-        if eff_mode in ("auto", "head"):
-            req_start = 0 if eff_mode == "head" else offset
-            req_end = req_start + limit
-            if piece_start_char < req_start:
-                before_end = min(len(piece), req_start - piece_start_char)
-                newlines_before_start += piece.count("\n", 0, before_end)
-            ov_s = max(piece_start_char, req_start)
-            ov_e = min(total_chars, req_end)
-            if ov_e > ov_s:
-                seg = piece[ov_s - piece_start_char : ov_e - piece_start_char]
-                collected.append(seg)
-                collected_chars += len(seg)
-            total_lines += piece.count("\n")
-        elif eff_mode in ("lines", "tail", "outline"):
-            total_lines += piece.count("\n")
-            start_idx = 0
-            while True:
-                nl = piece.find("\n", start_idx)
-                if nl < 0:
-                    rem_seg = piece[start_idx:]
-                    # Bound line_buf memory for minified multi-MB single-line files!
-                    if eff_mode == "outline":
-                        if len(line_buf) <= 410:
-                            line_buf += rem_seg[: 420 - len(line_buf)]
-                    elif eff_mode == "tail":
-                        line_buf = (line_buf + rem_seg)[-(limit + 1):]
-                    else:
-                        # lines mode: only keep up to limit+1 chars of active target line
-                        if current_lineno + 1 >= start_line and (end_line == 0 or current_lineno + 1 <= end_line):
-                            if len(line_buf) <= limit:
-                                line_buf += rem_seg[: (limit + 1) - len(line_buf)]
-                    break
-                current_lineno += 1
-                seg_end = nl + 1
-                if eff_mode == "outline":
-                    full_line = (line_buf + piece[start_idx:seg_end]) if len(line_buf) <= 410 else line_buf
-                elif eff_mode == "tail":
-                    full_line = (line_buf + piece[start_idx:seg_end])[-(limit + 1):]
-                else:
-                    if current_lineno >= start_line and (end_line == 0 or current_lineno <= end_line):
-                        full_line = line_buf + piece[start_idx : min(seg_end, start_idx + max(0, (limit + 1) - len(line_buf)))]
-                    else:
-                        full_line = ""
-                line_buf = ""
-                _consume_line(current_lineno, full_line)
-                start_idx = seg_end
-        else:
-            total_lines += piece.count("\n")
-
-    # Flush final decoder state on empty/final chunk
-    if size == 0:
-        pass
-    else:
+    # Flush final decoder state on non-empty file
+    if size > 0:
         try:
             tail_piece = inc_decoder.decode(b"", final=True)
         except UnicodeDecodeError as exc:
@@ -1265,24 +1425,22 @@ def _read_full_hash_streaming(
                 code="unsupported_encoding",
             ) from exc
         if tail_piece:
+            if is_lossy:
+                replacement_count += tail_piece.count("\ufffd")
+            piece_start_char = total_chars
             total_chars += len(tail_piece)
             last_char = tail_piece[-1]
-            if eff_mode in ("auto", "head"):
-                req_start = 0 if eff_mode == "head" else offset
-                if total_chars - len(tail_piece) < req_start + limit and total_chars > req_start:
-                    collected.append(tail_piece[: max(0, req_start + limit - (total_chars - len(tail_piece)))])
-            elif eff_mode in ("lines", "tail", "outline"):
-                line_buf += tail_piece
+            _feed_piece(tail_piece, piece_start_char=piece_start_char, is_final=True)
+        else:
+            _feed_piece("", piece_start_char=total_chars, is_final=True)
 
-    if eff_mode in ("lines", "tail", "outline") and line_buf:
-        current_lineno += 1
-        _consume_line(current_lineno, line_buf)
-
-    # Line count convention: empty file = 0 lines; non-empty without trailing \n adds 1 line.
+    # Line count convention: empty file = 0 lines; non-empty without trailing CR/LF adds 1 line.
     if total_chars == 0:
         total_lines_final = 0
+    elif eff_mode in ("lines", "tail", "outline"):
+        total_lines_final = current_lineno
     else:
-        total_lines_final = total_lines + (0 if last_char == "\n" else 1)
+        total_lines_final = total_lines_count + (0 if last_char in ("\n", "\r") else 1)
 
     after = os.fstat(fd)
     _check_stat_unchanged(before, after)
@@ -1319,7 +1477,8 @@ def _read_full_hash_streaming(
         text = "".join(collected)
         end_pos = req_start + len(text)
         first_ln = newlines_before_start + 1 if total_chars > 0 else 1
-        last_ln = first_ln + text.count("\n") - (1 if text.endswith("\n") and text else 0)
+        nl_in_text = count_universal_newlines(text)
+        last_ln = first_ln + nl_in_text - (1 if text and text.endswith(("\n", "\r")) else 0)
         return {
             **meta,
             "offset": req_start,
@@ -1337,49 +1496,93 @@ def _read_full_hash_streaming(
                 "last_line": start_line - 1,
                 "text": "",
                 "next_start_line": None,
+                "next_offset": None,
+                "next_byte_offset": None,
+                "truncated": False,
                 "truncated_line": False,
             }
         text = "".join(collected)
-        hit_char_cap = len(text) >= limit and (
-            (end_line == 0 and last_line < total_lines_final)
-            or (end_line > 0 and last_line < min(end_line, total_lines_final))
-            or (text and not text.endswith("\n") and last_line <= total_lines_final)
+        has_more_lines_after = bool(
+            text and last_line < total_lines_final and (end_line == 0 or last_line < end_line)
         )
-        next_ln = (last_line + 1) if (last_line < total_lines_final and (end_line == 0 or last_line < end_line)) else None
-        return {
+        end_char_offset = first_emitted_char_offset + len(text) if text else 0
+        if last_line_truncated:
+            next_ln = None
+            next_off = end_char_offset if end_char_offset < total_chars else None
+            next_byte_off = (
+                (first_emitted_byte_offset + _utf8_len_fast(text))
+                if (first_emitted_byte_offset is not None and end_char_offset < total_chars)
+                else None
+            )
+            following_ln = (last_line + 1) if has_more_lines_after else None
+        else:
+            next_ln = (last_line + 1) if has_more_lines_after else None
+            next_off = end_char_offset if (has_more_lines_after and end_char_offset < total_chars) else None
+            next_byte_off = (
+                (first_emitted_byte_offset + _utf8_len_fast(text))
+                if (has_more_lines_after and first_emitted_byte_offset is not None and end_char_offset < total_chars)
+                else None
+            )
+            following_ln = None
+        out_lines = {
             **meta,
+            "offset": first_emitted_char_offset if text else 0,
             "first_line": first_line if text else start_line,
             "last_line": last_line if text else start_line,
             "text": text,
             "next_start_line": next_ln,
-            "truncated_line": bool(hit_char_cap and text and not text.endswith("\n")),
+            "next_offset": next_off,
+            "next_byte_offset": next_byte_off,
+            "truncated": bool(last_line_truncated or has_more_lines_after),
+            "truncated_line": bool(last_line_truncated),
         }
+        if following_ln is not None:
+            out_lines["following_line"] = following_ln
+        return out_lines
 
     if eff_mode == "tail":
         joined_parts: list[str] = []
         used = 0
         chosen_first = total_lines_final + 1
         chosen_last = total_lines_final
-        for ln, ltxt in reversed(tail_deque):
+        tail_truncated = False
+        tail_line_truncated = False
+        chosen_start_char = total_chars
+        deque_items = list(reversed(tail_deque))
+        for idx_t, (ln, ltxt, full_len, l_start_char) in enumerate(deque_items):
             if used >= limit:
+                tail_truncated = True
                 break
             rem = limit - used
             if len(ltxt) <= rem:
                 joined_parts.append(ltxt)
                 used += len(ltxt)
                 chosen_first = ln
+                chosen_start_char = l_start_char + (full_len - len(ltxt))
+                if len(ltxt) < full_len:
+                    tail_line_truncated = True
+                    tail_truncated = True
+                    if idx_t + 1 < len(deque_items):
+                        break
             else:
-                joined_parts.append(ltxt[-rem:])
+                sliced = ltxt[-rem:]
+                joined_parts.append(sliced)
                 used += rem
                 chosen_first = ln
+                chosen_start_char = l_start_char + (full_len - rem)
+                tail_line_truncated = True
+                tail_truncated = True
                 break
         joined_parts.reverse()
         text = "".join(joined_parts)
         return {
             **meta,
+            "offset": chosen_start_char if text else total_chars,
             "first_line": chosen_first if text else max(1, total_lines_final),
             "last_line": chosen_last if text else total_lines_final,
             "text": text,
+            "truncated": tail_truncated,
+            "truncated_line": tail_line_truncated,
             "next_offset": None,
         }
 
@@ -1411,7 +1614,7 @@ def _read_full_hash_streaming(
         raw_slice = raw_slice[bom_len:]
         actual_start = bom_len
     elif is_utf8_family and actual_start > 0:
-        skip = _align_utf8_start_at(fd, actual_start, raw_slice)
+        skip = _align_utf8_start_at(fd, actual_start, raw_slice, pread_fn=pread_fn)
         raw_slice = raw_slice[skip:]
         actual_start += skip
     at_eof = actual_start + len(raw_slice) >= size
@@ -1426,6 +1629,9 @@ def _read_full_hash_streaming(
         "next_byte_offset": end_byte if end_byte < size else None,
         **({"replacement_count": win_reps} if is_lossy else {}),
     }
+
+
+_BYTES_UNIVERSAL_NL_RE = re.compile(rb"\r\n|\r|\n")
 
 
 def _read_large_windowed(
@@ -1446,6 +1652,7 @@ def _read_large_windowed(
     tail_lines: int,
     byte_offset: int,
     expected_fingerprint: str,
+    pread_fn=os.pread,
 ) -> dict:
     """Bounded O(256 KiB) RAM windowed reader for > 8 MiB up to 512 MiB text files."""
     size = before.st_size
@@ -1460,6 +1667,7 @@ def _read_large_windowed(
             code="unsupported_seek",
         )
 
+    truncated = False
     truncated_line = False
     first_line: int | None = None
     last_line: int | None = None
@@ -1476,12 +1684,12 @@ def _read_large_windowed(
         req_byte = 0 if eff_mode == "head" else byte_offset
         if req_byte == 0 and bom_len > 0:
             req_byte = bom_len
-        raw_win = os.pread(fd, min(WINDOW_MAX_BYTES, max(0, size - req_byte)), req_byte)
+        raw_win = pread_fn(fd, min(WINDOW_MAX_BYTES, max(0, size - req_byte)), req_byte)
         if not codec.startswith(("utf-16", "utf-32")) and b"\x00" in raw_win:
             raise AccessError("[unsupported_format] Binary content is not supported.", code="unsupported_format")
         actual_start = req_byte
         if is_utf8 and actual_start > 0:
-            skip = _align_utf8_start_at(fd, actual_start, raw_win)
+            skip = _align_utf8_start_at(fd, actual_start, raw_win, pread_fn=pread_fn)
             raw_win = raw_win[skip:]
             actual_start += skip
         at_eof = actual_start + len(raw_win) >= size
@@ -1489,27 +1697,37 @@ def _read_large_windowed(
         raw_consumed = raw_win[:consumed]
         end_byte = actual_start + consumed
         next_byte_offset = end_byte if end_byte < size else None
+        truncated = end_byte < size
         if actual_start <= bom_len:
             first_line = 1
-            last_line = 1 + text.count("\n") - (1 if text.endswith("\n") and text else 0)
+            last_line = 1 + count_universal_newlines(text) - (1 if text and text.endswith(("\n", "\r")) else 0)
 
     elif eff_mode == "tail":
         read_start = max(bom_len, size - WINDOW_MAX_BYTES)
-        raw_win = os.pread(fd, size - read_start, read_start)
+        # Read 1 preceding byte when read_start > bom_len to know whether window starts mid-line.
+        probe_start = max(bom_len, read_start - 1) if read_start > bom_len else read_start
+        probe_buf = pread_fn(fd, size - probe_start, probe_start)
+        prev_byte = probe_buf[:1] if probe_start < read_start else b""
+        raw_win = probe_buf[read_start - probe_start :]
         if b"\x00" in raw_win:
             raise AccessError("[unsupported_format] Binary content is not supported.", code="unsupported_format")
         tail_8k = raw_win[-8192:]
-        skip = _align_utf8_start_at(fd, read_start, raw_win) if read_start > bom_len else 0
+        skip = _align_utf8_start_at(fd, read_start, raw_win, pread_fn=pread_fn) if read_start > bom_len else 0
         win_start = read_start + skip
         win_slice = raw_win[skip:]
-        # Walk backwards by tail_lines newlines on raw bytes BEFORE decoding.
+        prev_is_nl = (prev_byte in (b"\n", b"\r")) if skip == 0 else (raw_win[skip - 1 : skip] in (b"\n", b"\r"))
+        # Walk backwards by tail_lines universal newlines (\r\n, \n, \r) on raw bytes BEFORE decoding.
         pos = len(win_slice)
-        if pos > 0 and win_slice[-1:] == b"\n":
+        if pos >= 2 and win_slice[pos - 2 : pos] == b"\r\n":
+            pos -= 2
+        elif pos >= 1 and win_slice[pos - 1 : pos] in (b"\n", b"\r"):
             pos -= 1
         found = 0
         cut = 0
         while found < tail_lines and pos > 0:
-            idx = win_slice.rfind(b"\n", 0, pos)
+            idx_lf = win_slice.rfind(b"\n", 0, pos)
+            idx_cr = win_slice.rfind(b"\r", 0, pos)
+            idx = max(idx_lf, idx_cr)
             if idx < 0:
                 cut = 0
                 break
@@ -1517,36 +1735,66 @@ def _read_large_windowed(
             if found == tail_lines:
                 cut = idx + 1
                 break
-            pos = idx
+            # If this was \r\n (idx == idx_lf and win_slice[idx-1] == '\r'), step before \r.
+            if idx == idx_lf and idx > 0 and win_slice[idx - 1 : idx] == b"\r":
+                pos = idx - 1
+            else:
+                pos = idx
         line_slice = win_slice[cut:]
         text, rel_start, rep_count = _decode_suffix_exact(line_slice, limit, is_lossy)
         actual_start = win_start + cut + rel_start
         raw_consumed = line_slice[rel_start:]
         end_byte = size
         next_byte_offset = None
+        window_cut_mid_line = (cut == 0 and win_start > bom_len and not prev_is_nl)
+        limit_cut_mid_line = rel_start > 0
+        truncated_line = bool(window_cut_mid_line or limit_cut_mid_line)
+        truncated = bool(truncated_line or (found < tail_lines and win_start > bom_len))
 
     elif eff_mode == "lines":
-        # Stream 64 KiB raw chunks counting b"\n" up to MAX_LINE_SCAN_BYTES.
+        # Stream 64 KiB raw chunks counting universal newlines up to MAX_LINE_SCAN_BYTES.
         cur_line = 1
         scan_pos = bom_len
         start_byte: int | None = bom_len if start_line <= 1 else None
         scan_limit = min(size, MAX_LINE_SCAN_BYTES)
+        pending_cr_b = False
         while start_byte is None and scan_pos < scan_limit:
-            chunk = os.pread(fd, min(65536, scan_limit - scan_pos), scan_pos)
+            chunk = pread_fn(fd, min(65536, scan_limit - scan_pos), scan_pos)
             if not chunk:
                 break
             if b"\x00" in chunk:
                 raise AccessError("[unsupported_format] Binary content is not supported.", code="unsupported_format")
-            nl_count = chunk.count(b"\n")
-            if cur_line + nl_count >= start_line:
-                need = start_line - cur_line
-                idx = -1
-                for _ in range(need):
-                    idx = chunk.find(b"\n", idx + 1)
-                start_byte = scan_pos + idx + 1
-                break
-            cur_line += nl_count
-            scan_pos += len(chunk)
+            search_off = 0
+            if pending_cr_b:
+                pending_cr_b = False
+                if chunk[:1] == b"\n":
+                    cur_line += 1
+                    search_off = 1
+                else:
+                    cur_line += 1
+                if cur_line >= start_line:
+                    start_byte = scan_pos + search_off
+                    break
+            idx = search_off
+            clen = len(chunk)
+            while idx < clen:
+                m = _BYTES_UNIVERSAL_NL_RE.search(chunk, idx)
+                if m is None:
+                    break
+                br = m.group(0)
+                if br == b"\r" and m.end() == clen and scan_pos + clen < size:
+                    pending_cr_b = True
+                    break
+                cur_line += 1
+                if cur_line >= start_line:
+                    start_byte = scan_pos + m.end()
+                    break
+                idx = m.end()
+            scan_pos += clen
+        if start_byte is None and pending_cr_b:
+            cur_line += 1
+            if cur_line >= start_line:
+                start_byte = scan_pos
         if start_byte is None:
             if scan_limit < size:
                 raise AccessError(
@@ -1562,40 +1810,56 @@ def _read_large_windowed(
             raw_consumed = b""
             text = ""
         else:
-            raw_win = os.pread(fd, min(WINDOW_MAX_BYTES, max(0, size - start_byte)), start_byte)
+            raw_win = pread_fn(fd, min(WINDOW_MAX_BYTES, max(0, size - start_byte)), start_byte)
             if b"\x00" in raw_win:
                 raise AccessError("[unsupported_format] Binary content is not supported.", code="unsupported_format")
-            # Cut raw_win at end_line if requested.
+            # Avoid splitting a \r\n pair right at the window boundary.
+            if raw_win.endswith(b"\r") and start_byte + len(raw_win) < size:
+                peek_lf = pread_fn(fd, 1, start_byte + len(raw_win))
+                if peek_lf == b"\n":
+                    raw_win = raw_win + b"\n"
             raw_target = raw_win
+            reached_end_line = False
             if end_line > 0:
                 want_lines = end_line - start_line + 1
-                idx = -1
+                idx = 0
                 lines_found = 0
+                cut_end = len(raw_win)
                 while lines_found < want_lines:
-                    nxt = raw_win.find(b"\n", idx + 1)
-                    if nxt < 0:
+                    m = _BYTES_UNIVERSAL_NL_RE.search(raw_win, idx)
+                    if m is None:
                         break
-                    idx = nxt
                     lines_found += 1
+                    cut_end = m.end()
+                    idx = m.end()
                 if lines_found == want_lines:
-                    raw_target = raw_win[: idx + 1]
+                    raw_target = raw_win[:cut_end]
+                    reached_end_line = True
             at_eof = start_byte + len(raw_target) >= size
             text, consumed, rep_count = _decode_prefix_exact(raw_target, raw_codec, limit, is_lossy, at_eof=at_eof)
             actual_start = start_byte
             raw_consumed = raw_target[:consumed]
             end_byte = start_byte + consumed
             first_line = start_line
-            nl_in_text = text.count("\n")
-            last_line = start_line + nl_in_text - (1 if text.endswith("\n") and text else 0)
-            if text and not text.endswith("\n") and end_byte < size:
+            nl_in_text = count_universal_newlines(text)
+            last_line = start_line + nl_in_text - (1 if text and text.endswith(("\n", "\r")) else 0)
+            if text and not text.endswith(("\n", "\r")) and end_byte < size:
                 truncated_line = True
-            next_byte_offset = end_byte if end_byte < size else None
-            if end_byte < size and not truncated_line and (end_line == 0 or last_line < end_line):
+            elif text and text.endswith("\r") and end_byte < size:
+                # Check if \r was part of \r\n cut at limit
+                if consumed < len(raw_target) and raw_target[consumed : consumed + 1] == b"\n":
+                    truncated_line = True
+            has_more_requested = end_byte < size and (
+                truncated_line or (end_line == 0) or (not reached_end_line) or (last_line < end_line)
+            )
+            truncated = bool(truncated_line or has_more_requested)
+            next_byte_offset = end_byte if has_more_requested else None
+            if has_more_requested and not truncated_line:
                 next_start_line = last_line + 1
 
     # Read tail_8k strictly BEFORE after = os.fstat(fd) so TOCTOU covers the entire fingerprint!
     if tail_8k is None:
-        tail_8k = os.pread(fd, min(8192, size), max(0, size - 8192))
+        tail_8k = pread_fn(fd, min(8192, size), max(0, size - 8192))
 
     after = os.fstat(fd)
     _check_stat_unchanged(before, after)
@@ -1620,6 +1884,7 @@ def _read_large_windowed(
         "byte_offset": actual_start,
         "end_byte_offset": end_byte,
         "next_byte_offset": next_byte_offset,
+        "truncated": truncated,
         "truncated_line": truncated_line,
         "text": text,
     }
@@ -1900,16 +2165,23 @@ def order2_dir_key(rel_parts: tuple[str, ...]) -> tuple[tuple[int, str], ...]:
     return tuple((1, p) for p in rel_parts)
 
 
-def order2_dir_can_contain_after(dir_parts: tuple[str, ...], cursor_file_key: tuple[tuple[int, str], ...]) -> bool:
-    """Return True iff directory `dir_parts` can possibly contain any file strictly greater than `cursor_file_key`."""
-    if not cursor_file_key or not dir_parts:
+def order2_cursor_key(after_path: str, *, is_dir: bool = False) -> tuple[tuple[int, str], ...]:
+    """Build an Order-2 key for either a file path or a directory resume checkpoint."""
+    if not after_path:
+        return ()
+    parts = tuple(after_path.split("/"))
+    return order2_dir_key(parts) if is_dir else order2_file_key(parts)
+
+
+def order2_dir_can_contain_after(dir_parts: tuple[str, ...], cursor_key: tuple[tuple[int, str], ...]) -> bool:
+    """Return True iff directory `dir_parts` can possibly contain any entry >= `cursor_key`."""
+    if not cursor_key or not dir_parts:
         return True
     dkey = order2_dir_key(dir_parts)
     # Any item strictly inside dir_parts has prefix dkey followed by (0, name) or (1, subdir).
-    # Compare dkey against cursor_file_key[:len(dkey)]:
     # - if dkey < cursor_prefix: EVERY item in dir_parts is < cursor -> prune!
-    # - if dkey >= cursor_prefix: items in dir_parts may be > cursor -> descend!
-    return dkey >= cursor_file_key[: len(dkey)]
+    # - if dkey >= cursor_prefix: items in dir_parts (or dir_parts itself) may be >= cursor -> descend!
+    return dkey >= cursor_key[: len(dkey)]
 
 
 def encode_hmac_cursor(mac_key: bytes, namespace: str, payload: dict) -> str:
@@ -1950,6 +2222,7 @@ def walk_order2(
     *,
     start_parts: tuple[str, ...] = (),
     after_path: str = "",
+    after_is_dir: bool = False,
     include_after_path: bool = False,
     max_depth: int = 24,
     include_caches: bool = False,
@@ -1968,11 +2241,11 @@ def walk_order2(
     Events:
     - `('file', (rel_parts, rel_str, parent_fd, name, stat_info))`: caller may read/stat using `parent_fd`
       while valid during the current yield step (before moving to the next directory!).
-    - `('dir', (rel_parts, rel_str, depth, child_meta))`: emitted when entering/listing a directory (optional consumer use).
     - `('done', summary_dict)`: always emitted last with `entries_scanned`, `stopped_reason`, `skipped`,
-      `skipped_reasons`, `cache_directories_skipped`, `venv_directories_skipped`, `last_path`.
+      `skipped_reasons`, `cache_directories_skipped`, `venv_directories_skipped`, `last_path`,
+      `resume_path`, `resume_is_dir`, `resume_inclusive`.
     """
-    cursor_key = order2_file_key(tuple(after_path.split("/"))) if after_path else ()
+    cursor_key = order2_cursor_key(after_path, is_dir=after_is_dir) if after_path else ()
     start_time = monotonic()
     last_reval = start_time
     entries_scanned = 0
@@ -1982,11 +2255,26 @@ def walk_order2(
     venv_dirs_skipped = 0
     stopped: str | None = None
     last_visited_path = after_path
+    resume_path = ""
+    resume_is_dir = False
+    resume_inclusive = False
 
     def _note_skip(reason: str) -> None:
         nonlocal skipped
         skipped += 1
         skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+
+    def _can_advance_to(r_path: str, r_is_dir: bool, r_inclusive: bool) -> bool:
+        if not r_path:
+            return False
+        if not cursor_key:
+            return True
+        rkey = order2_cursor_key(r_path, is_dir=r_is_dir)
+        if rkey > cursor_key:
+            return True
+        if rkey == cursor_key and not include_after_path and r_inclusive:
+            return True
+        return False
 
     fd_cache = BoundedDirFDCache(root_fd, max_cached=max_cached_fds, close_fn=close_fn)
     # Stack holds `(rel_parts, depth, is_excluded_dir, carveout_children)`
@@ -2003,10 +2291,24 @@ def walk_order2(
             now = monotonic()
             if now - start_time >= max_seconds:
                 stopped = "time_limit"
+                if rel_parts:
+                    resume_path = "/".join(rel_parts)
+                    resume_is_dir = True
+                    resume_inclusive = True
+                break
+            if entries_scanned >= max_entries:
+                stopped = "entry_limit"
+                if rel_parts:
+                    resume_path = "/".join(rel_parts)
+                    resume_is_dir = True
+                    resume_inclusive = True
                 break
             if revalidate_fn is not None and now - last_reval >= revalidate_interval:
                 revalidate_fn()
                 last_reval = monotonic()
+
+            if rel_parts != start_parts:
+                entries_scanned += 1
 
             try:
                 dir_fd, close_dir = fd_cache.open_dir(rel_parts)
@@ -2024,20 +2326,44 @@ def walk_order2(
                     if guard.check_dir_fd_identity(dir_fd, d_info, guard.root.joinpath(*rel_parts)):
                         continue
 
-                # Enumerate directory entries in memory and CLOSE scandir BEFORE opening child FDs
-                # so peak FD usage stays strictly bounded (<= 8 FDs total).
-                raw_entries: list[tuple[str, bool, os.stat_result | None]] = []
-                names_lower: set[str] = set()
+                # Enumerate directory names in memory and CLOSE scandir BEFORE opening child FDs
+                # or calling lazy per-file stat(), keeping peak FD usage <= 8 and avoiding
+                # wasted lstat() syscalls on entries skipped by cursors or past page limits.
+                cand_files: list[tuple[str, os.stat_result | None]] = []
+                cand_dirs: list[tuple[str, os.stat_result | None]] = []
                 if is_exc_dir:
                     # Only probe explicitly carved-out child names; never enumerate excluded directory.
+                    if rel_parts != start_parts and _exists_at(dir_fd, ".git"):
+                        _note_skip("repository_boundary")
+                        continue
+                    if is_browser_profile_dir(dir_fd):
+                        if rel_parts == start_parts:
+                            raise AccessError("[sensitive_source] Browser profile state is excluded.",
+                                              code="sensitive_source")
+                        continue
                     for cname in sorted(carveouts):
+                        if any(ord(c) < 32 or ord(c) == 127 for c in cname) or "/" in cname or "\\" in cname:
+                            continue
                         try:
                             st = os.stat(cname, dir_fd=dir_fd, follow_symlinks=False)
                         except OSError:
                             continue
-                        raw_entries.append((cname, stat.S_ISDIR(st.st_mode), st))
-                        names_lower.add(cname.casefold())
+                        is_d = stat.S_ISDIR(st.st_mode)
+                        if cursor_key:
+                            cparts = (*rel_parts, cname)
+                            if is_d:
+                                if not order2_dir_can_contain_after(cparts, cursor_key):
+                                    continue
+                            else:
+                                fkey = order2_file_key(cparts)
+                                if (fkey < cursor_key) if include_after_path else (fkey <= cursor_key):
+                                    continue
+                        if is_d:
+                            cand_dirs.append((cname, st))
+                        else:
+                            cand_files.append((cname, st))
                 else:
+                    names_lower: set[str] = set()
                     try:
                         with os.scandir(dir_fd) as scan:
                             for entry in scan:
@@ -2047,7 +2373,6 @@ def walk_order2(
                                     is_d = entry.is_dir(follow_symlinks=False)
                                 except OSError:
                                     is_d = False
-                                # Skip entries strictly before cursor BEFORE stat()ing them!
                                 if cursor_key:
                                     cparts = (*rel_parts, name)
                                     if is_d:
@@ -2057,11 +2382,10 @@ def walk_order2(
                                         fkey = order2_file_key(cparts)
                                         if (fkey < cursor_key) if include_after_path else (fkey <= cursor_key):
                                             continue
-                                try:
-                                    st = entry.stat(follow_symlinks=False)
-                                except OSError:
-                                    st = None
-                                raw_entries.append((name, is_d, st))
+                                if is_d:
+                                    cand_dirs.append((name, None))
+                                else:
+                                    cand_files.append((name, None))
                     except OSError:
                         if rel_parts == start_parts:
                             raise AccessError("[source_unavailable] Directory cannot be enumerated.",
@@ -2071,11 +2395,9 @@ def walk_order2(
 
                     # Zero-syscall structural checks on the in-memory directory listing!
                     if rel_parts != start_parts and ".git" in names_lower:
-                        # Nested repository boundary — skip entire subtree cleanly.
                         _note_skip("repository_boundary")
                         continue
                     if is_browser_profile_names(names_lower):
-                        # Browser user-data / profile directory — hard sensitive exclusion.
                         if rel_parts == start_parts:
                             raise AccessError("[sensitive_source] Browser profile state is excluded.",
                                               code="sensitive_source")
@@ -2087,19 +2409,25 @@ def walk_order2(
                             _note_skip("dependency_cache")
                         continue
 
-                raw_entries.sort(key=lambda item: item[0])
+                cand_files.sort(key=lambda item: item[0])
+                cand_dirs.sort(key=lambda item: item[0])
                 folded_parent = (*guard.root_folded, *(fold_component(p) for p in rel_parts))
 
-                files_in_dir: list[tuple[str, tuple[str, ...], str, os.stat_result]] = []
-                subdirs_in_dir: list[tuple[tuple[str, ...], int, bool, tuple[str, ...]]] = []
-
-                for name, _is_d, st in raw_entries:
+                # Phase 1: Lazily validate, stat, and yield files in this directory BEFORE
+                # descending into subdirectories (exact Order-2, including carved-out files!).
+                for name, pre_st in cand_files:
                     now = monotonic()
                     if now - start_time >= max_seconds:
                         stopped = "time_limit"
+                        resume_path = "/".join((*rel_parts, name))
+                        resume_is_dir = False
+                        resume_inclusive = True
                         break
                     if entries_scanned >= max_entries:
                         stopped = "entry_limit"
+                        resume_path = "/".join((*rel_parts, name))
+                        resume_is_dir = False
+                        resume_inclusive = True
                         break
                     if revalidate_fn is not None and now - last_reval >= revalidate_interval:
                         revalidate_fn()
@@ -2108,24 +2436,50 @@ def walk_order2(
                     if any(ord(c) < 32 or ord(c) == 127 for c in name) or "/" in name or "\\" in name:
                         continue
                     child_parts = (*rel_parts, name)
-                    child_lower = fold_component(name)
-                    if is_sensitive_step(folded_parent, child_lower):
+                    if is_sensitive_step(folded_parent, fold_component(name)):
                         continue
                     if guard.is_protected_rel(child_parts):
                         continue
-                    child_exc, child_carve = guard.is_excluded(child_parts)
-                    if child_exc and not child_carve:
+                    child_exc, _child_carve = guard.is_excluded(child_parts)
+                    if child_exc:
                         continue
 
                     entries_scanned += 1
+                    st = pre_st
                     if st is None:
-                        _note_skip("unavailable")
-                        continue
+                        try:
+                            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                        except OSError:
+                            _note_skip("unavailable")
+                            continue
 
-                    mode_bits = st.st_mode
-                    if stat.S_ISDIR(mode_bits):
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                        rel_str = "/".join(child_parts)
+                        last_visited_path = rel_str
+                        stop_req = yield ("file", (child_parts, rel_str, dir_fd, name, st))
+                        if stop_req:
+                            stopped = stop_req
+                            break
+                    else:
+                        _note_skip("special_or_linked")
+
+                # Phase 2: Filter and push subdirectories onto stack in reverse sorted order.
+                # Subdirs are counted against `max_entries` when popped so even huge flat subdir
+                # fan-outs make strict forward progress across pages via directory resume cursors.
+                if stopped is None and cand_dirs:
+                    subdirs_in_dir: list[tuple[tuple[str, ...], int, bool, tuple[str, ...]]] = []
+                    for name, _pre_st in cand_dirs:
+                        if any(ord(c) < 32 or ord(c) == 127 for c in name) or "/" in name or "\\" in name:
+                            continue
+                        child_parts = (*rel_parts, name)
+                        if is_sensitive_step(folded_parent, fold_component(name)):
+                            continue
+                        if guard.is_protected_rel(child_parts):
+                            continue
+                        child_exc, child_carve = guard.is_excluded(child_parts)
+                        if child_exc and not child_carve:
+                            continue
                         if child_exc:
-                            # Excluded dir with explicit !carveout child beneath it.
                             if depth < max_depth:
                                 subdirs_in_dir.append((child_parts, depth + 1, True, child_carve))
                             else:
@@ -2140,29 +2494,6 @@ def walk_order2(
                             _note_skip("max_depth")
                             continue
                         subdirs_in_dir.append((child_parts, depth + 1, False, ()))
-                    elif stat.S_ISREG(mode_bits) and st.st_nlink == 1:
-                        if child_exc:
-                            continue
-                        if cursor_key:
-                            fkey = order2_file_key(child_parts)
-                            if (fkey < cursor_key) if include_after_path else (fkey <= cursor_key):
-                                continue
-                        rel_str = "/".join(child_parts)
-                        files_in_dir.append((name, child_parts, rel_str, st))
-                    else:
-                        _note_skip("special_or_linked")
-
-                # Emit files in this directory BEFORE descending into subdirectories (exact Order-2!).
-                if not is_exc_dir:
-                    for name, child_parts, rel_str, st in files_in_dir:
-                        last_visited_path = rel_str
-                        stop_req = yield ("file", (child_parts, rel_str, dir_fd, name, st))
-                        if stop_req:
-                            stopped = stop_req
-                            break
-
-                # Push subdirs in reverse lexical order so stack.pop() visits them in sorted ascending order.
-                if stopped is None and subdirs_in_dir:
                     for sub in reversed(subdirs_in_dir):
                         stack.append(sub)
             finally:
@@ -2170,6 +2501,16 @@ def walk_order2(
                     close_fn(dir_fd)
     finally:
         fd_cache.close_all()
+
+    if stopped is not None and not _can_advance_to(resume_path, resume_is_dir, resume_inclusive):
+        if _can_advance_to(last_visited_path, False, False):
+            resume_path = last_visited_path
+            resume_is_dir = False
+            resume_inclusive = False
+        else:
+            resume_path = ""
+            resume_is_dir = False
+            resume_inclusive = False
 
     yield ("done", {
         "entries_scanned": entries_scanned,
@@ -2179,4 +2520,7 @@ def walk_order2(
         "cache_directories_skipped": cache_dirs_skipped,
         "venv_directories_skipped": venv_dirs_skipped,
         "last_path": last_visited_path,
+        "resume_path": resume_path,
+        "resume_is_dir": resume_is_dir,
+        "resume_inclusive": resume_inclusive,
     })

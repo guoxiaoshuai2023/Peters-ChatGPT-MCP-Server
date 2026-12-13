@@ -80,6 +80,18 @@ CANONICAL_MANIFEST_DOMAINS = frozenset({
     "non_public_content_redaction",
 })
 CANONICAL_TOOL_TIERS = frozenset({"14", "18", "27"})
+SEMANTIC_TOOL_TIERS = frozenset({"core", "save", "full"})
+VALID_TOOL_TIER_SETS = (CANONICAL_TOOL_TIERS, SEMANTIC_TOOL_TIERS)
+LEGACY_TO_SEMANTIC_TIER = {"14": "core", "18": "save", "27": "full"}
+SEMANTIC_TO_LEGACY_TIER = {"core": "14", "save": "18", "full": "27"}
+
+
+def _is_valid_tool_schema_digests(tsd: Any) -> bool:
+    return (
+        isinstance(tsd, dict)
+        and set(tsd) in VALID_TOOL_TIER_SETS
+        and all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in tsd.values())
+    )
 EXPORT_PROTOCOL_PATHS = (
     "peters_mcp/chunked_export_config.py",
     "peters_mcp/file_export.py",
@@ -204,10 +216,14 @@ EXPORT_9_TOOLS = frozenset({
     "materialize_chunked_export_part",
     "cancel_chunked_export",
 })
+CORE_V070_TOOLS = CORE_14_TOOLS | frozenset({"read_files", "git_inspect"})
 EXPECTED_TOOLS_BY_TIER = {
     "14": CORE_14_TOOLS,
     "18": CORE_14_TOOLS | SAVE_4_TOOLS,
     "27": CORE_14_TOOLS | SAVE_4_TOOLS | EXPORT_9_TOOLS,
+    "core": CORE_V070_TOOLS,
+    "save": CORE_V070_TOOLS | SAVE_4_TOOLS,
+    "full": CORE_V070_TOOLS | SAVE_4_TOOLS | EXPORT_9_TOOLS,
 }
 
 TIMING_PHASE_KEYS = (
@@ -637,11 +653,7 @@ def _verify_v2_manifest_metadata(
             raise RuntimeError(f"Missing or invalid manifest v2 field {k!r} in {resolved}")
 
     tsd = manifest.get("tool_schema_digests")
-    if (
-        not isinstance(tsd, dict)
-        or set(tsd) != CANONICAL_TOOL_TIERS
-        or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in tsd.values())
-    ):
+    if not _is_valid_tool_schema_digests(tsd):
         raise RuntimeError(f"Incomplete or invalid tool_schema_digests in {resolved}")
 
     dcd = manifest.get("domain_code_digests")
@@ -833,17 +845,32 @@ with tempfile.TemporaryDirectory(prefix="peters-schema-auth-") as tmp:
         files_stub = SimpleNamespace(close=lambda: None, inspection_only=False)
         exports_stub = SimpleNamespace(protocol=None, close=lambda: {"state": "stopped"}, start_lifespan=None, close_lifespan=None)
         out = {}
-        tiers = (
-            ("14", dict(agent_policy=policy, files=files_stub, file_inspection_only=True, exports=None), None),
-            ("18", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=None), None),
-            ("27", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
-        )
+        mode = sys.argv[2] if len(sys.argv) > 2 else "legacy"
+        if mode == "semantic":
+            tiers = (
+                ("core", dict(agent_policy=policy, files=files_stub, file_inspection_only=True, exports=None), None),
+                ("save", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=None), None),
+                ("full", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+            )
+        else:
+            tiers = (
+                ("14", dict(agent_policy=policy, files=files_stub, file_inspection_only=True, exports=None), None),
+                ("18", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=None), None),
+                ("27", dict(agent_policy=policy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+            )
+        counts_seen = {}
         for label, kwargs, proto in tiers:
             srv = create_server(catalog, **kwargs)
             tools = asyncio.run(srv.list_tools())
-            if str(len(tools)) != label:
+            counts_seen[label] = len(tools)
+            if mode != "semantic" and str(len(tools)) != label:
                 raise RuntimeError(f"tier_count_mismatch:{label}:{len(tools)}")
             out[label] = _digest_tier(srv.instructions, proto, tools)
+        if mode == "semantic":
+            if (counts_seen["core"] < 16
+                    or counts_seen["save"] != counts_seen["core"] + 4
+                    or counts_seen["full"] != counts_seen["save"] + 9):
+                raise RuntimeError(f"semantic_tier_count_mismatch:{counts_seen}")
         print(json.dumps(out, sort_keys=True))
     finally:
         policy.store.locations.close()
@@ -851,16 +878,17 @@ with tempfile.TemporaryDirectory(prefix="peters-schema-auth-") as tmp:
 
 
 def _verify_tool_schema_digests_3tier(resolved: Path, manifest: dict[str, Any], python_bin: Path) -> None:
-    """Authenticate all 3 tiers ({14, 18, 27}) of tool_schema_digests directly against verified code (P1-01)."""
+    """Authenticate all 3 tiers ({14,18,27} or {core,save,full}) of tool_schema_digests against verified code."""
     if manifest.get("manifest_schema_version") != 2:
         return
     declared = manifest.get("tool_schema_digests")
-    if not isinstance(declared, dict) or set(declared) != CANONICAL_TOOL_TIERS:
+    if not _is_valid_tool_schema_digests(declared):
         raise RuntimeError(f"Incomplete tool_schema_digests in {resolved}")
+    schema_mode = "semantic" if set(declared) == SEMANTIC_TOOL_TIERS else "legacy"
     env = _py_env()
     env.pop("PETERS_MCP_SERVER_NAME", None)
     proc = subprocess.run(
-        [str(python_bin), "-B", "-c", _TOOL_SCHEMA_AUTH_SCRIPT, str(resolved)],
+        [str(python_bin), "-B", "-c", _TOOL_SCHEMA_AUTH_SCRIPT, str(resolved), schema_mode],
         capture_output=True,
         text=True,
         env=env,
@@ -1533,11 +1561,7 @@ def classify_tier(
 
     for m_label, m_doc in (("prev", prev_manifest), ("next", next_manifest)):
         tsd = m_doc.get("tool_schema_digests")
-        if (
-            not isinstance(tsd, dict)
-            or set(tsd) != CANONICAL_TOOL_TIERS
-            or any(not isinstance(v, str) or not SHA256_RE.fullmatch(v) for v in tsd.values())
-        ):
+        if not _is_valid_tool_schema_digests(tsd):
             reasons.append(f"incomplete_tool_schema_digests:{m_label}")
             return {"tier": "tier2_major", "changed_domains": changed_domains, "reasons": sorted(set(reasons))}
         for req_key in ("requirements_sha256", "server_wiring_digest", "history_core_digest", "export_protocol_digest"):
@@ -1806,8 +1830,8 @@ def parse_server_argv(argv: list[str]) -> tuple[argparse.Namespace, list[str], i
     return ns, unknown, idx
 
 
-def determine_host_tool_tier(argv: list[str], bundle_root: Path) -> str:
-    """Determine host's effective MCP tool tier ('14', '18', or '27') from argv and bundle mode."""
+def determine_host_tool_tier(argv: list[str], bundle_root: Path, manifest: dict[str, Any] | None = None) -> str:
+    """Determine host's effective MCP tool tier ('core'/'save'/'full' or legacy '14'/'18'/'27')."""
     ns, _, _ = parse_server_argv(argv)
     bundle_insp = False
     mode_file = bundle_root.resolve() / "peters_mcp" / "_file_release_mode.py"
@@ -1831,11 +1855,13 @@ def determine_host_tool_tier(argv: list[str], bundle_root: Path) -> str:
             export_enabled = bool(ecfg.get("enabled") is True)
         except Exception:
             export_enabled = False
+    tsd = (manifest or {}).get("tool_schema_digests")
+    use_semantic = isinstance(tsd, dict) and set(tsd.keys()) == SEMANTIC_TOOL_TIERS
     if export_enabled and save_enabled:
-        return "27"
+        return "full" if use_semantic else "27"
     if save_enabled:
-        return "18"
-    return "14"
+        return "save" if use_semantic else "18"
+    return "core" if use_semantic else "14"
 
 
 def build_origin_plist(
@@ -2969,8 +2995,8 @@ def main():
         catalog.set_agent_history_policy(policy)
         legacy = HistoryAccess(catalog=catalog, unified_policy=policy)
 
-        save_enabled = tier in ("18", "27")
-        export_enabled = tier == "27"
+        save_enabled = tier in ("18", "27", "save", "full")
+        export_enabled = tier in ("27", "full")
         spool_roots = []
         if save_enabled:
             spool_roots.append(str(spool_dir))
@@ -3009,7 +3035,7 @@ def main():
         except AccessError as exc:
             overlap_rejected = (exc.code == "private_root_overlap")
 
-        file_insp_only = (tier == "14")
+        file_insp_only = tier in ("14", "core")
         _, files = load_file_service(file_cfg_path, catalog, legacy, inspection_only=file_insp_only)
 
         export_cfg_path = None
@@ -3402,7 +3428,7 @@ def run_probe_b2(
     env_overrides: dict[str, str] | None = None,
     extra_forbidden_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
-    tier = determine_host_tool_tier(server_argv, runtime_dir)
+    tier = determine_host_tool_tier(server_argv, runtime_dir, manifest=manifest)
     expected_server_name = (env_overrides or {}).get("PETERS_MCP_SERVER_NAME") or DEFAULT_SERVER_NAME
     # R2-P2-2: Require verified local project+worktree root inventory; fail closed when unavailable!
     trusted_roots: list[Path] = []

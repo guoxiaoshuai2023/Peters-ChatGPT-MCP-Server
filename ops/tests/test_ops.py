@@ -362,14 +362,16 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
     def test_01_releases_json_matches_frozen_build_specs(self) -> None:
         errors = validate_releases_against_repo(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(self.releases_doc["current_stable"], "0.6.8")
+        self.assertEqual(self.releases_doc["current_stable"], "0.7.0")
         self.assertEqual(self.releases_doc["acceptance_contract_version"], "v2")
-        ent_068 = self.releases_doc["releases"]["0.6.8"]
-        self.assertEqual(ent_068["status"], "approved_production")
-        self.assertEqual(ent_068["recommended_rollback_version"], "0.6.6")
-        self.assertEqual(ent_068["l4_frozen_commit"], "1a0dbe9f727b3e7ec62f132731f08f5108e1259b")
-        self.assertIsNone(ent_068["git_main_commit"])
-        self.assertTrue(has_complete_v2_digests(ent_068))
+        ent_070 = self.releases_doc["releases"]["0.7.0"]
+        self.assertEqual(ent_070["status"], "approved_production")
+        self.assertEqual(ent_070["recommended_rollback_version"], "0.6.8")
+        self.assertEqual(ent_070["l4_frozen_commit"], "af3db2e49e08903a8a4441247ea1bd8265de23cd")
+        self.assertIsNone(ent_070["git_main_commit"])
+        self.assertTrue(has_complete_v2_digests(ent_070))
+        self.assertEqual(set(ent_070["tool_schema_digests"].keys()), {"core", "save", "full"})
+        self.assertEqual(self.releases_doc["releases"]["0.6.8"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.7"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.6"]["status"], "frozen_rollback_supported")
         self.assertEqual(self.releases_doc["releases"]["0.6.5"]["status"], "frozen_rollback_supported")
@@ -3108,7 +3110,7 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             "tunnel_pid_preserved": True,
             "policy_preserved_untouched": True,
             "tool_tier": tier,
-            "observed_tool_count": int(tier),
+            "observed_tool_count": {"core": 16, "save": 20, "full": 29}[tier] if tier in {"core", "save", "full"} else int(tier),
             "observed_tool_schema_digest": obs_schema,
             "projects_checked": len(snap.get("projects") or []),
             "sources_checked": enabled_sources,
@@ -6039,6 +6041,74 @@ class OpsVisibilityAndGovernanceTests(unittest.TestCase):
             assert att_ok is not None
             self.assertTrue(att_ok["all_passed"])
             self.assertEqual(st_ok, "consumer_verified")
+
+    def test_50_v070_semantic_tool_tiers_inspect_and_attestation_compat(self) -> None:
+        """v0.7.0 semantic tool tiers ({core, save, full}) inspect cleanly and validate attestations fail-closed."""
+        v070_dir = REPO_ROOT / "versions" / "0.7.0"
+        if not (v070_dir / "BUILD_SPEC.json").is_file():
+            self.skipTest("versions/0.7.0 not present")
+        with tempfile.TemporaryDirectory(prefix="ops-v070-sem-") as td:
+            root = Path(td).resolve()
+            spec = json.loads((v070_dir / "BUILD_SPEC.json").read_text(encoding="utf-8"))
+            out_build = root / "built"
+            cmd = [
+                sys.executable, "-B", str(v070_dir / "tools" / "build_file_release.py"),
+                "--source", str(v070_dir), "--output", str(out_build),
+                "--snapshot-id", spec["snapshot_id"],
+            ]
+            for item in spec["include"]:
+                cmd.extend(["--include", item])
+            subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
+            rt_dir = out_build / "candidate"
+
+            # Reuse a minimal v2 fixture pointed at the real built v0.7.0 bundle.
+            old_rt, _, argv = self._build_v2_fixture(root / "h-sem")
+            argv = [str(rt_dir / "run_release.py") if a == str(old_rt / "run_release.py") else a for a in argv]
+            state_dir = root / "state"
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True)
+            prof = {
+                "host_id": "sem-v070", "display_name": "Semantic Tier Host", "host_role": "consumer",
+                "runtime_dir": str(rt_dir), "python_bin": sys.executable,
+                "state_dir": str(state_dir), "output_dir": str(out_dir),
+            }
+            snap = inspect_host(prof, direct_argv=argv, skip_live_service_checks=True, write_snapshot=False)
+            self.assertTrue(snap["health"]["ok"], snap["health"])
+            rt = snap["runtime"]
+            self.assertEqual(rt["active_tool_tier"], "core")
+            self.assertEqual(set(rt["tool_schema_digests"].keys()), {"core", "save", "full"})
+            self.assertEqual(rt["active_tool_schema_digest"], rt["tool_schema_digests"]["core"])
+
+            # Valid semantic core attestation (16 tools) passes!
+            att = self._make_signed_probe_attestation(
+                snap, upgrade_tier="tier2_major", tool_tier="core", observed_tool_count=16,
+                observed_tool_schema_digest=rt["tool_schema_digests"]["core"],
+                source_sample_states={"codex": "absent", "antigravity": "absent"},
+                sources_checked=["codex", "antigravity"],
+                external_mcp_401_ok=True, external_oauth_discovery_ok=True,
+            )
+            parsed = validate_host_probe_attestation(
+                att, host_id="sem-v070", live_rt_fp=rt["content_fingerprint"],
+                live_pid=rt["pid"], live_security_fp=snap["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=rt["tool_schema_digests"], live_active_tool_tier="core",
+            )
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed["tool_tier"], "core")
+            self.assertEqual(parsed["observed_tool_count"], 16)
+
+            # Under-counted semantic core attestation (14 tools < 16) MUST fail closed!
+            bad_cnt = self._make_signed_probe_attestation(
+                snap, upgrade_tier="tier2_major", tool_tier="core", observed_tool_count=14,
+                observed_tool_schema_digest=rt["tool_schema_digests"]["core"],
+                source_sample_states={"codex": "absent", "antigravity": "absent"},
+                sources_checked=["codex", "antigravity"],
+            )
+            self.assertIsNone(validate_host_probe_attestation(
+                bad_cnt, host_id="sem-v070", live_rt_fp=rt["content_fingerprint"],
+                live_pid=rt["pid"], live_security_fp=snap["policy"]["host_security_boundary_digest"],
+                live_tool_schema_digests=rt["tool_schema_digests"], live_active_tool_tier="core",
+            ))
 
 
 if __name__ == "__main__":

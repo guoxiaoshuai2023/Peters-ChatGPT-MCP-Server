@@ -38,14 +38,18 @@ from .common import (
     CANONICAL_MANIFEST_DOMAINS_SET,
     DEFAULT_OUTPUT_FILENAMES,
     HOST_ROLES,
+    LEGACY_TO_SEMANTIC_TIER,
     REQUIRED_TOOL_SCHEMA_TIERS,
+    SEMANTIC_TOOL_SCHEMA_TIERS,
     SHA256_RE,
     atomic_write_bytes,
     atomic_write_json,
     catalog_path_excluded,
     check_target_boundary,
     compute_ops_tool_provenance,
+    is_valid_tool_schema_digests,
     normalize_path_preserving_symlink,
+    normalize_tool_tier_for_schema,
     parse_utc,
     paths_overlap,
     read_json_strict,
@@ -102,6 +106,7 @@ def main():
     probe_coverage = sys.argv[2] == "1"
     server_argv = json.loads(sys.argv[3])
     verify_tool_schemas = len(sys.argv) > 4 and sys.argv[4] == "1"
+    schema_key_mode = sys.argv[5] if len(sys.argv) > 5 else "legacy"
     sys.path.insert(0, str(runtime_dir))
 
     ns, unknown = extract_server_args(server_argv)
@@ -929,11 +934,11 @@ def main():
     save_tools_active = bool(file_save_cfg and file_save_cfg.enabled and not effective_inspection_only)
     export_tools_active = bool(export_cfg and export_cfg.enabled and not effective_inspection_only)
     if save_tools_active and export_tools_active:
-        active_tool_tier = "27"
+        active_tool_tier = "full" if schema_key_mode == "semantic" else "27"
     elif save_tools_active:
-        active_tool_tier = "18"
+        active_tool_tier = "save" if schema_key_mode == "semantic" else "18"
     elif not export_tools_active:
-        active_tool_tier = "14"
+        active_tool_tier = "core" if schema_key_mode == "semantic" else "14"
     else:
         active_tool_tier = None
 
@@ -1005,18 +1010,32 @@ def main():
                         start_lifespan=None,
                         close_lifespan=None,
                     )
-                    tiers = (
-                        ("14", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=True, exports=None), None),
-                        ("18", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=None), None),
-                        ("27", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
-                    )
+                    if schema_key_mode == "semantic":
+                        tiers = (
+                            ("core", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=True, exports=None), None),
+                            ("save", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=None), None),
+                            ("full", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+                        )
+                    else:
+                        tiers = (
+                            ("14", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=True, exports=None), None),
+                            ("18", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=None), None),
+                            ("27", dict(agent_policy=spolicy, files=files_stub, file_inspection_only=False, exports=exports_stub), EXPORT_PROTOCOL),
+                        )
                     out_schemas = {}
+                    counts_seen = {}
                     for label, kwargs, proto in tiers:
                         srv = create_server(scatalog, **kwargs)
                         tools = asyncio.run(srv.list_tools())
-                        if str(len(tools)) != label:
+                        counts_seen[label] = len(tools)
+                        if schema_key_mode != "semantic" and str(len(tools)) != label:
                             raise RuntimeError(f"tier_count_mismatch:{label}:{len(tools)}")
                         out_schemas[label] = _digest_tier(srv.instructions, proto, tools)
+                    if schema_key_mode == "semantic":
+                        if (counts_seen["core"] < 16
+                                or counts_seen["save"] != counts_seen["core"] + 4
+                                or counts_seen["full"] != counts_seen["save"] + 9):
+                            raise RuntimeError(f"semantic_tier_count_mismatch:{counts_seen}")
                     computed_tool_schema_digests = out_schemas
                 finally:
                     spolicy.store.locations.close()
@@ -1179,7 +1198,8 @@ def load_host_profile(path: Path) -> dict[str, Any]:
 
 
 _VALID_UPGRADE_TIERS = frozenset({"tier0_patch", "tier1_core", "tier2_major"})
-_VALID_TOOL_TIERS = frozenset({"14", "18", "27"})
+_VALID_TOOL_TIERS = frozenset({"14", "18", "27", "core", "save", "full"})
+_MIN_SEMANTIC_TOOL_COUNTS = {"core": 16, "save": 20, "full": 29}
 _VALID_SAMPLE_STATES = frozenset({"inspected", "absent", "unavailable", "timed_out"})
 _VALID_NEGATIVE_CHECK_IDS = frozenset({
     "unauthorized_project_isolation",
@@ -1259,8 +1279,12 @@ def validate_host_probe_attestation(
     obs_count = att.get("observed_tool_count")
     if type(obs_count) is not int or obs_count < 0:
         return None
-    if att["probe_b2_ok"] and obs_count != int(tool_tier):
-        return None
+    if att["probe_b2_ok"]:
+        if tool_tier in REQUIRED_TOOL_SCHEMA_TIERS:
+            if obs_count != int(tool_tier):
+                return None
+        elif obs_count < _MIN_SEMANTIC_TOOL_COUNTS[tool_tier]:
+            return None
     obs_schema = att.get("observed_tool_schema_digest")
     if obs_schema is not None and (not isinstance(obs_schema, str) or not SHA256_RE.fullmatch(obs_schema)):
         return None
@@ -1268,12 +1292,16 @@ def validate_host_probe_attestation(
         return None
 
     if isinstance(live_tool_schema_digests, dict) and live_tool_schema_digests:
-        # P1-01: Require exact {"14", "18", "27"} key set; never skip comparison on partial schema maps.
-        if set(live_tool_schema_digests.keys()) != REQUIRED_TOOL_SCHEMA_TIERS:
+        # P1-01: Require exact legacy {"14","18","27"} OR semantic {"core","save","full"} key set.
+        if not is_valid_tool_schema_digests(live_tool_schema_digests):
             return None
-        if live_active_tool_tier in _VALID_TOOL_TIERS and tool_tier != live_active_tool_tier:
-            return None
-        expected_schema = live_tool_schema_digests.get(tool_tier)
+        canon_att_tier = LEGACY_TO_SEMANTIC_TIER.get(tool_tier, tool_tier)
+        if live_active_tool_tier in _VALID_TOOL_TIERS:
+            canon_live_tier = LEGACY_TO_SEMANTIC_TIER.get(live_active_tool_tier, live_active_tool_tier)
+            if canon_att_tier != canon_live_tier:
+                return None
+        mapped_tier = normalize_tool_tier_for_schema(tool_tier, live_tool_schema_digests.keys())
+        expected_schema = live_tool_schema_digests.get(mapped_tier) if mapped_tier else None
         if not isinstance(expected_schema, str) or not SHA256_RE.fullmatch(expected_schema) or obs_schema != expected_schema:
             return None
 
@@ -2384,6 +2412,12 @@ def inspect_host(
             and isinstance(runtime_manifest.get("manifest_schema_version"), int)
             and runtime_manifest["manifest_schema_version"] >= 2
         )
+        manifest_tsd = runtime_manifest.get("tool_schema_digests")
+        schema_key_mode = (
+            "semantic"
+            if isinstance(manifest_tsd, dict) and set(manifest_tsd.keys()) == SEMANTIC_TOOL_SCHEMA_TIERS
+            else "legacy"
+        )
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(
@@ -2396,6 +2430,7 @@ def inspect_host(
                 "1" if probe_coverage else "0",
                 json.dumps(plist_argv),
                 "1" if verify_v2_schemas else "0",
+                schema_key_mode,
             ],
             cwd=str(runtime_dir),
             capture_output=True,
@@ -2653,11 +2688,7 @@ def inspect_host(
     raw_tool_schemas = runtime_manifest.get("tool_schema_digests") if verified_clean else None
     tool_schema_digests = (
         {str(k): str(v) for k, v in raw_tool_schemas.items()}
-        if (
-            isinstance(raw_tool_schemas, dict)
-            and set(raw_tool_schemas.keys()) == REQUIRED_TOOL_SCHEMA_TIERS
-            and all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in raw_tool_schemas.values())
-        )
+        if is_valid_tool_schema_digests(raw_tool_schemas)
         else None
     )
     raw_domain_digests = runtime_manifest.get("domain_code_digests") if verified_clean else None

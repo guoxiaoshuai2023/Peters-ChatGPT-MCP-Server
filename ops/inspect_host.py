@@ -31,6 +31,7 @@ from pathlib import Path
 import plistlib
 import re
 import subprocess
+import time
 from typing import Any
 
 from . import ACCEPTANCE_CONTRACT_VERSION, SCHEMA_VERSION
@@ -1160,6 +1161,107 @@ def _live_process_cwd(pid: int) -> Path | None:
     return None
 
 
+_ORIGIN_CONCURRENCY_LIMIT = 16
+_ORIGIN_CONCURRENCY_WARN_THRESHOLD = 12
+_HTTP_503_RECHECK_ATTEMPTS = 2
+_HTTP_503_RECHECK_INTERVAL_S = 0.25
+_ATTESTATION_FRESH_HOURS = 24.0
+
+
+def _probe_http_loopback_state(
+    host: str,
+    port: int,
+    expected_http: int,
+    *,
+    recheck_attempts: int = _HTTP_503_RECHECK_ATTEMPTS,
+    recheck_interval_s: float = _HTTP_503_RECHECK_INTERVAL_S,
+) -> dict[str, Any]:
+    """Probe loopback HTTP once, doing a bounded recheck ONLY on HTTP 503 to separate
+    momentary burst (transient_busy) from sustained saturation (persistent_saturated).
+    """
+    statuses: list[int | None] = []
+    first = _http_probe(host, port)
+    statuses.append(first)
+    if first == expected_http:
+        return {
+            "http_status": first,
+            "statuses": statuses,
+            "state": "ready",
+            "ready": True,
+            "saturated": False,
+            "transient_busy": False,
+        }
+    if first == 503:
+        for _ in range(max(0, recheck_attempts)):
+            if recheck_interval_s > 0:
+                time.sleep(recheck_interval_s)
+            nxt = _http_probe(host, port)
+            statuses.append(nxt)
+            if nxt == expected_http:
+                return {
+                    "http_status": nxt,
+                    "statuses": statuses,
+                    "state": "transient_busy",
+                    "ready": True,
+                    "saturated": False,
+                    "transient_busy": True,
+                }
+            if nxt != 503:
+                return {
+                    "http_status": nxt,
+                    "statuses": statuses,
+                    "state": "unreachable" if nxt is None else "unexpected_status",
+                    "ready": False,
+                    "saturated": False,
+                    "transient_busy": False,
+                }
+        return {
+            "http_status": 503,
+            "statuses": statuses,
+            "state": "persistent_saturated",
+            "ready": False,
+            "saturated": True,
+            "transient_busy": False,
+        }
+    return {
+        "http_status": first,
+        "statuses": statuses,
+        "state": "unreachable" if first is None else "unexpected_status",
+        "ready": False,
+        "saturated": False,
+        "transient_busy": False,
+    }
+
+
+def _count_established_tcp_connections(pid: int | None, port: int) -> int | None:
+    """Count inbound ESTABLISHED TCP sockets bound to local `:<port>` for `pid` (read-only via lsof)."""
+    if pid is None or pid <= 0 or not (1 <= int(port) <= 65535):
+        return None
+    lsof_bin = "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else "lsof"
+    try:
+        res = subprocess.run(
+            [lsof_bin, "-nP", "-a", "-p", str(pid), f"-iTCP:{int(port)}", "-FnT"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    count = 0
+    current_name: str | None = None
+    suffix = f":{int(port)}"
+    for line in res.stdout.splitlines():
+        if line.startswith("n"):
+            current_name = line[1:]
+        elif line == "TST=ESTABLISHED" and current_name and "->" in current_name:
+            local_part = current_name.split("->", 1)[0]
+            if local_part.endswith(suffix):
+                count += 1
+    return count
+
+
 def _http_probe(host: str, port: int) -> int | None:
     try:
         conn = http.client.HTTPConnection(host, port, timeout=2)
@@ -1362,11 +1464,23 @@ def validate_host_probe_attestation(
     if ext_oauth_ok is not None and type(ext_oauth_ok) is not bool:
         return None
 
+    has_http_contract = "http_transport_contract_ok" in att
+    http_contract_ok = att.get("http_transport_contract_ok")
+    if http_contract_ok is not None and type(http_contract_ok) is not bool:
+        return None
+
+    has_stateless_get = "stateless_get_rejected_405" in att
+    stateless_get_ok = att.get("stateless_get_rejected_405")
+    if stateless_get_ok is not None and type(stateless_get_ok) is not bool:
+        return None
+
     neg_set = set(neg_passed)
     effective_all_passed = bool(
         att["all_passed"] is True
         and att["probe_b1_ok"] is True
         and att["probe_b2_ok"] is True
+        and (http_contract_ok is not False)
+        and (stateless_get_ok is not False)
         and att["external_https_401_ok"] is True
         and ext_mcp_401_ok is True
         and ext_oauth_ok is True
@@ -1415,6 +1529,10 @@ def validate_host_probe_attestation(
         out["external_mcp_401_ok"] = ext_mcp_401_ok
     if has_ext_oauth:
         out["external_oauth_discovery_ok"] = ext_oauth_ok
+    if has_http_contract:
+        out["http_transport_contract_ok"] = http_contract_ok
+    if has_stateless_get:
+        out["stateless_get_rejected_405"] = stateless_get_ok
     return out
 
 
@@ -2453,11 +2571,53 @@ def inspect_host(
                     issues.append("runtime_manifest_metadata_mismatch")
 
     port = probe_result.get("port") or profile.get("origin_port") or 8766
+    expected_http = int(profile.get("expected_http_status", 401))
+    warnings: list[str] = []
+    origin_established_connections: int | None = None
+    origin_headroom: int | None = None
+    origin_pressure: str | None = None
+    http_probe_info: dict[str, Any] = {
+        "http_status": None,
+        "statuses": None,
+        "state": None,
+        "ready": None,
+        "saturated": None,
+        "transient_busy": None,
+    }
     if not skip_live_service_checks:
-        http_status = _http_probe(profile.get("origin_host", "127.0.0.1"), int(port))
-        expected_http = int(profile.get("expected_http_status", 401))
-        if http_status != expected_http:
+        http_probe_info = _probe_http_loopback_state(
+            profile.get("origin_host", "127.0.0.1"),
+            int(port),
+            expected_http,
+        )
+        http_status = http_probe_info["http_status"]
+        if http_probe_info["saturated"]:
+            issues.append("http_status_unexpected:503")
+            issues.append("origin_concurrency_saturated")
+        elif http_probe_info["transient_busy"]:
+            warnings.append("origin_transient_503_recovered")
+        elif not http_probe_info["ready"]:
             issues.append(f"http_status_unexpected:{http_status}")
+
+        origin_established_connections = _count_established_tcp_connections(pid, int(port))
+        if origin_established_connections is not None:
+            origin_headroom = max(0, _ORIGIN_CONCURRENCY_LIMIT - origin_established_connections)
+            if origin_established_connections >= _ORIGIN_CONCURRENCY_WARN_THRESHOLD:
+                warnings.append(f"origin_connections_elevated:{origin_established_connections}")
+
+        if http_probe_info["saturated"]:
+            origin_pressure = "saturated"
+        elif http_probe_info["transient_busy"]:
+            origin_pressure = "transient_busy"
+        elif (
+            origin_established_connections is not None
+            and origin_established_connections >= _ORIGIN_CONCURRENCY_WARN_THRESHOLD
+        ):
+            origin_pressure = "elevated"
+        elif http_probe_info["ready"]:
+            origin_pressure = "normal"
+        else:
+            origin_pressure = "unhealthy"
 
     policy_info = probe_result.get("policy") or {}
     if policy_info.get("lint_findings"):
@@ -2765,6 +2925,7 @@ def inspect_host(
         "plist_matches_live_process": plist_matches_live,
         "port": port,
         "http_status": http_status,
+        "origin_established_connections": origin_established_connections,
         "tunnel_label": tunnel_label,
         "tunnel_pid": tunnel_pid,
         "tunnel_alive": tunnel_alive,
@@ -2804,6 +2965,22 @@ def inspect_host(
         if scope_verified
         else None
     )
+
+    att_captured_at: str | None = None
+    att_age_hours: float | None = None
+    att_fresh: bool | None = None
+    if validated_attestation is not None:
+        att_captured_at = validated_attestation.get("captured_at_utc")
+        if isinstance(att_captured_at, str):
+            try:
+                att_age_hours = round(
+                    (parse_utc(captured_at) - parse_utc(att_captured_at)).total_seconds() / 3600.0,
+                    4,
+                )
+                att_fresh = bool(0.0 <= att_age_hours <= _ATTESTATION_FRESH_HOURS)
+            except (ValueError, TypeError):
+                att_age_hours = None
+                att_fresh = None
 
     # Keep shared snapshot strictly minimal: opaque error codes only (zero raw stderr text!)
     snapshot_body: dict[str, Any] = {
@@ -2847,7 +3024,58 @@ def inspect_host(
         "probe_error_code": probe_error_code,
         "health": {
             "ok": len(issues) == 0,
+            "health_scope": (
+                "offline_config_and_binding_only"
+                if skip_live_service_checks
+                else "runtime_binding_and_loopback_liveness_only"
+            ),
             "issues": sorted(set(issues)),
+            "warnings": sorted(set(warnings)),
+            "availability": {
+                "current_live": {
+                    "checked": not skip_live_service_checks,
+                    "captured_at_utc": captured_at,
+                    "process_alive": None if skip_live_service_checks else (pid is not None),
+                    "origin_loopback_ready": http_probe_info["ready"],
+                    "origin_loopback_state": http_probe_info["state"],
+                    "origin_http_status": http_status,
+                    "origin_http_probe_statuses": http_probe_info["statuses"],
+                    "origin_saturated": http_probe_info["saturated"],
+                    "origin_transient_busy": http_probe_info["transient_busy"],
+                    "origin_established_connections": origin_established_connections,
+                    "origin_concurrency_limit": _ORIGIN_CONCURRENCY_LIMIT,
+                    "origin_headroom": origin_headroom,
+                    "origin_pressure": origin_pressure,
+                    "live_external_edge_checked": False,
+                    "live_business_rpc_checked": False,
+                    "live_business_status": "not_probed_live",
+                },
+                "last_probe_attestation": {
+                    "present": validated_attestation is not None,
+                    "captured_at_utc": att_captured_at,
+                    "age_hours": att_age_hours,
+                    "fresh_within_24h": att_fresh,
+                    "represents_current_live_state": False,
+                    "edge_reachability_verified_at_probe": (
+                        bool(
+                            validated_attestation.get("external_mcp_401_ok")
+                            and validated_attestation.get("external_oauth_discovery_ok")
+                        )
+                        if validated_attestation is not None
+                        else None
+                    ),
+                    "http_transport_contract_verified_at_probe": (
+                        validated_attestation.get("http_transport_contract_ok")
+                        if validated_attestation is not None
+                        else None
+                    ),
+                    "stateless_get_rejected_405_at_probe": (
+                        validated_attestation.get("stateless_get_rejected_405")
+                        if validated_attestation is not None
+                        else None
+                    ),
+                },
+            },
         },
     }
     if validated_attestation is not None:

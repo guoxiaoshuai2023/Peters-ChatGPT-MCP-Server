@@ -39,6 +39,7 @@ TIER1_DOMAINS = frozenset({
 })
 TIER2_UNMAPPED_ENTRYPOINTS = frozenset({
     "peters_mcp/cloudflare.py",
+    "peters_mcp/http_transport.py",
     "peters_mcp/_file_release_mode.py",
     "run_release.py",
 })

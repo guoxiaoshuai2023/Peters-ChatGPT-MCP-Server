@@ -4129,11 +4129,234 @@ class McpLifecycleTests(unittest.TestCase):
         self.assertIn("find_files", b2_full["tool_names"])
         self.assertEqual(b2_full["observed_tool_schema_digest"], self.active_manifest["tool_schema_digests"]["full"])
 
+    def test_v071_probe_b2_http_transport_contract_saturation_doctor_and_tier2(self) -> None:
+        # 1. Active v0.7.1 bundle passes Probe B2 HTTP transport contract on BOTH core & full tiers
+        #    (unauth 401, auth GET/DELETE -> 405 + Allow: POST + Connection: close, auth POST 200 + Connection: close).
+        tmp_ref = self.root / "v071-b2-ref"
+        tmp_ref.mkdir(mode=0o700)
+        f_cfg = tmp_ref / "files.json"
+        f_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        e_cfg = tmp_ref / "exports.json"
+        e_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        core_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-inspection-only"]
+        full_argv = [sys.executable, "-B", "run_release.py", "--file-config", str(f_cfg), "--file-export-config", str(e_cfg)]
+
+        b2_core = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=core_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_core["http_transport_contract_ok"], b2_core)
+        self.assertTrue(b2_core["stateless_get_rejected_405"], b2_core)
+        self.assertTrue(b2_core["http_transport_connection_close"], b2_core)
+        self.assertTrue(b2_core["http_transport_detail"]["init_ok"], b2_core)
+        self.assertTrue(b2_core["http_transport_detail"]["tools_list_ok"], b2_core)
+        self.assertTrue(b2_core["http_transport_detail"]["tools_call_list_projects_ok"], b2_core)
+        self.assertTrue(b2_core["http_transport_detail"]["tools_call_read_file_ok"], b2_core)
+        self.assertTrue(b2_core["http_transport_detail"]["tools_call_ok"], b2_core)
+
+        b2_full = lc.run_probe_b2(
+            runtime_dir=self.active_cand,
+            server_argv=full_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.active_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_full["http_transport_contract_ok"], b2_full)
+        self.assertTrue(b2_full["stateless_get_rejected_405"], b2_full)
+        self.assertTrue(b2_full["http_transport_connection_close"], b2_full)
+        self.assertTrue(b2_full["http_transport_detail"]["tools_call_ok"], b2_full)
+
+        # Legacy v0.6.6 bundle still passes Probe B2 (verifies unauth 401 + auth POST RPC semantics & read_file; skips GET 405 cleanly).
+        b2_legacy = lc.run_probe_b2(
+            runtime_dir=self.v066_cand,
+            server_argv=core_argv,
+            python_bin=Path(sys.executable),
+            reference_dir=tmp_ref,
+            manifest=self.v066_manifest,
+            extra_forbidden_roots=[],
+        )
+        self.assertTrue(b2_legacy["http_transport_contract_ok"], b2_legacy)
+        self.assertTrue(b2_legacy["http_transport_detail"]["tools_call_ok"], b2_legacy)
+        self.assertIsNone(b2_legacy["stateless_get_rejected_405"])
+
+        # 1b. R1 P1 negative controls: HTTP 200 carrying JSON-RPC error -32603 on initialize, tools/list,
+        #     or tools/call (and isError=True on tools/call) MUST ALL fail closed in Probe B2!
+        marker = "        from starlette.testclient import TestClient"
+        self.assertIn(marker, lc._PROBE_B2_SCRIPT)
+        for bad_method, bad_body in (
+            ("initialize", '{"jsonrpc":"2.0","id":doc.get("id"),"error":{"code":-32603,"message":"init err"}}'),
+            ("tools/list", '{"jsonrpc":"2.0","id":doc.get("id"),"error":{"code":-32603,"message":"list err"}}'),
+            ("tools/call", '{"jsonrpc":"2.0","id":doc.get("id"),"error":{"code":-32603,"message":"call err"}}'),
+            ("tools/call", '{"jsonrpc":"2.0","id":doc.get("id"),"result":{"isError":True,"content":[{"type":"text","text":"boom"}]}}'),
+        ):
+            inj = (
+                f"\n        _orig_post = TestClient.post\n"
+                f"        def _bad_post(self, *a, **kw):\n"
+                f"            r = _orig_post(self, *a, **kw)\n"
+                f"            doc = kw.get('json') or {{}}\n"
+                f"            if doc.get('method') == {bad_method!r} and r.status_code == 200:\n"
+                f"                payload = {bad_body}\n"
+                f"                r._content = json.dumps(payload).encode()\n"
+                f"                r.json = lambda _p=payload: _p\n"
+                f"            return r\n"
+                f"        TestClient.post = _bad_post\n"
+            )
+            patched_script = lc._PROBE_B2_SCRIPT.replace(marker, marker + inj, 1)
+            with patch.object(lc, "_PROBE_B2_SCRIPT", patched_script):
+                with self.assertRaisesRegex(RuntimeError, "HTTP transport contract check failed"):
+                    lc.run_probe_b2(
+                        runtime_dir=self.active_cand,
+                        server_argv=core_argv,
+                        python_bin=Path(sys.executable),
+                        reference_dir=tmp_ref,
+                        manifest=self.active_manifest,
+                        extra_forbidden_roots=[],
+                    )
+
+        # 2. Broken v0.7.1 bundle whose StatelessPostOnlyMiddleware stops rejecting GET /mcp MUST fail closed in Probe B2!
+        broken_dir = self.root / "broken-http-transport"
+        shutil.copytree(self.active_cand, broken_dir)
+        for p in broken_dir.rglob("*"):
+            os.chmod(p, 0o700 if p.is_dir() else 0o600)
+        os.chmod(broken_dir, 0o700)
+        ht_path = broken_dir / "peters_mcp" / "http_transport.py"
+        ht_src = ht_path.read_text(encoding="utf-8")
+        # Mutate method rejection to return 200 instead of 405 (simulates regression of Issue #46 without hanging TestClient).
+        self.assertIn("status_code=405", ht_src)
+        ht_path.write_text(ht_src.replace("status_code=405", "status_code=200", 1), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "HTTP transport contract check failed"):
+            lc.run_probe_b2(
+                runtime_dir=broken_dir,
+                server_argv=core_argv,
+                python_bin=Path(sys.executable),
+                reference_dir=tmp_ref,
+                manifest=self.active_manifest,
+                extra_forbidden_roots=[],
+            )
+
+        # 3. R1 P1/P2 diagnostics: separate elevated active load (12/16, HTTP 401 -> ok=True + warning),
+        #    transient 503 recovery ([503, 401] -> ok=True + warning), and persistent 503 ([503, 503, 503] -> ok=False)!
+        profile_path, base_dir, releases_path = self._setup_immutable_v066_sandbox()
+        runtime_current = base_dir / "runtime" / "current"
+
+        # 3a) Legitimate elevated load (12/16 active connections, loopback 401) -> MUST stay ok=True with advisory warning!
+        class _Active12Service(_FakeServiceController):
+            def check_http_loopback(self, host: str, port: int, *, timeout: float = 1.5) -> int | None:
+                return 401
+
+            def get_established_tcp_count(self, pid: int | None, port: int) -> int | None:
+                return 12
+
+        a12_svc = _Active12Service(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        a12_svc.bind_runtime_link(runtime_current)
+        st_12 = lc.cmd_status(
+            lc.build_parser().parse_args(["status", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=a12_svc,
+        )
+        self.assertTrue(st_12["ok"], st_12)
+        self.assertEqual(st_12["origin_pressure"], "elevated")
+        self.assertEqual(st_12["origin_headroom"], 4)
+        self.assertIn("origin_connections_elevated:12", st_12["warnings"])
+        self.assertEqual(st_12["availability"]["current_live"]["live_business_status"], "not_probed_live")
+
+        doc_12 = lc.cmd_doctor(
+            lc.build_parser().parse_args(["doctor", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=a12_svc,
+        )
+        self.assertTrue(doc_12["ok"], doc_12)
+        c12 = {c["check"]: c for c in doc_12["checks"]}
+        self.assertTrue(c12["origin_connection_headroom"]["ok"])
+        self.assertEqual(c12["origin_connection_headroom"].get("severity"), "warning")
+        self.assertIn("established=12/16", c12["origin_connection_headroom"]["detail"])
+
+        # 3b) Transient single 503 recovering on recheck ([503, 401]) -> ok=True + transient_busy warning!
+        class _Transient503Service(_FakeServiceController):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._seq = iter([503, 401, 503, 401])
+
+            def check_http_loopback(self, host: str, port: int, *, timeout: float = 1.5) -> int | None:
+                return next(self._seq, 401)
+
+            def get_established_tcp_count(self, pid: int | None, port: int) -> int | None:
+                return 12
+
+        tr_svc = _Transient503Service(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        tr_svc.bind_runtime_link(runtime_current)
+        st_tr = lc.cmd_status(
+            lc.build_parser().parse_args(["status", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=tr_svc,
+        )
+        self.assertTrue(st_tr["ok"], st_tr)
+        self.assertIs(st_tr["origin_saturated"], False)
+        self.assertIs(st_tr["origin_transient_busy"], True)
+        self.assertEqual(st_tr["origin_loopback_state"], "transient_busy")
+        self.assertEqual(st_tr["origin_http_probe_statuses"], [503, 401])
+        self.assertIn("origin_transient_503_recovered", st_tr["warnings"])
+
+        doc_tr = lc.cmd_doctor(
+            lc.build_parser().parse_args(["doctor", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=tr_svc,
+        )
+        self.assertTrue(doc_tr["ok"], doc_tr)
+        ctr = {c["check"]: c for c in doc_tr["checks"]}
+        self.assertTrue(ctr["loopback_http_401"]["ok"])
+        self.assertEqual(ctr["loopback_http_401"].get("severity"), "warning")
+
+        # 3c) Persistent 503 saturation ([503, 503, 503]) -> MUST fail status & doctor!
+        class _SaturatedService(_FakeServiceController):
+            def check_http_loopback(self, host: str, port: int, *, timeout: float = 1.5) -> int | None:
+                return 503
+
+            def get_established_tcp_count(self, pid: int | None, port: int) -> int | None:
+                return 14
+
+        sat_svc = _SaturatedService(initial_runtime_dir=runtime_current.resolve(), origin_port=8766)
+        sat_svc.bind_runtime_link(runtime_current)
+        st_res = lc.cmd_status(
+            lc.build_parser().parse_args(["status", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=sat_svc,
+        )
+        self.assertFalse(st_res["ok"])
+        self.assertEqual(st_res["http_status"], 503)
+        self.assertEqual(st_res["origin_loopback_state"], "persistent_saturated")
+        self.assertIs(st_res["origin_saturated"], True)
+        self.assertEqual(st_res["origin_established_connections"], 14)
+
+        doc_res = lc.cmd_doctor(
+            lc.build_parser().parse_args(["doctor", "--profile", str(profile_path), "--releases", str(releases_path), "--json"]),
+            service=sat_svc,
+        )
+        self.assertFalse(doc_res["ok"])
+        checks_by_name = {c["check"]: c for c in doc_res["checks"]}
+        self.assertFalse(checks_by_name["loopback_http_401"]["ok"])
+        self.assertIn("503", checks_by_name["loopback_http_401"].get("hint", ""))
+        self.assertIn("limit_concurrency=16", checks_by_name["loopback_http_401"].get("hint", ""))
+        self.assertFalse(checks_by_name["origin_connection_headroom"]["ok"])
+        self.assertIn("established=14/16", checks_by_name["origin_connection_headroom"]["detail"])
+
+        # 4. v0.7.0 -> v0.7.1 classifies as tier2_major with http_transport.py tracked in TIER2_UNMAPPED_ENTRYPOINTS.
+        self.assertIn("peters_mcp/http_transport.py", lc.TIER2_UNMAPPED_ENTRYPOINTS)
+        v070_dir = REPO_ROOT / "versions" / "0.7.0"
+        if (v070_dir / "BUILD_SPEC.json").is_file() and self.active_version == "0.7.1":
+            _, m070 = lc._build_local_candidate(
+                REPO_ROOT, "versions/0.7.0", self.root / "cand-v070-t46", Path(sys.executable)
+            )
+            tier_res = lc.classify_tier(m070, self.active_manifest)
+            self.assertEqual(tier_res["tier"], "tier2_major", tier_res)
+            self.assertIn("unmapped_entrypoint_changed:peters_mcp/http_transport.py", tier_res["reasons"])
+
     def test_privacy_hygiene_and_zero_bytecode_in_owned_files(self) -> None:
         owned_files = [
             REPO_ROOT / "tools" / "mcp_lifecycle.py",
             REPO_ROOT / "tools" / "benchmark_git_continuity.py",
             REPO_ROOT / "tools" / "benchmark_project_evidence.py",
+            REPO_ROOT / "tools" / "benchmark_transport_soak.py",
             REPO_ROOT / "tools" / "tests" / "test_mcp_lifecycle.py",
             REPO_ROOT / "tools" / "tests" / "__init__.py",
         ]
